@@ -30,6 +30,8 @@ impl Transform {
             return None;
         }
         let wide_inverse = inverse.as_dmat4();
+        // Rounding the inverse to f32 can make its linear block singular.
+        invert_linear(DMat3::from_mat4(wide_inverse))?;
         // Check both products with the stored inverse. Each entry's roundoff
         // allowance scales with the magnitude of the terms in its dot product.
         for (left, right) in [(wide, wide_inverse), (wide_inverse, wide)] {
@@ -303,6 +305,18 @@ mod tests {
                 .transform_point(transform.transform_point(point))
                 .abs_diff_eq(point, 2e-6)
         );
+    }
+
+    #[test]
+    fn inverse_that_becomes_singular_after_rounding_is_rejected() {
+        let matrix = Mat4::from_cols(
+            Vec3::new(1.2, 1.5, 0.0).extend(0.0),
+            Vec3::new(1.2, 1.5000001, 0.0).extend(0.0),
+            Mat4::IDENTITY.z_axis,
+            Mat4::IDENTITY.w_axis,
+        );
+        assert!(invert_linear(DMat3::from_mat4(matrix.as_dmat4())).is_some());
+        assert!(Transform::from_matrix(matrix).is_none());
     }
 
     #[test]
