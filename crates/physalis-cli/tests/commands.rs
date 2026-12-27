@@ -1,0 +1,255 @@
+//! End-to-end tests for the installed render and diagnostics commands.
+
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use physalis_math::Rgb;
+use physalis_render::Framebuffer;
+use serde_json::Value;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("physalis-cli-{}-{stamp}-{id}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self, filename: &str) -> String {
+        self.0
+            .join(filename)
+            .into_os_string()
+            .into_string()
+            .unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cli(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_physalis-cli"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn success(args: &[&str]) -> Vec<u8> {
+    let result = cli(args);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    result.stdout
+}
+
+#[test]
+fn furnace_accepts_presets_and_material_files() {
+    let scratch = Scratch::new();
+    let material = scratch.path("material.json");
+    let params = physalis_bsdf::OpenPbrParams {
+        base_color: [1.0; 3],
+        specular_weight: 0.0,
+        ..physalis_bsdf::OpenPbrParams::default()
+    };
+    fs::write(&material, serde_json::to_vec(&params).unwrap()).unwrap();
+    let report = success(&[
+        "furnace",
+        "--preset",
+        "furnace-diffuse",
+        "--spp",
+        "64",
+        "--json",
+        "--tolerance",
+        "0.001",
+    ]);
+    let report: Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(report["samples"][0]["sample_count"], 64);
+    assert!(report["max_excess"].as_f64().unwrap() <= 0.001);
+
+    let summary = success(&["furnace", "--material", &material, "--spp", "32"]);
+    assert!(
+        String::from_utf8(summary)
+            .unwrap()
+            .contains("Maximum excess")
+    );
+    assert!(
+        !cli(&["furnace", "--preset", "glass", "--tolerance", "NaN"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn render_and_inspect_share_settings_and_support_native_scenes() {
+    let scratch = Scratch::new();
+    let scene = scratch.path("white.physalis.json");
+    let exr = scratch.path("frame.exr");
+    let png = scratch.path("frame.png");
+    let trace = scratch.path("trace.json");
+    fs::write(
+        &scene,
+        r#"{"materials":[],"environment":{"type":"uniform","radiance":[0.25,0.5,0.75]}}"#,
+    )
+    .unwrap();
+    success(&[
+        "render",
+        &scene,
+        "--width",
+        "5",
+        "--height",
+        "3",
+        "--spp",
+        "4",
+        "--seed",
+        "9",
+        "--no-nee",
+        "--no-mis",
+        "--max-bounces",
+        "3",
+        "--output",
+        &exr,
+    ]);
+    let frame = Framebuffer::read_exr(&exr).unwrap();
+    assert_eq!((frame.width, frame.height), (5, 3));
+    assert_eq!(frame.pixel(2, 1), Some(Rgb::new(0.25, 0.5, 0.75)));
+
+    success(&[
+        "render",
+        "--builtin",
+        "material-ball",
+        "--width",
+        "5",
+        "--height",
+        "3",
+        "--spp",
+        "2",
+        "--max-bounces",
+        "3",
+        "--exposure",
+        "-1",
+        "--output",
+        &png,
+    ]);
+    let encoded = fs::read(&png).unwrap();
+    assert_eq!(&encoded[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(&encoded[16..24], &[0, 0, 0, 5, 0, 0, 0, 3]);
+
+    success(&[
+        "inspect-pixel",
+        &scene,
+        "--width",
+        "5",
+        "--height",
+        "3",
+        "--spp",
+        "4",
+        "--seed",
+        "9",
+        "--no-nee",
+        "--no-mis",
+        "--max-bounces",
+        "3",
+        "--x",
+        "2",
+        "--y",
+        "1",
+        "--output",
+        &trace,
+    ]);
+    let trace: Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+    assert_eq!(
+        trace["radiance"],
+        serde_json::to_value(frame.pixel(2, 1).unwrap()).unwrap()
+    );
+    assert_eq!(trace["samples"].as_array().unwrap().len(), 4);
+    assert_eq!(trace["samples"][0]["terminate_reason"], "escaped");
+
+    let stdout = success(&[
+        "inspect-pixel",
+        "--builtin",
+        "furnace-glass",
+        "--width",
+        "1",
+        "--height",
+        "1",
+        "--spp",
+        "4",
+        "--x",
+        "0",
+        "--y",
+        "0",
+    ]);
+    let trace: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(trace["samples"].as_array().unwrap().len(), 4);
+    let outside = cli(&[
+        "inspect-pixel",
+        &scene,
+        "--width",
+        "5",
+        "--height",
+        "3",
+        "--spp",
+        "1",
+        "--x",
+        "5",
+        "--y",
+        "1",
+    ]);
+    assert!(!outside.status.success());
+    assert!(String::from_utf8_lossy(&outside.stderr).contains("outside the image"));
+}
+
+#[test]
+fn diff_prints_metrics_and_fails_independent_thresholds() {
+    let scratch = Scratch::new();
+    let black = scratch.path("black.exr");
+    let white = scratch.path("white.exr");
+    Framebuffer::new(1, 1, vec![Rgb::ZERO])
+        .unwrap()
+        .write_exr(&black)
+        .unwrap();
+    Framebuffer::new(1, 1, vec![Rgb::ONE])
+        .unwrap()
+        .write_exr(&white)
+        .unwrap();
+
+    let stdout = success(&[
+        "diff",
+        &black,
+        &black,
+        "--max-rmse",
+        "0",
+        "--max-mae",
+        "0",
+        "--json",
+    ]);
+    let metrics: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(metrics["rmse"], 0.0);
+    assert_eq!(metrics["mae"], 0.0);
+
+    for threshold in ["--max-rmse", "--max-mae"] {
+        let result = cli(&["diff", &black, &white, threshold, "0.9", "--json"]);
+        assert!(!result.status.success(), "{threshold} should fail");
+        let metrics: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(metrics["rmse"], 1.0);
+        assert_eq!(metrics["per_channel"][1]["max_abs_error"], 1.0);
+    }
+}

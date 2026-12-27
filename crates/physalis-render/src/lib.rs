@@ -1,13 +1,21 @@
 //! CPU path tracing and instrumentation boundaries.
 
+mod error;
+mod framebuffer;
+mod integrator;
 mod recording;
+mod scene;
 
 use physalis_math::Vec3;
 
+pub use error::RenderError;
+pub use framebuffer::{ChannelMetrics, Framebuffer, ImageDiff, preview_srgb};
+pub use integrator::{RenderConfig, SamplerKind, render, render_pixel_trace};
 pub use recording::{
-    Hit, Miss, Nee, NoOpRecorder, PathRecorder, PrimaryRay, Scatter, Subsurface, Terminate,
-    TerminateReason,
+    BounceTrace, Emission, Hit, LightSource, Miss, Nee, NoOpRecorder, PathRecorder, PixelTrace,
+    PrimaryRay, SampleTrace, Scatter, Subsurface, Terminate, TerminateReason, TraceRecorder,
 };
+pub use scene::CompiledScene;
 
 /// A path tracer with a statically dispatched recorder.
 pub struct PathTracer<R: PathRecorder = NoOpRecorder> {
