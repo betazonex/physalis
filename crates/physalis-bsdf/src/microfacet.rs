@@ -27,14 +27,14 @@ impl Interface {
         }
     }
 
-    pub fn new(cosine: f32, eta: f64) -> Self {
+    pub fn new(cosine: f64, eta: f64) -> Self {
         if eta == 1.0 {
             return Self {
                 reflectance: 0.0,
-                transmitted_cosine: f64::from(cosine),
+                transmitted_cosine: cosine,
             };
         }
-        let co = f64::from(cosine.clamp(0.0, 1.0));
+        let co = cosine.clamp(0.0, 1.0);
         let sin_t_squared = (1.0 - co * co) / (eta * eta);
         if sin_t_squared >= 1.0 {
             return Self {

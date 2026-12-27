@@ -289,25 +289,28 @@ impl OpenPbrBsdf {
             if self.smooth {
                 return lobes;
             }
-            if let Some(h) = reflection_half(wo, wi) {
-                let cos = wo.dot(h);
-                let single = self.ggx.density(h) * self.ggx.geometry_over_cosines(wo, wi) * 0.25;
-                if let Some((table, factor)) = &self.conductor_energy {
-                    let multiple = table.at(wo.z).loss * loss_shape(table, wi.z);
-                    lobes.metallic = conductor_fresnel(self.metal, self.specular, cos)
-                        * (single * self.metal_weight)
-                        + *factor * multiple;
-                }
-                if let Some(energy) = &self.dielectric_energy {
-                    let index = side.index();
-                    let table = &energy.sides[index];
-                    let multiple = (1.0 - energy.cross_probability[index])
-                        * table.at(wo.z).loss
-                        * loss_shape(table, wi.z);
-                    let fresnel = Interface::new(cos, eta).reflectance;
-                    lobes.specular = self.dielectric_tint(side)
-                        * (self.reflection_weight * (single * fresnel + multiple));
-                }
+            // Both directions face the same hemisphere, so their sum has
+            // positive z. Its length gives a symmetric half-angle cosine
+            // without rounding across the critical angle in either order.
+            let sum = wo.as_dvec3().normalize() + wi.as_dvec3().normalize();
+            let length = sum.length();
+            let h = (sum / length).as_vec3();
+            let cos = 0.5 * length;
+            let single = self.ggx.density(h) * self.ggx.geometry_over_cosines(wo, wi) * 0.25;
+            if let Some((table, factor)) = &self.conductor_energy {
+                let multiple = table.reflection_loss(wo.z, wi.z);
+                lobes.metallic = conductor_fresnel(self.metal, self.specular, cos as f32)
+                    * (single * self.metal_weight)
+                    + *factor * multiple;
+            }
+            if let Some(energy) = &self.dielectric_energy {
+                let index = side.index();
+                let table = &energy.sides[index];
+                let multiple =
+                    (1.0 - energy.cross_probability[index]) * table.reflection_loss(wo.z, wi.z);
+                let fresnel = Interface::new(cos, eta).reflectance;
+                lobes.specular = self.dielectric_tint(side)
+                    * (self.reflection_weight * (single * fresnel + multiple));
             }
         } else if self.transmission != Rgb::ZERO {
             if let Some(energy) = &self.dielectric_energy {
@@ -334,7 +337,7 @@ impl OpenPbrBsdf {
             return 0.0;
         }
         let albedo = self.dielectric_energy.as_ref().map_or_else(
-            || Interface::new(mu, side.eta(self.ior)).reflectance,
+            || Interface::new(f64::from(mu), side.eta(self.ior)).reflectance,
             |energy| {
                 let i = side.index();
                 let a = energy.sides[i].at(mu);
@@ -418,7 +421,7 @@ impl OpenPbrBsdf {
                     .into_iter()
                     .filter_map(|w| reflection_half(wo, w))
                     .map(|h| {
-                        let f = Interface::new(wo.dot(h), eta).reflectance;
+                        let f = Interface::new(f64::from(wo.dot(h)), eta).reflectance;
                         self.ggx.reflection_pdf(wo, h)
                             * (1.0 - self.transmission_probability(side, f))
                     })
@@ -485,7 +488,7 @@ impl OpenPbrBsdf {
                 (wi_z(w), LobeKind::Metallic)
             }
             Group::Dielectric(u) if self.smooth || self.ior == 1.0 => {
-                let f = Interface::new(wo.z, side.eta(self.ior)).reflectance;
+                let f = Interface::new(f64::from(wo.z), side.eta(self.ior)).reflectance;
                 let lobe = if u < self.transmission_probability(side, f) {
                     LobeKind::DielectricTransmission
                 } else {
@@ -545,7 +548,7 @@ impl OpenPbrBsdf {
         }
         let h = self.ggx.sample_visible(wo, u_dir);
         let eta = side.eta(self.ior);
-        let interface = Interface::new(wo.dot(h), eta);
+        let interface = Interface::new(f64::from(wo.dot(h)), eta);
         if remap(u - p, 1.0 - p) < self.transmission_probability(side, interface.reflectance) {
             let wi = interface.refract(wo, h, eta);
             Some((flip_z(wi_z(wi)), LobeKind::DielectricTransmission))
@@ -562,7 +565,7 @@ impl OpenPbrBsdf {
         mode: TransportMode,
     ) -> Option<BsdfSample> {
         let eta = side.eta(self.ior);
-        let interface = Interface::new(wo.z, eta);
+        let interface = Interface::new(f64::from(wo.z), eta);
         let t = self.transmission_probability(side, interface.reflectance);
         let mixture = self.mixture[side.index()];
         let (wi, value, pdf, eta) = if lobe == LobeKind::DielectricTransmission {

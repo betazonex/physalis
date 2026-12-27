@@ -75,6 +75,14 @@ impl AlbedoTable {
         self.nodes.iter().map(|&(cosine, _)| cosine)
     }
 
+    pub fn reflection_loss(&self, mu_o: f32, mu_i: f32) -> f32 {
+        if self.average_loss > 0.0 {
+            self.at(mu_o).loss * self.at(mu_i).loss / (PI * self.average_loss)
+        } else {
+            0.0
+        }
+    }
+
     pub fn at(&self, cosine: f32) -> Albedo {
         let index = self.nodes.partition_point(|(mu, _)| *mu < cosine);
         if index == 0 {
@@ -104,7 +112,7 @@ fn integrate(ggx: Ggx, mu: f32, eta: Option<f64>, samples: &[[f32; 2]]) -> Albed
         };
         let (f, transmitted) = match eta {
             Some(eta) => {
-                let interface = Interface::new(wo.dot(h), eta);
+                let interface = Interface::new(f64::from(wo.dot(h)), eta);
                 let mut transmitted = 0.0;
                 if interface.reflectance < 1.0 {
                     let wi = interface.refract(wo, h, eta);
@@ -167,7 +175,7 @@ impl DielectricEnergy {
         let escape = (0..128)
             .map(|i| {
                 let mu = (i as f32 + 0.5) / 128.0;
-                2.0 * mu * (1.0 - Interface::new(mu, ior).reflectance) / 128.0
+                2.0 * mu * (1.0 - Interface::new(f64::from(mu), ior).reflectance) / 128.0
             })
             .sum::<f32>()
             .min(1.0);

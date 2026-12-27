@@ -436,6 +436,24 @@ fn close(a: Rgb, b: Rgb, tolerance: f32) {
 }
 
 #[test]
+fn high_contrast_critical_reflection_is_reciprocal() {
+    let bsdf = material(OpenPbrParams {
+        base_color: [1.0; 3],
+        specular_ior: 4.0,
+        specular_ior_level: 1.0,
+        specular_roughness: 0.01,
+        ..OpenPbrParams::default()
+    });
+    let wo = Vec3::new(0.08209408, 0.0, -0.9966246);
+    let wi = Vec3::new(-0.08178826, 0.0007834594, -0.9966495);
+    let forward = bsdf.eval(wo, wi);
+    let reverse = bsdf.eval(wi, wo);
+    println!("Critical reflection forward {forward:?}, reverse {reverse:?}");
+    assert!(forward.is_finite() && forward.luminance() > 0.0);
+    close(forward, reverse, 1e-7);
+}
+
+#[test]
 fn reflection_is_reciprocal_and_refraction_is_adjoint() {
     let bsdf = material(OpenPbrParams {
         base_metalness: 0.3,
