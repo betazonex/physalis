@@ -1,0 +1,56 @@
+# Physalis
+
+Physalis is an OpenPBR material lab and glass-box CPU path tracer built in pure
+Rust. Its goal is to let you tune a material, inspect how it scatters light, and
+follow the decisions that turn a camera ray into a pixel.
+
+- **Pure Rust.** The core builds on Linux and macOS without C or C++ build
+  dependencies or system GUI packages.
+- **Glass-Box First.** A generic `PathRecorder` provides hooks for individual
+  path events. The material lab will pair path inspection with live BRDF lobe
+  cross-sections and White Furnace diagnostics.
+- **Cross-platform desktop.** The M2 editor will use Iced and wgpu for material
+  controls, a rendered preview, and diagnostic plots.
+
+## Workspace
+
+| Crate | Role |
+| --- | --- |
+| `physalis-math` | Shared vectors and rays |
+| `physalis-bsdf` | OpenPBR parameters and scattering diagnostics |
+| `physalis-mtlx` | MaterialX interchange for an OpenPBR subset |
+| `physalis-scene` | Native `.physalis.json` scene documents |
+| `physalis-render` | CPU path tracer, recording hooks, and denoiser boundary |
+| `physalis-cli` | Command-line entry point |
+| `physalis-gui` | Desktop entry point |
+
+## Roadmap
+
+| Milestone | Scope |
+| --- | --- |
+| M0 - Bootstrap | Workspace, API skeletons, native scene stub, and CI |
+| M1 - Rendering core | CPU path tracing, OpenPBR scattering, and diagnostic evaluation |
+| M2 - Desktop material lab | Iced and wgpu preview, material editor, and live diagnostic plots |
+| M3 - Scene and material interchange | Expand the native scene format and implement the OpenPBR MaterialX subset |
+| M4 - Render refinement | Improve performance and convergence, and evaluate optional denoising |
+
+M0 provides a CLI with help and version flags and a desktop placeholder. See
+[the architecture](docs/architecture.md) for the crate graph and planned APIs.
+
+## Build and test
+
+Use stable Rust with the `rustfmt` and `clippy` components. The workspace
+uses Rust 2024 and declares Rust 1.85 as its minimum supported version.
+
+```sh
+cargo build --workspace
+cargo run -p physalis-cli -- --help
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+## License
+
+Physalis is dual-licensed under [MIT](LICENSE-MIT) OR
+[Apache-2.0](LICENSE-APACHE), at your option.
