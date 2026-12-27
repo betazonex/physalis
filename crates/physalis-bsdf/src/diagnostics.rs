@@ -35,7 +35,8 @@ pub struct LobeSample {
 /// Angles are in radians. The reference angle theta_i is measured from +Z in
 /// [0, π]. Angles greater than π/2 place it inside the material. Samples are
 /// spaced around the full circle, with centers in (-π, π). Delta events are
-/// excluded from the cross-section. Invalid angles or zero samples return None.
+/// excluded from the cross-section. Reference angles in the grazing band
+/// `|cos(theta_i)| < 1e-7`, invalid angles, and zero samples return None.
 #[must_use]
 pub fn lobe_cross_section(
     bsdf: &OpenPbrBsdf,
@@ -101,7 +102,8 @@ impl FurnaceReport {
 
 /// Estimates directional albedo and outgoing radiance using independent BSDF samples.
 ///
-/// Angles follow [lobe_cross_section]. Delta events are included. The power
+/// Angles follow [lobe_cross_section]. A reference angle in the grazing band
+/// `|cos(theta_i)| < 1e-7` makes the sweep return None. Delta events are included. The power
 /// estimate removes the transmission IOR factor so it can be compared to one
 /// on both sides of an interface. Radiance retains that factor because equal
 /// radiance on both sides does not imply equal optical power. A sweep requires

@@ -14,7 +14,7 @@ pub use surface::{
 
 /// Core OpenPBR Surface parameters in linear RGB.
 ///
-/// Serialization and deserialization require every component to be finite.
+/// Serialization, deserialization, and BSDF construction enforce [Self::validate].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenPbrParams {
     /// Weight of the dielectric base and of the conductor normal-incidence color.
@@ -29,17 +29,17 @@ pub struct OpenPbrParams {
     /// Base metalness in the range from zero to one.
     #[serde(with = "finite")]
     pub base_metalness: f32,
-    /// Weight of specular reflection.
+    /// Multiplier on dielectric normal-incidence reflectance and on the conductor lobe.
     #[serde(default = "one", with = "finite")]
     pub specular_weight: f32,
-    /// Dielectric reflection tint and conductor F82 edge tint in linear RGB.
+    /// Exterior dielectric reflection tint and conductor F82 edge tint in linear RGB.
     #[serde(default = "white", with = "finite")]
     pub specular_color: [f32; 3],
     /// Perceptual specular roughness. GGX alpha is its square.
     #[serde(with = "finite")]
     pub specular_roughness: f32,
     /// Interior index of refraction relative to the exterior.
-    #[serde(default = "default_ior", with = "finite")]
+    #[serde(default = "default_ior", with = "finite::ior")]
     pub specular_ior: f32,
     /// Multiplies dielectric normal-incidence reflectance by twice this value.
     ///
@@ -85,5 +85,30 @@ impl Default for OpenPbrParams {
             transmission_weight: 0.0,
             transmission_color: white(),
         }
+    }
+}
+
+impl OpenPbrParams {
+    /// Validates the supported parameter ranges.
+    ///
+    /// All components must be finite. Colors, weights, metalness, roughness,
+    /// and IOR level must be in [0, 1]. The IOR must be strictly positive.
+    pub fn validate(&self) -> Result<(), InvalidMaterial> {
+        use finite::UnitRange;
+
+        self.base_color.validate()?;
+        self.specular_color.validate()?;
+        self.transmission_color.validate()?;
+        [
+            self.base_weight,
+            self.base_diffuse_roughness,
+            self.base_metalness,
+            self.specular_weight,
+            self.specular_roughness,
+            self.specular_ior_level,
+            self.transmission_weight,
+        ]
+        .validate()?;
+        finite::ior::validate(self.specular_ior)
     }
 }

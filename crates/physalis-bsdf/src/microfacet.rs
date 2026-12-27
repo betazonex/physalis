@@ -15,19 +15,18 @@ pub(crate) fn reflect(wo: Vec3, h: Vec3) -> Vec3 {
 /// The microfacet interface shared by Fresnel and Snell's law.
 pub(crate) struct Interface {
     pub reflectance: f32,
-    pub transmitted_cosine: f32,
+    pub transmitted_cosine: f64,
 }
 
 impl Interface {
-    pub fn new(cosine: f32, eta: f32) -> Self {
+    pub fn new(cosine: f32, eta: f64) -> Self {
         if eta == 1.0 {
             return Self {
                 reflectance: 0.0,
-                transmitted_cosine: cosine,
+                transmitted_cosine: f64::from(cosine),
             };
         }
         let co = f64::from(cosine.clamp(0.0, 1.0));
-        let eta = f64::from(eta);
         let sin_t_squared = (1.0 - co * co) / (eta * eta);
         if sin_t_squared >= 1.0 {
             return Self {
@@ -36,17 +35,23 @@ impl Interface {
             };
         }
         let ct = (1.0 - sin_t_squared).sqrt();
-        let s = (co - eta * ct) / (co + eta * ct);
-        let p = (eta * co - ct) / (eta * co + ct);
         Self {
-            reflectance: (0.5 * (s * s + p * p)) as f32,
-            transmitted_cosine: ct as f32,
+            reflectance: dielectric_fresnel(co, ct, 1.0, eta),
+            transmitted_cosine: ct,
         }
     }
 
-    pub fn refract(&self, wo: Vec3, h: Vec3, eta: f32) -> Vec3 {
-        -wo / eta + (wo.dot(h) / eta - self.transmitted_cosine) * h
+    pub fn refract(&self, wo: Vec3, h: Vec3, eta: f64) -> Vec3 {
+        let wo = wo.as_dvec3();
+        let h = h.as_dvec3();
+        (-wo / eta + (wo.dot(h) / eta - self.transmitted_cosine) * h).as_vec3()
     }
+}
+
+fn dielectric_fresnel(co: f64, ct: f64, incident: f64, transmitted: f64) -> f32 {
+    let s = (incident * co - transmitted * ct) / (incident * co + transmitted * ct);
+    let p = (transmitted * co - incident * ct) / (transmitted * co + incident * ct);
+    (0.5 * (s * s + p * p)) as f32
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -128,28 +133,29 @@ pub(crate) fn reflection_half(wo: Vec3, wi: Vec3) -> Option<Vec3> {
 
 pub(crate) struct Refraction {
     pub half: Vec3,
-    /// The squared half-vector Jacobian denominator.
-    pub denominator: f32,
-    pub cos_in: f32,
+    pub cos_out: f32,
+    pub jacobian: f32,
     pub fresnel: f32,
 }
 
 impl Refraction {
-    pub fn new(wo: Vec3, wi: Vec3, eta: f32) -> Option<Self> {
-        // Near matched indices, the tangential components nearly cancel.
-        let sum = wo.as_dvec3() + f64::from(eta) * wi.as_dvec3();
-        let half = (sum.try_normalize()? * sum.z.signum()).as_vec3();
+    pub fn new(wo: Vec3, wi: Vec3, [incident, transmitted]: [f64; 2]) -> Option<Self> {
+        // In either direction the same index-weighted vectors cancel near
+        // index matching. Use that common sum for the normal and Jacobian.
+        let wo = wo.as_dvec3();
+        let wi = wi.as_dvec3();
+        let sum = incident * wo + transmitted * wi;
+        let half = sum.try_normalize()? * sum.z.signum();
         let cos_out = wo.dot(half);
         let cos_in = -wi.dot(half);
         if half.z <= 0.0 || cos_out <= 0.0 || cos_in <= 0.0 {
             return None;
         }
-        let fresnel = Interface::new(cos_out, eta).reflectance;
         Some(Self {
-            half,
-            denominator: sum.length_squared() as f32,
-            cos_in,
-            fresnel,
+            half: half.as_vec3(),
+            cos_out: cos_out as f32,
+            jacobian: (transmitted * transmitted * cos_in / sum.length_squared()) as f32,
+            fresnel: dielectric_fresnel(cos_out, cos_in, incident, transmitted),
         })
     }
 }

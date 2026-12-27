@@ -22,12 +22,12 @@ pub(crate) struct AlbedoTable {
 }
 
 impl AlbedoTable {
-    pub fn new(ggx: Ggx, roughness: f32, eta: Option<f32>) -> Self {
+    pub fn new(ggx: Ggx, roughness: f32, eta: Option<f64>) -> Self {
         let mut cosines: Vec<_> = (0..=COSINE_INTERVALS)
             .map(|i| (i as f32 / COSINE_INTERVALS as f32).powi(2))
             .collect();
         if let Some(eta) = eta.filter(|eta| *eta < 1.0) {
-            let critical = (1.0 - eta * eta).sqrt();
+            let critical = (1.0 - eta * eta).sqrt() as f32;
             let width = (roughness * roughness).max(1e-4);
             for offset in [
                 -16.0, -8.0, -4.0, -2.0, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0,
@@ -78,7 +78,7 @@ impl AlbedoTable {
     }
 }
 
-fn integrate(ggx: Ggx, mu: f32, eta: Option<f32>, samples: &[[f32; 2]]) -> Albedo {
+fn integrate(ggx: Ggx, mu: f32, eta: Option<f64>, samples: &[[f32; 2]]) -> Albedo {
     let wo = Vec3::new((1.0 - mu * mu).sqrt(), 0.0, mu);
     let mut reflection = 0.0_f64;
     let mut loss = 0.0_f64;
@@ -143,12 +143,15 @@ pub(crate) struct DielectricEnergy {
 }
 
 impl DielectricEnergy {
-    pub fn new(ggx: Ggx, roughness: f32, ior: f32) -> Self {
+    pub fn new(ggx: Ggx, roughness: f32, ior: f64) -> Self {
         let outside = AlbedoTable::new(ggx, roughness, Some(ior));
         let inside = AlbedoTable::new(ggx, roughness, Some(ior.recip()));
         // Balance exchange in projected optical measure (n² cos(theta) dω).
         // The shared budget is bounded by each side's missing single scatter.
-        let budgets = [outside.average_loss, ior * ior * inside.average_loss];
+        let budgets = [
+            outside.average_loss,
+            (ior * ior) as f32 * inside.average_loss,
+        ];
         let escape = (0..128)
             .map(|i| {
                 let mu = (i as f32 + 0.5) / 128.0;

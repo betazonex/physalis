@@ -38,7 +38,7 @@ fn glass(roughness: f32) -> OpenPbrParams {
 }
 
 fn material(params: OpenPbrParams) -> OpenPbrBsdf {
-    OpenPbrBsdf::new(&params).expect("finite material")
+    OpenPbrBsdf::new(&params).expect("valid material")
 }
 
 fn furnace(bsdf: &OpenPbrBsdf, angles: &[f32]) -> FurnaceReport {
@@ -98,18 +98,157 @@ fn white_furnace_dielectric_from_both_media() {
 }
 
 #[test]
-fn white_furnace_layered_diffuse_and_dielectric() {
-    for roughness in [0.0, 0.02, 0.25, 0.5, 0.8, 1.0] {
-        let bsdf = material(OpenPbrParams {
-            base_color: [1.0; 3],
-            base_diffuse_roughness: 0.65,
-            specular_roughness: roughness,
-            ..OpenPbrParams::default()
-        });
-        let report = furnace(&bsdf, &ANGLES);
-        println!("Layered {roughness}: {:?}", albedos(&report));
-        assert!(report.conserves_energy(0.009), "{report:?}");
+fn white_furnace_layered_and_mixed_dielectrics() {
+    let angles = [ANGLES[0], ANGLES[1], ANGLES[2], 0.1_f32.acos()];
+    for metalness in [0.0, 0.5] {
+        for (roughness, diffuse_roughness) in [
+            (0.0, 0.0),
+            (0.02, 0.65),
+            (0.25, 0.65),
+            (0.5, 0.65),
+            (0.8, 0.65),
+            (1.0, 0.65),
+        ] {
+            let bsdf = material(OpenPbrParams {
+                base_color: [1.0; 3],
+                base_metalness: metalness,
+                base_diffuse_roughness: diffuse_roughness,
+                specular_roughness: roughness,
+                specular_ior: 1.5,
+                ..OpenPbrParams::default()
+            });
+            let report = furnace(&bsdf, &angles);
+            println!(
+                "Layered metalness {metalness}, roughness {roughness}: {:?}",
+                albedos(&report)
+            );
+            assert_lossless(&report, 0.006);
+
+            if roughness == 0.0 {
+                // Axisymmetric Lambertian substrate. Integrate its solid-angle
+                // density separately from the discrete mirror contribution.
+                for theta in angles {
+                    let wo = angle(theta);
+                    let mirror = bsdf.sample(wo, 0.999, [0.5; 2]).unwrap();
+                    assert!(mirror.is_delta);
+                    let continuous: f64 = (0..8192)
+                        .map(|i| {
+                            let mu = (i as f32 + 0.5) / 8192.0;
+                            let wi = Vec3::new((1.0 - mu * mu).sqrt(), 0.0, mu);
+                            f64::from(bsdf.eval(wo, wi).to_array()[0] * mu)
+                        })
+                        .sum::<f64>()
+                        * f64::from(TAU)
+                        / 8192.0;
+                    let total = continuous + f64::from(mirror.value.to_array()[0]);
+                    assert!((total - 1.0).abs() < 2e-6, "{metalness}, {wo:?}, {total}");
+                }
+            }
+        }
     }
+}
+
+#[test]
+fn dielectric_weight_modulates_ior_and_keeps_glass_lossless() {
+    let mut params = glass(0.0);
+    params.specular_weight = 0.0;
+    let matched = material(params.clone());
+    for wo in [Vec3::Z, angle(0.65), -angle(0.65), -angle(1.3)] {
+        for selector in [0.0, 0.99, 1.0 - f32::EPSILON] {
+            let sample = matched.sample(wo, selector, [0.5; 2]).unwrap();
+            assert!(sample.is_delta && sample.wi.abs_diff_eq(-wo, 1e-6));
+            assert_eq!(sample.lobe, LobeKind::DielectricTransmission);
+            assert_eq!(sample.pdf, 1.0);
+            assert_eq!(sample.eta, 1.0);
+            assert_eq!(sample.value, Rgb::ONE);
+        }
+    }
+
+    for weight in [0.25, 0.5, 0.75] {
+        params.specular_weight = weight;
+        let smooth = material(params.clone());
+        let reflection = smooth.sample(Vec3::Z, 0.9999, [0.5; 2]).unwrap();
+        let transmission = smooth.sample(Vec3::Z, 0.0, [0.5; 2]).unwrap();
+        let root = (0.04 * weight).sqrt();
+        assert_eq!(reflection.lobe, LobeKind::SpecularReflection);
+        close(reflection.value, Rgb::ONE * (0.04 * weight), 1e-6);
+        assert!((reflection.pdf - 0.04 * weight).abs() < 1e-7);
+        assert!((transmission.eta - (1.0 + root) / (1.0 - root)).abs() < 1e-6);
+
+        let rough = material(OpenPbrParams {
+            specular_roughness: 0.5,
+            ..params.clone()
+        });
+        let report = furnace(&rough, &[0.0, 1.3, PI - 1.3, PI]);
+        println!("Glass weight {weight}: {:?}", albedos(&report));
+        assert_lossless(&report, 0.004);
+    }
+}
+
+#[test]
+fn dielectric_reflection_is_tinted_only_from_the_exterior() {
+    let black = material(OpenPbrParams {
+        specular_color: [0.0; 3],
+        ..glass(0.0)
+    });
+    let inside = Vec3::new(3.0_f32.sqrt() * 0.5, 0.0, -0.5);
+    for selector in [0.0, 0.5, 1.0 - f32::EPSILON] {
+        let tir = black.sample(inside, selector, [0.5; 2]).unwrap();
+        assert!(tir.is_delta && tir.wi.abs_diff_eq(Vec3::new(-inside.x, 0.0, -0.5), 1e-6));
+        assert_eq!(tir.lobe, LobeKind::SpecularReflection);
+        assert_eq!(tir.pdf, 1.0);
+        assert_eq!(tir.value, Rgb::ONE);
+    }
+    let exterior = black.sample(Vec3::Z, 0.999, [0.5; 2]).unwrap();
+    assert_eq!(exterior.lobe, LobeKind::DielectricTransmission);
+    assert_eq!(exterior.pdf, 1.0);
+    close(exterior.value, Rgb::ONE * (0.96 / 2.25), 1e-6);
+
+    let tint = [0.0, 0.25, 0.5];
+    let tinted_smooth = material(OpenPbrParams {
+        specular_color: tint,
+        ..glass(0.0)
+    });
+    let reflection = tinted_smooth.sample(Vec3::Z, 0.999, [0.5; 2]).unwrap();
+    assert_eq!(reflection.lobe, LobeKind::SpecularReflection);
+    close(reflection.value, Rgb::from_array(tint) * 0.04, 1e-6);
+
+    let tinted_rough = material(OpenPbrParams {
+        specular_color: tint,
+        ..glass(0.65)
+    });
+    let white_rough = material(glass(0.65));
+    for wo in [Vec3::Z, inside] {
+        let wi = Vec3::new(-wo.x, 0.0, wo.z);
+        let white = white_rough.eval(wo, wi);
+        assert!(white.luminance() > 0.0);
+        let factor = if wo.z > 0.0 {
+            Rgb::from_array(tint)
+        } else {
+            Rgb::ONE
+        };
+        close(tinted_rough.eval(wo, wi), white * factor, 1e-6);
+    }
+}
+
+#[test]
+fn nearly_matched_transmission_is_reciprocal() {
+    let ior = 1.0002;
+    let bsdf = material(OpenPbrParams {
+        specular_ior: ior,
+        ..glass(0.01)
+    });
+    let wo = Vec3::new(0.6, 0.0, 0.8);
+    let wi = Vec3::new(-0.59988004, 0.0, -0.800_090_015_f64 as f32);
+    let forward = bsdf.eval(wo, wi);
+    let reverse = bsdf.eval(wi, wo);
+    assert!(forward.is_finite() && forward.luminance() > 1e14);
+    close(forward * (ior * ior), reverse, 1e-6);
+    close(
+        bsdf.eval_with_mode(wo, wi, TransportMode::Importance),
+        reverse,
+        1e-6,
+    );
 }
 
 fn sphere([u, v]: [f32; 2]) -> Vec3 {
@@ -134,6 +273,10 @@ fn continuous_pdf_normalizes_and_samples_match_queries() {
             ..OpenPbrParams::default()
         },
         glass(0.7),
+        OpenPbrParams {
+            specular_color: [0.0; 3],
+            ..glass(0.7)
+        },
         OpenPbrParams {
             base_metalness: 0.4,
             transmission_weight: 0.8,
@@ -396,6 +539,10 @@ fn diagnostics_expose_lobes_and_repeat_identically() {
     assert!(white_furnace(&bsdf, &[0.0], 1, SEED).is_none());
     assert!(lobe_cross_section(&bsdf, f32::NAN, 127).is_none());
     assert!(lobe_cross_section(&bsdf, 0.0, 0).is_none());
+    let grazing = PI / 2.0;
+    assert!(grazing.cos().abs() < 1e-7);
+    assert!(lobe_cross_section(&bsdf, grazing, 127).is_none());
+    assert!(white_furnace(&bsdf, &[0.0, grazing], 1024, SEED).is_none());
 }
 
 #[test]
@@ -459,5 +606,63 @@ fn serde_defaults_round_trip_and_reject_non_finite_parameters() {
             assert!(serde_json::to_string(&bad).is_err(), "{i}");
             assert!(OpenPbrBsdf::new(&bad).is_err(), "{i}");
         }
+    }
+}
+
+#[test]
+fn physical_ranges_are_shared_by_serde_and_runtime() {
+    let valid = OpenPbrParams {
+        specular_ior: 1.0,
+        ..OpenPbrParams::default()
+    };
+    let json = serde_json::to_value(&valid).unwrap();
+    assert_eq!(
+        serde_json::from_value::<OpenPbrParams>(json.clone()).unwrap(),
+        valid
+    );
+    assert!(OpenPbrBsdf::try_from(valid.clone()).is_ok());
+
+    for (key, invalid) in [
+        ("base_color", serde_json::json!([-0.1, 0.0, 1.0])),
+        ("specular_color", serde_json::json!([1.0, 1.1, 0.0])),
+        ("transmission_color", serde_json::json!([1.0, 1.0, -0.1])),
+        ("base_weight", serde_json::json!(-0.1)),
+        ("base_metalness", serde_json::json!(2.0)),
+        ("base_diffuse_roughness", serde_json::json!(1.1)),
+        ("specular_roughness", serde_json::json!(-0.2)),
+        ("specular_weight", serde_json::json!(1.1)),
+        ("specular_ior", serde_json::json!(0.0)),
+        ("specular_ior_level", serde_json::json!(-0.1)),
+        ("transmission_weight", serde_json::json!(1.1)),
+    ] {
+        let mut wire = json.clone();
+        wire[key] = invalid;
+        assert!(
+            serde_json::from_value::<OpenPbrParams>(wire).is_err(),
+            "{key}"
+        );
+    }
+
+    for bad in [
+        OpenPbrParams {
+            base_color: [-0.1, 0.0, 1.0],
+            ..valid.clone()
+        },
+        OpenPbrParams {
+            base_metalness: 2.0,
+            ..valid.clone()
+        },
+        OpenPbrParams {
+            specular_roughness: -0.2,
+            ..valid.clone()
+        },
+        OpenPbrParams {
+            specular_ior: 0.0,
+            ..valid
+        },
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+        assert!(serde_json::to_value(&bad).is_err(), "{bad:?}");
+        assert!(OpenPbrBsdf::try_from(bad.clone()).is_err(), "{bad:?}");
     }
 }
