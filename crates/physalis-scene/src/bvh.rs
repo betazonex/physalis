@@ -1,0 +1,651 @@
+use physalis_math::{Aabb, DVec3, Normal3, Point3, Ray, RaySlabs, Transform, Vec2};
+
+use crate::{MeshError, TriangleMesh};
+
+const BINS: usize = 16;
+const MAX_DEPTH: usize = 48;
+const SMALL_LEAF: usize = 4;
+
+/// A world-space ray-triangle intersection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hit {
+    /// Parameter along the input ray.
+    pub t: f32,
+    /// World-space position.
+    pub position: Point3,
+    /// Unit winding normal, oriented against the incident ray.
+    pub geometric_normal: Normal3,
+    /// Unit interpolated normal in the geometric normal's hemisphere.
+    pub shading_normal: Normal3,
+    /// Interpolated texture coordinate, or zero if the mesh has no UVs.
+    pub uv: Vec2,
+    /// Index of the source mesh.
+    pub mesh_index: usize,
+    /// Index of the triangle in its source mesh.
+    pub primitive_index: usize,
+    /// Index of the assigned material.
+    pub material_index: usize,
+    /// Index in the scene's instance list, if the mesh was explicitly instanced.
+    pub instance_index: Option<usize>,
+    /// Whether the winding normal faces the ray.
+    pub front_face: bool,
+}
+
+/// A flat, binned surface area heuristic hierarchy over triangles.
+#[derive(Debug, Default)]
+pub struct Bvh {
+    nodes: Vec<Node>,
+    triangles: Vec<Triangle>,
+}
+
+#[derive(Debug)]
+struct Node {
+    bounds: Aabb,
+    kind: NodeKind,
+}
+
+#[derive(Debug)]
+enum NodeKind {
+    Leaf { start: usize, end: usize },
+    Branch { right: usize },
+}
+
+#[derive(Debug)]
+struct Triangle {
+    positions: [Point3; 3],
+    normals: Option<[DVec3; 3]>,
+    uvs: Option<[Vec2; 3]>,
+    winding_normal: Normal3,
+    mesh_index: usize,
+    primitive_index: usize,
+    material_index: usize,
+    instance_index: Option<usize>,
+}
+
+struct BuildPrimitive {
+    bounds: Aabb,
+    center: Point3,
+    triangle: Triangle,
+}
+
+impl Bvh {
+    /// Builds the hierarchy from meshes already positioned in world space.
+    ///
+    /// # Errors
+    ///
+    /// Returns a mesh error if the vertices, attributes, or indices are invalid.
+    pub fn build(meshes: &[TriangleMesh]) -> Result<Self, MeshError> {
+        Self::build_placed(
+            meshes
+                .iter()
+                .enumerate()
+                .map(|(index, mesh)| (index, mesh, None, Transform::IDENTITY)),
+        )
+    }
+
+    pub(crate) fn build_placed<'a>(
+        meshes: impl IntoIterator<Item = (usize, &'a TriangleMesh, Option<usize>, Transform)>,
+    ) -> Result<Self, MeshError> {
+        let mut primitives = Vec::new();
+        for (mesh_index, mesh, instance_index, transform) in meshes {
+            mesh.validate()?;
+            let normal_matrix = transform.inverse().matrix().as_dmat4().transpose();
+            for (primitive_index, vertex_indices) in mesh.indices.iter().enumerate() {
+                let indices = vertex_indices.map(|i| i as usize);
+                let positions = indices.map(|i| transform.transform_point(mesh.positions[i]));
+                if !positions.iter().all(|point| point.is_finite()) {
+                    return Err(MeshError::Invalid(
+                        "transformed positions must contain only finite floats",
+                    ));
+                }
+                let [a, b, c] = positions.map(|v| v.as_dvec3());
+                let Some(winding_normal) = (b - a).cross(c - a).try_normalize() else {
+                    continue;
+                };
+                let normals = mesh.normals.as_ref().map(|normals| {
+                    indices.map(|i| normal_matrix.transform_vector3(normals[i].as_dvec3()))
+                });
+                let uvs = mesh.uvs.as_ref().map(|uvs| indices.map(|i| uvs[i]));
+                let bounds = positions
+                    .into_iter()
+                    .map(Aabb::from_point)
+                    .fold(Aabb::EMPTY, Aabb::union);
+                primitives.push(BuildPrimitive {
+                    bounds,
+                    center: bounds.centroid(),
+                    triangle: Triangle {
+                        positions,
+                        normals,
+                        uvs,
+                        winding_normal: winding_normal.as_vec3(),
+                        mesh_index,
+                        primitive_index,
+                        material_index: mesh.material_index,
+                        instance_index,
+                    },
+                });
+            }
+        }
+        let mut nodes = Vec::new();
+        if !primitives.is_empty() {
+            build_node(&mut primitives, &mut nodes, 0, 0);
+        }
+        Ok(Self {
+            nodes,
+            triangles: primitives
+                .into_iter()
+                .map(|primitive| primitive.triangle)
+                .collect(),
+        })
+    }
+
+    /// Returns the nearest hit on the ray's inclusive interval.
+    #[must_use]
+    pub fn closest_hit(&self, ray: &Ray) -> Option<Hit> {
+        let (triangle, intersection) = self.trace::<false>(ray, ray.tmax)?;
+        Some(triangle.hit(ray, intersection))
+    }
+
+    /// Checks visibility up to the smaller of `max_t` and the ray's upper bound.
+    #[must_use]
+    pub fn any_hit(&self, ray: &Ray, max_t: f32) -> bool {
+        self.trace::<true>(ray, max_t).is_some()
+    }
+
+    fn trace<const ANY: bool>(&self, ray: &Ray, max_t: f32) -> Option<(&Triangle, Intersection)> {
+        let slabs = RaySlabs::new(ray)?;
+        let (enter, _) = slabs.intersect(self.nodes.first()?.bounds, max_t)?;
+        let tmax = ray.tmax.min(max_t);
+        let triangle_ray = TriangleRay::new(&Ray { tmax, ..*ray });
+        let mut limit = f64::from(tmax);
+        let mut best: Option<(&Triangle, Intersection)> = None;
+
+        // At most one sibling per level is deferred. Construction bounds the depth.
+        let mut stack = [(0, 0.0); MAX_DEPTH + 1];
+        let mut count = 1;
+        stack[0] = (0, enter);
+        while count != 0 {
+            count -= 1;
+            let (index, enter) = stack[count];
+            if enter > limit as f32 {
+                continue;
+            }
+            match self.nodes[index].kind {
+                NodeKind::Leaf { start, end } => {
+                    for triangle in &self.triangles[start..end] {
+                        let Some(hit) = triangle_ray.intersect(triangle.positions, limit) else {
+                            continue;
+                        };
+                        if !(hit.t as f32).is_finite() {
+                            continue;
+                        }
+                        if ANY {
+                            return Some((triangle, hit));
+                        }
+                        if hit.t < limit
+                            || best.is_none_or(|(other, _)| triangle.key() < other.key())
+                        {
+                            limit = hit.t;
+                            best = Some((triangle, hit));
+                        }
+                    }
+                }
+                NodeKind::Branch { right } => {
+                    let left = index + 1;
+                    let left_hit = slabs.intersect(self.nodes[left].bounds, limit as f32);
+                    let right_hit = slabs.intersect(self.nodes[right].bounds, limit as f32);
+                    match (left_hit, right_hit) {
+                        (Some((l, _)), Some((r, _))) => {
+                            let (near, far) = if l <= r {
+                                ((left, l), (right, r))
+                            } else {
+                                ((right, r), (left, l))
+                            };
+                            stack[count] = far;
+                            stack[count + 1] = near;
+                            count += 2;
+                        }
+                        (Some((l, _)), None) => {
+                            stack[count] = (left, l);
+                            count += 1;
+                        }
+                        (None, Some((r, _))) => {
+                            stack[count] = (right, r);
+                            count += 1;
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+fn build_node(
+    primitives: &mut [BuildPrimitive],
+    nodes: &mut Vec<Node>,
+    start: usize,
+    depth: usize,
+) {
+    let bounds = primitives
+        .iter()
+        .map(|p| p.bounds)
+        .fold(Aabb::EMPTY, Aabb::union);
+    let node_index = nodes.len();
+    nodes.push(Node {
+        bounds,
+        kind: NodeKind::Leaf {
+            start,
+            end: start + primitives.len(),
+        },
+    });
+    if depth == MAX_DEPTH || primitives.len() <= SMALL_LEAF {
+        return;
+    }
+    let Some(split) = best_split(primitives, bounds) else {
+        return;
+    };
+    let mut mid = 0;
+    for i in 0..primitives.len() {
+        if split.bin(primitives[i].center) <= split.last_left_bin {
+            primitives.swap(mid, i);
+            mid += 1;
+        }
+    }
+    let (left, right) = primitives.split_at_mut(mid);
+    build_node(left, nodes, start, depth + 1);
+    let right_index = nodes.len();
+    build_node(right, nodes, start + mid, depth + 1);
+    nodes[node_index].kind = NodeKind::Branch { right: right_index };
+}
+
+#[derive(Clone, Copy)]
+struct Bucket {
+    count: usize,
+    bounds: Aabb,
+}
+
+impl Bucket {
+    const EMPTY: Self = Self {
+        count: 0,
+        bounds: Aabb::EMPTY,
+    };
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            count: self.count + other.count,
+            bounds: self.bounds.union(other.bounds),
+        }
+    }
+
+    fn cost(self) -> f64 {
+        self.count as f64 * self.bounds.surface_area_f64()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Split {
+    axis: usize,
+    min: f64,
+    scale: f64,
+    last_left_bin: usize,
+}
+
+impl Split {
+    fn bin(self, center: Point3) -> usize {
+        (((f64::from(center[self.axis]) - self.min) * self.scale) as usize).min(BINS - 1)
+    }
+}
+
+fn best_split(primitives: &[BuildPrimitive], bounds: Aabb) -> Option<Split> {
+    let centroid_bounds = primitives
+        .iter()
+        .map(|p| Aabb::from_point(p.center))
+        .fold(Aabb::EMPTY, Aabb::union);
+    let parent_area = bounds.surface_area_f64();
+    let mut lowest_cost = primitives.len() as f64 * parent_area;
+    let mut best = None;
+    for axis in 0..3 {
+        let min = f64::from(centroid_bounds.min[axis]);
+        let extent = f64::from(centroid_bounds.max[axis]) - min;
+        if extent == 0.0 {
+            continue;
+        }
+        let split = Split {
+            axis,
+            min,
+            scale: BINS as f64 / extent,
+            last_left_bin: 0,
+        };
+        let mut bins = [Bucket::EMPTY; BINS];
+        for primitive in primitives {
+            let bucket = &mut bins[split.bin(primitive.center)];
+            bucket.count += 1;
+            bucket.bounds = bucket.bounds.union(primitive.bounds);
+        }
+        let mut suffix = [Bucket::EMPTY; BINS];
+        suffix[BINS - 1] = bins[BINS - 1];
+        for i in (0..BINS - 1).rev() {
+            suffix[i] = bins[i].union(suffix[i + 1]);
+        }
+        let mut left = Bucket::EMPTY;
+        for i in 0..BINS - 1 {
+            left = left.union(bins[i]);
+            let right = suffix[i + 1];
+            if left.count == 0 || right.count == 0 {
+                continue;
+            }
+            // Compare unnormalized costs with unit traversal and intersection costs.
+            let cost = parent_area + left.cost() + right.cost();
+            if cost < lowest_cost {
+                lowest_cost = cost;
+                best = Some(Split {
+                    last_left_bin: i,
+                    ..split
+                });
+            }
+        }
+    }
+    best
+}
+
+#[derive(Clone, Copy)]
+struct Intersection {
+    t: f64,
+    barycentric: [f64; 3],
+}
+
+struct TriangleRay {
+    origin: [f64; 3],
+    axes: [usize; 3],
+    shear: [f64; 2],
+    depth_direction: f64,
+    tmin: f64,
+    tmax: f64,
+}
+
+pub(crate) fn triangle_parameter(ray: &Ray, positions: [Point3; 3]) -> Option<f64> {
+    if !ray.is_valid() {
+        return None;
+    }
+    TriangleRay::new(ray)
+        .intersect(positions, f64::from(ray.tmax))
+        .map(|intersection| intersection.t)
+}
+
+impl TriangleRay {
+    fn new(ray: &Ray) -> Self {
+        let direction = ray.direction.to_array().map(f64::from);
+        let absolute = ray.direction.abs();
+        let kz = if absolute.x >= absolute.y && absolute.x >= absolute.z {
+            0
+        } else if absolute.y >= absolute.z {
+            1
+        } else {
+            2
+        };
+        let mut kx = (kz + 1) % 3;
+        let mut ky = (kx + 1) % 3;
+        if direction[kz] < 0.0 {
+            std::mem::swap(&mut kx, &mut ky);
+        }
+        Self {
+            origin: ray.origin.to_array().map(f64::from),
+            axes: [kx, ky, kz],
+            shear: [
+                -direction[kx] / direction[kz],
+                -direction[ky] / direction[kz],
+            ],
+            depth_direction: direction[kz],
+            tmin: f64::from(ray.tmin),
+            tmax: f64::from(ray.tmax),
+        }
+    }
+
+    // Watertight projection and edge functions after Woop, Benthin, and Wald.
+    // Shared vertices are projected identically, including for unnormalized rays.
+    fn intersect(&self, positions: [Point3; 3], limit: f64) -> Option<Intersection> {
+        let [kx, ky, kz] = self.axes;
+        let [sx, sy] = self.shear;
+        let [a, b, c] = positions.map(|p| {
+            let z = f64::from(p[kz]) - self.origin[kz];
+            [
+                (f64::from(p[kx]) - self.origin[kx]) + sx * z,
+                (f64::from(p[ky]) - self.origin[ky]) + sy * z,
+                z,
+            ]
+        });
+        let edge = |a: [f64; 3], b: [f64; 3]| a[0] * b[1] - a[1] * b[0];
+        let weights = [edge(b, c), edge(c, a), edge(a, b)];
+        if weights.iter().any(|&e| e < 0.0) && weights.iter().any(|&e| e > 0.0) {
+            return None;
+        }
+        let determinant = weights.iter().sum::<f64>();
+        if determinant == 0.0 {
+            return None;
+        }
+        // Divide once after interpolation so an exact endpoint is not displaced
+        // by a rounded reciprocal of the dominant direction.
+        let depths = [weights[0] * a[2], weights[1] * b[2], weights[2] * c[2]];
+        let denominator = determinant * self.depth_direction;
+        let t = depths.iter().sum::<f64>() / denominator;
+        if !t.is_finite() {
+            return None;
+        }
+        let clamped = t.clamp(self.tmin, self.tmax);
+        if t != clamped {
+            // Bound rounding of the weighted depth sum, denominator, and
+            // division. Never accept a neighboring f32 parameter outside the
+            // ray interval even if the bound grows under cancellation.
+            let magnitude = depths.iter().map(|value| value.abs()).sum::<f64>();
+            let tolerance = (8.0 * f64::EPSILON) * magnitude / denominator.abs();
+            if t as f32 != clamped as f32 || (t - clamped).abs() > tolerance {
+                return None;
+            }
+        }
+        // Keep comparisons against an earlier triangle hit strict.
+        if clamped > limit {
+            return None;
+        }
+        Some(Intersection {
+            t: clamped,
+            barycentric: weights.map(|weight| weight / determinant),
+        })
+    }
+}
+
+impl Triangle {
+    fn key(&self) -> (Option<usize>, usize, usize) {
+        (self.instance_index, self.mesh_index, self.primitive_index)
+    }
+
+    fn hit(&self, ray: &Ray, intersection: Intersection) -> Hit {
+        let [a, b, c] = intersection.barycentric;
+        let [p, q, r] = self.positions.map(|v| v.as_dvec3());
+        let position = (a * p + b * q + c * r).as_vec3();
+        let front_face = ray.direction.as_dvec3().dot(self.winding_normal.as_dvec3()) < 0.0;
+        let geometric_normal = if front_face {
+            self.winding_normal
+        } else {
+            -self.winding_normal
+        };
+        let mut shading_normal = self
+            .normals
+            .and_then(|[p, q, r]| (a * p + b * q + c * r).try_normalize().map(|n| n.as_vec3()))
+            .unwrap_or(geometric_normal);
+        if shading_normal.dot(geometric_normal) < 0.0 {
+            shading_normal = -shading_normal;
+        }
+        let uv = self.uvs.map_or(Vec2::ZERO, |vertices| {
+            let [p, q, r] = vertices.map(|v| v.as_dvec2());
+            (a * p + b * q + c * r).as_vec2()
+        });
+        Hit {
+            t: intersection.t as f32,
+            position,
+            geometric_normal,
+            shading_normal,
+            uv,
+            mesh_index: self.mesh_index,
+            primitive_index: self.primitive_index,
+            material_index: self.material_index,
+            instance_index: self.instance_index,
+            front_face,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use physalis_math::{IndependentSampler, Sampler, Vec3};
+
+    use super::*;
+
+    #[test]
+    fn sah_bvh_agrees_with_a_linear_triangle_scan() {
+        let mut rng = IndependentSampler::new([3, 45], 19, 23);
+        let mut random = || Vec3::new(rng.next_1d(), rng.next_1d(), rng.next_1d());
+        let mut meshes = vec![TriangleMesh::default()];
+        for _ in 0..60 {
+            let min = random() * 6.0 - Vec3::splat(3.0);
+            let max = min + random() * 0.8 + Vec3::splat(0.1);
+            let mut mesh = TriangleMesh::box_mesh(min, max, meshes.len());
+            mesh.indices.push([0; 3]);
+            meshes.push(mesh);
+        }
+        let bvh = Bvh::build(&meshes).unwrap();
+        assert!(bvh.nodes.len() > 1);
+        assert_eq!(bvh.triangles.len(), 60 * 12);
+        let mut hits = 0;
+        for i in 0..750 {
+            let origin = random() * 9.0 - Vec3::splat(4.5);
+            let direction = if i % 3 == 0 {
+                // Include rays aimed at a randomly generated box from outside.
+                let mesh = &meshes[1 + i % (meshes.len() - 1)];
+                Vec3::midpoint(mesh.positions[0], mesh.positions[6]) - origin
+            } else {
+                random() * 2.0 - Vec3::ONE
+            };
+            let ray =
+                Ray::with_interval(origin, direction, if i % 2 == 0 { 0.0 } else { 0.2 }, 11.0);
+            let cutoff = 6.0 * random().x;
+            let test_ray = TriangleRay::new(&ray);
+            let mut expected: Option<(&Triangle, Intersection)> = None;
+            let mut any = false;
+            for triangle in &bvh.triangles {
+                if let Some(hit) = test_ray.intersect(triangle.positions, f64::from(ray.tmax)) {
+                    any |= hit.t <= f64::from(cutoff);
+                    if expected.is_none_or(|(other, previous)| {
+                        hit.t < previous.t || (hit.t == previous.t && triangle.key() < other.key())
+                    }) {
+                        expected = Some((triangle, hit));
+                    }
+                }
+            }
+            let closest = bvh.closest_hit(&ray);
+            hits += usize::from(closest.is_some());
+            assert_eq!(
+                closest,
+                expected.map(|(triangle, hit)| triangle.hit(&ray, hit))
+            );
+            assert_eq!(bvh.any_hit(&ray, cutoff), any);
+        }
+        assert!(hits > 100);
+    }
+
+    #[test]
+    fn shared_edges_intervals_and_both_winding_sides_are_supported() {
+        let mesh = TriangleMesh::quad(Vec3::ZERO, Vec3::X, Vec3::Y, 7);
+        let bvh = Bvh::build(&[mesh]).unwrap();
+        for sign in [1.0, -1.0] {
+            let ray = Ray::with_interval(Vec3::new(0.25, 0.25, sign), sign * Vec3::NEG_Z, 1.0, 1.0);
+            let hit = bvh.closest_hit(&ray).unwrap();
+            assert_eq!(hit.position, Vec3::new(0.25, 0.25, 0.0));
+            assert_eq!(hit.uv, Vec2::splat(0.25));
+            assert_eq!(hit.geometric_normal, sign * Vec3::Z);
+            assert_eq!(hit.shading_normal, hit.geometric_normal);
+            assert_eq!(hit.material_index, 7);
+            assert_eq!(hit.primitive_index, 0);
+            assert_eq!(hit.front_face, sign > 0.0);
+            assert!(bvh.any_hit(&ray, 1.0));
+            assert!(!bvh.any_hit(&ray, 0.99));
+        }
+    }
+
+    #[test]
+    fn non_unit_direction_hits_inclusive_planar_interval() {
+        let mesh = TriangleMesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            indices: vec![[0, 1, 2]],
+            ..TriangleMesh::default()
+        };
+        let bvh = Bvh::build(&[mesh]).unwrap();
+        for tmin in [0.0, 1.0] {
+            let ray = Ray::with_interval(
+                Vec3::new(0.25, 0.25, 49.0),
+                Vec3::new(0.0, 0.0, -49.0),
+                tmin,
+                1.0,
+            );
+            assert_eq!(bvh.closest_hit(&ray).unwrap().t, 1.0);
+            assert!(bvh.any_hit(&ray, 1.0));
+            assert!(!bvh.any_hit(&ray, f32::from_bits(1.0_f32.to_bits() - 1)));
+        }
+    }
+
+    #[test]
+    fn triangle_depth_rounding_respects_inclusive_endpoints() {
+        let positions = [Vec3::ZERO, 1.3 * Vec3::X, 1.3 * Vec3::Y];
+        let bvh = Bvh::build(&[TriangleMesh {
+            positions: positions.to_vec(),
+            indices: vec![[0, 1, 2]],
+            ..TriangleMesh::default()
+        }])
+        .unwrap();
+        let ray = Ray::with_interval(
+            Vec3::new(0.1, 0.2, 13.0),
+            Vec3::new(0.0, 0.0, -13.0),
+            0.0,
+            1.0,
+        );
+        assert_eq!(bvh.closest_hit(&ray).unwrap().t, 1.0);
+        assert!(bvh.any_hit(&ray, 1.0));
+
+        let reversed = Ray::with_interval(ray.origin, -ray.direction, -1.0, 0.0);
+        assert_eq!(bvh.closest_hit(&reversed).unwrap().t, -1.0);
+        assert!(bvh.any_hit(&reversed, 0.0));
+
+        let next = f32::from_bits(1.0_f32.to_bits() + 1);
+        let outside = Ray::with_interval(Vec3::new(0.1, 0.2, next), Vec3::NEG_Z, 0.0, 1.0);
+        assert!(triangle_parameter(&outside, positions).is_none());
+        assert!(bvh.closest_hit(&outside).is_none());
+        assert!(!bvh.any_hit(&outside, 1.0));
+        let extended = Ray {
+            tmax: next,
+            ..outside
+        };
+        assert_eq!(bvh.closest_hit(&extended).unwrap().t, next);
+        assert!(!bvh.any_hit(&extended, 1.0));
+        assert!(bvh.any_hit(&extended, next));
+    }
+
+    #[test]
+    fn empty_and_degenerate_meshes_have_no_hits() {
+        let ray = Ray::new(Vec3::Z, Vec3::NEG_Z);
+        let mesh = TriangleMesh {
+            positions: vec![Vec3::ZERO],
+            indices: vec![[0; 3]],
+            ..TriangleMesh::default()
+        };
+        for bvh in [Bvh::build(&[]).unwrap(), Bvh::build(&[mesh]).unwrap()] {
+            assert!(bvh.closest_hit(&ray).is_none());
+            assert!(!bvh.any_hit(&ray, f32::INFINITY));
+        }
+        let invalid = TriangleMesh {
+            indices: vec![[0; 3]],
+            ..TriangleMesh::default()
+        };
+        assert!(Bvh::build(&[invalid]).is_err());
+    }
+}
