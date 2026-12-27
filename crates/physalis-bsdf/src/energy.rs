@@ -26,14 +26,16 @@ impl AlbedoTable {
         let mut cosines: Vec<_> = (0..=COSINE_INTERVALS)
             .map(|i| (i as f32 / COSINE_INTERVALS as f32).powi(2))
             .collect();
-        if let Some(critical) = eta.and_then(Interface::critical_cosine) {
-            let width = f64::from((roughness * roughness).max(1e-4));
+        if let Some(eta) = eta.filter(|&eta| eta < 1.0) {
+            let critical = (1.0 - eta * eta).sqrt();
+            let alpha = f64::from((roughness * roughness).max(1e-4));
+            let width = alpha * eta;
             cosines.push(critical as f32);
 
-            // Resolve the rounded critical-angle transition at the GGX scale,
-            // then follow its tails with eight intervals per doubling. A fixed
-            // range of offsets leaves gaps for nearly smooth interfaces.
-            let mut offset = width * 0.25;
+            // Project the angular GGX width onto the cosine axis. At the
+            // critical angle the magnitude of d(cos(theta))/d(theta) is eta.
+            // Extend the grid into both tails with eight intervals per doubling.
+            let mut offset = width * 0.125;
             let growth = 2.0_f64.powf(1.0 / 8.0);
             while offset < critical.max(1.0 - critical) {
                 for mu in [critical - offset, critical + offset] {
@@ -67,6 +69,10 @@ impl AlbedoTable {
             nodes,
             average_loss,
         }
+    }
+
+    pub fn cosines(&self) -> impl Iterator<Item = f32> + '_ {
+        self.nodes.iter().map(|&(cosine, _)| cosine)
     }
 
     pub fn at(&self, cosine: f32) -> Albedo {

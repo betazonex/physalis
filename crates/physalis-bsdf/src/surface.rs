@@ -223,7 +223,11 @@ impl OpenPbrBsdf {
         if diffuse_weight > 0.0 && base_color != Rgb::ZERO && ior != 1.0 {
             bsdf.diffuse_layer = Some([Side(false), Side(true)].map(|side| {
                 let critical = Interface::critical_cosine(side.eta(ior));
-                DiffuseLayer::new(base_diffuse_roughness, critical, |mu| {
+                let table = bsdf
+                    .dielectric_energy
+                    .as_ref()
+                    .map(|energy| &energy.sides[side.index()]);
+                DiffuseLayer::new(base_diffuse_roughness, critical, table, |mu| {
                     bsdf.reflected_albedo(side, mu)
                 })
             }));
@@ -680,29 +684,16 @@ struct DiffuseLayer {
 }
 
 impl DiffuseLayer {
-    fn new(roughness: f32, critical: Option<f64>, reflection: impl Fn(f32) -> f32) -> Self {
-        let critical = critical.unwrap_or(0.0);
-        let intervals = [(0.0, critical), (critical, 1.0)];
-        let step = 1.0 / DIFFUSE_QUADRATURE as f64;
-        let quadrature: Vec<_> = intervals
+    fn new(
+        roughness: f32,
+        critical: Option<f64>,
+        table: Option<&AlbedoTable>,
+        reflection: impl Fn(f32) -> f32,
+    ) -> Self {
+        let quadrature = Self::quadrature(critical, table)
             .into_iter()
-            .filter(|(start, end)| end > start)
-            .flat_map(|(start, end)| {
-                (0..DIFFUSE_QUADRATURE).map(move |i| {
-                    let t = (i as f64 + 0.5) * step;
-                    let span = end - start;
-                    // On the transmitting side, mu = mu_c + span * t²
-                    // resolves the square-root onset of transmission.
-                    let (mu, jacobian) = if start > 0.0 {
-                        (start + span * t * t, 2.0 * span * t)
-                    } else {
-                        (start + span * t, span)
-                    };
-                    (mu as f32, 2.0 * mu * jacobian * step)
-                })
-            })
             .map(|(mu, weight)| (mu, reflection(mu), weight, eon_loss(mu)))
-            .collect();
+            .collect::<Vec<_>>();
         let (a, b) = eon_coefficients(roughness);
         let blocked = (0..=DIFFUSE_NODES)
             .map(|i| {
@@ -730,6 +721,53 @@ impl DiffuseLayer {
             .map(|&(mu, r, weight, _)| f64::from(layer.blocked_at(mu) * (1.0 - r)) * weight)
             .sum::<f64>() as f32;
         layer
+    }
+
+    fn quadrature(critical: Option<f64>, table: Option<&AlbedoTable>) -> Vec<(f32, f64)> {
+        if let Some(table) = table {
+            // Split at both interpolants' knots. Two-point Gauss–Legendre
+            // integrates their product times the projected cosine exactly.
+            let mut knots: Vec<_> = table.cosines().collect();
+            knots.extend((0..=DIFFUSE_NODES).map(|i| i as f32 / DIFFUSE_NODES as f32));
+            knots.sort_unstable_by(f32::total_cmp);
+            knots.dedup();
+            let offset = 3.0_f64.sqrt().recip();
+            return knots
+                .windows(2)
+                .flat_map(|interval| {
+                    let lo = f64::from(interval[0]);
+                    let hi = f64::from(interval[1]);
+                    let center = (lo + hi) * 0.5;
+                    let radius = (hi - lo) * 0.5;
+                    [-offset, offset].map(|t| {
+                        let mu = center + radius * t;
+                        (mu as f32, 2.0 * mu * radius)
+                    })
+                })
+                .collect();
+        }
+
+        let critical = critical.unwrap_or(0.0);
+        let intervals = [(0.0, critical), (critical, 1.0)];
+        let step = 1.0 / DIFFUSE_QUADRATURE as f64;
+        intervals
+            .into_iter()
+            .filter(|(start, end)| end > start)
+            .flat_map(|(start, end)| {
+                (0..DIFFUSE_QUADRATURE).map(move |i| {
+                    let t = (i as f64 + 0.5) * step;
+                    let span = end - start;
+                    // On the transmitting side, mu = mu_c + span * t²
+                    // resolves the square-root onset of transmission.
+                    let (mu, jacobian) = if start > 0.0 {
+                        (start + span * t * t, 2.0 * span * t)
+                    } else {
+                        (start + span * t, span)
+                    };
+                    (mu as f32, 2.0 * mu * jacobian * step)
+                })
+            })
+            .collect()
     }
 
     fn blocked_at(&self, mu: f32) -> f32 {

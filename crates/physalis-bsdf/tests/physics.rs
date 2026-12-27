@@ -206,6 +206,55 @@ fn rough_dielectric_just_above_critical_cosine_is_lossless() {
 }
 
 #[test]
+fn rough_high_contrast_critical_transition_is_lossless() {
+    let bsdf = material(OpenPbrParams {
+        base_color: [1.0; 3],
+        specular_ior: 4.0,
+        specular_ior_level: 1.0,
+        specular_roughness: 0.01,
+        ..OpenPbrParams::default()
+    });
+    let cosines = [-0.9966246_f32, -0.9966496];
+    let report = white_furnace(&bsdf, &cosines.map(f32::acos), 4_194_304, SEED).unwrap();
+    for (&cosine, sample) in cosines.iter().zip(&report.samples) {
+        println!(
+            "High contrast critical cosine {cosine}: {:?} ± {:?}",
+            sample.directional_albedo, sample.standard_error
+        );
+    }
+    assert_lossless(&report, 0.009);
+}
+
+#[test]
+fn rough_high_contrast_critical_tail_is_lossless() {
+    for (ior, wo) in [(4.0, -Vec3::Z), (0.25, Vec3::Z)] {
+        let bsdf = material(OpenPbrParams {
+            base_color: [1.0; 3],
+            specular_ior: ior,
+            specular_ior_level: 1.0,
+            specular_roughness: 0.04,
+            ..OpenPbrParams::default()
+        });
+        // At normal incidence the BSDF is axisymmetric. Concentrate an
+        // independent solid-angle quadrature at its sharp specular peak.
+        let count = 1_048_576;
+        let total = (0..count)
+            .map(|i| {
+                let t = (f64::from(i) + 0.5) / f64::from(count);
+                let mu = 1.0 - t.powi(4);
+                let sine = ((1.0 - mu) * (1.0 + mu)).sqrt();
+                let wi = Vec3::new(sine as f32, 0.0, mu as f32) * wo.z;
+                f64::from(bsdf.eval(wo, wi).to_array()[0]) * mu * 4.0 * t.powi(3)
+            })
+            .sum::<f64>()
+            * std::f64::consts::TAU
+            / f64::from(count);
+        println!("Rough critical tail IOR {ior}: {total:.9}");
+        assert!((total - 1.0).abs() < 0.001, "IOR {ior}: {total}");
+    }
+}
+
+#[test]
 fn dielectric_weight_modulates_ior_and_keeps_glass_lossless() {
     let mut params = glass(0.0);
     params.specular_weight = 0.0;
