@@ -239,6 +239,7 @@ mod tests {
                     base_color: [red, green, blue],
                     specular_roughness,
                     base_metalness,
+                    ..
                 } = &mut material;
                 *[red, green, blue, specular_roughness, base_metalness][index] = value;
                 let scene = Scene {
