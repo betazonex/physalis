@@ -25,7 +25,26 @@ impl Transform {
             return None;
         }
         let inverse = wide.inverse().as_mat4();
-        inverse.is_finite().then_some(Self { matrix, inverse })
+        if !inverse.is_finite() {
+            return None;
+        }
+        let wide_inverse = inverse.as_dmat4();
+        let identity = Mat4::IDENTITY.as_dmat4();
+        // Check the stored inverse in both orders. Measure translation error in
+        // proportion to the translation being canceled, since it carries units.
+        for (left, right) in [(wide, wide_inverse), (wide_inverse, wide)] {
+            let product = left * right;
+            let tolerance = 8.0 * f64::from(f32::EPSILON);
+            if !product.x_axis.abs_diff_eq(identity.x_axis, tolerance)
+                || !product.y_axis.abs_diff_eq(identity.y_axis, tolerance)
+                || !product.z_axis.abs_diff_eq(identity.z_axis, tolerance)
+                || product.w_axis.truncate().abs().max_element()
+                    > tolerance * left.w_axis.truncate().abs().max_element().max(1.0)
+            {
+                return None;
+            }
+        }
+        Some(Self { matrix, inverse })
     }
 
     /// Creates a translation.
@@ -95,15 +114,12 @@ impl Transform {
     /// Returns `None` for a degenerate or non-finite camera frame.
     #[must_use]
     pub fn look_at(position: Point3, target: Point3, up: Vec3) -> Option<Self> {
-        let position = position.as_dvec3();
-        let backward = (position - target.as_dvec3()).try_normalize()?;
-        let right = up.as_dvec3().cross(backward).try_normalize()?;
-        let up = backward.cross(right);
+        let basis = Onb::look_at(position, target, up)?;
         let matrix = Mat4::from_cols(
-            right.as_vec3().extend(0.0),
-            up.as_vec3().extend(0.0),
-            backward.as_vec3().extend(0.0),
-            position.as_vec3().extend(1.0),
+            basis.x.extend(0.0),
+            basis.y.extend(0.0),
+            basis.z.extend(0.0),
+            position.extend(1.0),
         );
         Some(Self::from_matrix(matrix)?.inverse())
     }
@@ -179,6 +195,29 @@ pub struct Onb {
 }
 
 impl Onb {
+    /// Builds a right-handed view basis with local negative Z pointing toward the target.
+    ///
+    /// Returns `None` for non-finite, zero-length, or nearly collinear view and up vectors.
+    #[must_use]
+    pub fn look_at(position: Point3, target: Point3, up: Vec3) -> Option<Self> {
+        let backward = position.as_dvec3() - target.as_dvec3();
+        let up = up.as_dvec3();
+        let right = up.cross(backward);
+        let scale = up.length_squared() * backward.length_squared();
+        // This compares the squared sine of the angle to an angular tolerance.
+        let epsilon = f64::from(f32::EPSILON);
+        if !scale.is_finite() || right.length_squared() <= scale * epsilon * epsilon {
+            return None;
+        }
+        let backward = backward.normalize();
+        let right = right.normalize();
+        Some(Self {
+            x: right.as_vec3(),
+            y: backward.cross(right).as_vec3(),
+            z: backward.as_vec3(),
+        })
+    }
+
     /// Builds a basis from a finite unit normal using Duff et al. (2017).
     #[must_use]
     pub fn from_normal(normal: Normal3) -> Self {
@@ -212,6 +251,27 @@ impl Onb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn singular_matrix_with_repeated_non_integer_columns_is_rejected() {
+        let a = Vec3::new(0.1, 0.1, 0.2).extend(0.0);
+        let b = Vec3::new(0.3, 0.2, 0.1).extend(0.0);
+        let matrix = Mat4::from_cols(a, a, b, Mat4::IDENTITY.w_axis);
+        assert!(Transform::from_matrix(matrix).is_none());
+
+        let matrix = Mat4::from_translation(Vec3::new(100_000.0, -300_000.0, 0.0))
+            * Mat4::from_rotation_z(0.7)
+            * Mat4::from_scale(Vec3::new(0.1, 3.0, 2.0));
+        assert!(Transform::from_matrix(matrix).is_some());
+    }
+
+    #[test]
+    fn look_at_rejects_parallel_and_antiparallel_up() {
+        let target = Vec3::new(1.0, 3.0, 5.0);
+        for up in [target, -target] {
+            assert!(Transform::look_at(Vec3::ZERO, target, up).is_none());
+        }
+    }
 
     #[test]
     fn duff_basis_is_orthonormal_at_both_poles_and_off_axis() {

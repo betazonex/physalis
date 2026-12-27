@@ -1,6 +1,6 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
-use physalis_math::{Point3, Ray, Vec2, Vec3};
+use physalis_math::{Onb, Point3, Ray, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 /// A right-handed perspective camera with an optional thin lens.
@@ -67,12 +67,11 @@ impl Camera {
     }
 
     fn frame(self) -> Option<(Vec3, Vec3, Vec3)> {
-        let forward = (self.target.as_dvec3() - self.position.as_dvec3()).try_normalize()?;
-        let right = forward.cross(self.up.as_dvec3()).try_normalize()?;
+        let frame = Onb::look_at(self.position, self.target, self.up)?;
         Some((
-            forward.as_vec3(),
-            right.as_vec3(),
-            right.cross(forward).as_vec3(),
+            frame.to_world(Vec3::NEG_Z),
+            frame.to_world(Vec3::X),
+            frame.to_world(Vec3::Y),
         ))
     }
 
@@ -144,6 +143,20 @@ fn concentric_disk(sample: [f32; 2]) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_rejects_parallel_and_antiparallel_up() {
+        let target = Vec3::new(1.0, 3.0, 5.0);
+        for up in [target, -target] {
+            let camera = Camera {
+                position: Vec3::ZERO,
+                target,
+                up,
+                ..Camera::default()
+            };
+            assert!(camera.validate().is_err());
+        }
+    }
 
     #[test]
     fn camera_center_and_corner_reproduce_projection() {

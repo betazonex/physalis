@@ -224,20 +224,24 @@ impl EnvironmentImage {
     fn sample(&self, u: [f32; 2]) -> Vec3 {
         let (y, v) = sample_cdf(&self.marginal, u[1]);
         let (x, u) = sample_cdf(self.row_cdf(y), u[0]);
-        let direction_at = |u, v| {
-            let phi = (x as f64 + u) * (TAU / self.width as f64);
-            let step = PI / self.height as f64;
-            let north = (y as f64 * step).cos();
-            let south = ((y as f64 + 1.0) * step).cos();
-            sphere_direction(phi, north + (south - north) * v)
-        };
-        let direction = direction_at(u, v);
+        let longitude_step = TAU / self.width as f64;
+        let latitude_step = PI / self.height as f64;
+        let north = (y as f64 * latitude_step).cos();
+        let south = ((y as f64 + 1.0) * latitude_step).cos();
+        let direction =
+            sphere_direction((x as f64 + u) * longitude_step, north + (south - north) * v);
         if self.texel(direction) == Some((x, y)) {
             direction
         } else {
-            // Keep exact bin boundaries (including the poles) in the selected
-            // texel after conversion to a single-precision direction.
-            direction_at(u.clamp(1e-4, 1.0 - 1e-4), v.clamp(1e-4, 1.0 - 1e-4))
+            // A rounded boundary can cross an entire fixed inset in a narrow
+            // texel. Use its center only when the original direction leaves it.
+            let (sin_phi, cos_phi) = ((x as f64 + 0.5) * longitude_step).sin_cos();
+            let (sin_theta, cos_theta) = ((y as f64 + 0.5) * latitude_step).sin_cos();
+            Vec3::new(
+                (sin_theta * cos_phi) as f32,
+                cos_theta as f32,
+                (sin_theta * sin_phi) as f32,
+            )
         }
     }
 }
@@ -330,6 +334,20 @@ mod tests {
     use physalis_math::{Sampler, SobolSampler};
 
     use super::*;
+
+    #[test]
+    fn image_sample_at_texel_boundary_keeps_positive_pdf() {
+        let width = 16_384;
+        let mut pixels = vec![Rgb::ZERO; width];
+        pixels[1811] = Rgb::ONE;
+        let map = EnvironmentMap::from_pixels(width, 1, pixels).unwrap();
+        let sample = map.sample([0.0, 0.5]);
+        assert_eq!(sample.radiance, Rgb::ONE);
+        assert_eq!(sample.radiance, map.eval(sample.direction));
+        assert!(sample.pdf > 0.0);
+        assert_eq!(sample.pdf, map.pdf(sample.direction));
+        assert_eq!(sample.pdf, (width as f64 / (4.0 * PI)) as f32);
+    }
 
     #[test]
     fn uniform_and_black_environments_have_exact_uniform_density() {

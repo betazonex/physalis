@@ -242,8 +242,12 @@ impl TriangleMesh {
             ignore_points: true,
             ignore_lines: true,
         };
-        let (models, _) = tobj::load_obj_buf(reader, &options, |_| Ok(Default::default()))
-            .map_err(MeshError::Obj)?;
+        let mut source = String::new();
+        reader.read_to_string(&mut source).map_err(MeshError::Io)?;
+        validate_obj_indices(&source).map_err(MeshError::Obj)?;
+        let (models, _) =
+            tobj::load_obj_buf(&mut source.as_bytes(), &options, |_| Ok(Default::default()))
+                .map_err(MeshError::Obj)?;
         models
             .into_iter()
             .filter(|model| !model.mesh.indices.is_empty())
@@ -291,6 +295,58 @@ impl TriangleMesh {
     }
 }
 
+fn validate_obj_indices(source: &str) -> Result<(), tobj::LoadError> {
+    use tobj::LoadError;
+
+    const ATTRIBUTES: [&str; 3] = ["v", "vt", "vn"];
+    const OUT_OF_BOUNDS: [LoadError; 3] = [
+        LoadError::FaceVertexOutOfBounds,
+        LoadError::FaceTexCoordOutOfBounds,
+        LoadError::FaceNormalOutOfBounds,
+    ];
+    let mut total = [0; 3];
+    for tag in source
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+    {
+        if let Some(kind) = ATTRIBUTES.iter().position(|&attribute| tag == attribute) {
+            total[kind] += 1;
+        }
+    }
+
+    let mut seen = [0; 3];
+    for line in source.lines() {
+        let mut words = line.split_whitespace();
+        let Some(tag) = words.next() else {
+            continue;
+        };
+        if let Some(kind) = ATTRIBUTES.iter().position(|&attribute| tag == attribute) {
+            seen[kind] += 1;
+        } else if matches!(tag, "f" | "l") {
+            for vertex in words {
+                for (kind, field) in vertex.split('/').enumerate() {
+                    if kind >= ATTRIBUTES.len() || (kind == 0 && field.is_empty()) {
+                        return Err(LoadError::FaceParseError);
+                    }
+                    if field.is_empty() {
+                        continue;
+                    }
+                    let index = field
+                        .parse::<isize>()
+                        .map_err(|_| LoadError::FaceParseError)?;
+                    // Absolute indices refer to the file's arrays. Relative
+                    // indices count backward from this statement.
+                    let count = if index < 0 { seen[kind] } else { total[kind] };
+                    if index == 0 || index.unsigned_abs() > count {
+                        return Err(OUT_OF_BOUNDS[kind]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +374,34 @@ mod tests {
         assert_eq!(meshes[0].normals.as_deref(), Some([Vec3::Z; 4].as_slice()));
         assert_eq!(meshes[0].uvs.as_ref().unwrap().len(), 4);
         assert_eq!(meshes[0].material_index, 2);
+    }
+
+    #[test]
+    fn obj_rejects_invalid_signed_face_indices() {
+        let attributes = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvn 0 0 1\n";
+        for face in [
+            "f 1/-3 2/1 3/1",
+            "f -4 2 3",
+            "f 1//-2 2//1 3//1",
+            "f 0 2 3",
+            "f 1/0 2/1 3/1",
+            "f 1//0 2//1 3//1",
+            "f 1 2 4",
+            "f 1/2 2/1 3/1",
+            "f 1//2 2//1 3//1",
+        ] {
+            let source = format!("{attributes}{face}\n");
+            assert!(
+                TriangleMesh::read_obj(&mut source.as_bytes(), 0).is_err(),
+                "{face}"
+            );
+        }
+        let source = format!("{attributes}f -3/-1/-1 -2/-1/-1 -1/-1/-1\n");
+        assert_eq!(
+            TriangleMesh::read_obj(&mut source.as_bytes(), 0)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

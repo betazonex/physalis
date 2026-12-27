@@ -173,6 +173,9 @@ impl RaySlabs {
         }
         let mut enter = f64::from(self.tmin);
         let mut exit = f64::from(self.tmax.min(max_t));
+        if enter > exit {
+            return None;
+        }
         for axis in 0..3 {
             let origin = self.origin[axis];
             let inv = self.inverse[axis];
@@ -192,11 +195,19 @@ impl RaySlabs {
             enter = enter.max((near - origin) * inv);
             exit = exit.min((far - origin) * inv);
         }
-        // Reciprocals and triangle intersection can round differently at a shared
-        // face. Keep the broad phase conservative at f32 parameter precision.
-        let enter = enter as f32;
-        let exit = exit as f32;
-        (enter <= exit).then_some((enter, exit))
+        // Keep the broad phase conservative when a double-precision triangle
+        // hit has been rounded to the single-precision traversal bound.
+        if enter as f32 > exit as f32 {
+            // Allow for rounding in the subtraction, reciprocal, and multiply
+            // on both slab endpoints. Use a magnitude-based bound for either sign.
+            let gap = enter - exit;
+            let tolerance = 4.0 * f64::EPSILON * enter.abs().max(exit.abs());
+            if !gap.is_finite() || gap > tolerance {
+                return None;
+            }
+            return Some((exit as f32, exit as f32));
+        }
+        Some((enter as f32, exit as f32))
     }
 }
 

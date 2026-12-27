@@ -358,7 +358,8 @@ struct Intersection {
 struct TriangleRay {
     origin: [f64; 3],
     axes: [usize; 3],
-    shear: [f64; 3],
+    shear: [f64; 2],
+    depth_direction: f64,
     tmin: f64,
 }
 
@@ -393,8 +394,8 @@ impl TriangleRay {
             shear: [
                 -direction[kx] / direction[kz],
                 -direction[ky] / direction[kz],
-                direction[kz].recip(),
             ],
+            depth_direction: direction[kz],
             tmin: f64::from(ray.tmin),
         }
     }
@@ -403,13 +404,13 @@ impl TriangleRay {
     // Shared vertices are projected identically, including for unnormalized rays.
     fn intersect(&self, positions: [Point3; 3], limit: f64) -> Option<Intersection> {
         let [kx, ky, kz] = self.axes;
-        let [sx, sy, sz] = self.shear;
+        let [sx, sy] = self.shear;
         let [a, b, c] = positions.map(|p| {
             let z = f64::from(p[kz]) - self.origin[kz];
             [
                 (f64::from(p[kx]) - self.origin[kx]) + sx * z,
                 (f64::from(p[ky]) - self.origin[ky]) + sy * z,
-                z * sz,
+                z,
             ]
         });
         let edge = |a: [f64; 3], b: [f64; 3]| a[0] * b[1] - a[1] * b[0];
@@ -421,7 +422,10 @@ impl TriangleRay {
         if determinant == 0.0 {
             return None;
         }
-        let t = (weights[0] * a[2] + weights[1] * b[2] + weights[2] * c[2]) / determinant;
+        // Divide once after interpolation so an exact endpoint is not displaced
+        // by a rounded reciprocal of the dominant direction.
+        let t = (weights[0] * a[2] + weights[1] * b[2] + weights[2] * c[2])
+            / (determinant * self.depth_direction);
         if t < self.tmin || t > limit || !t.is_finite() {
             return None;
         }
@@ -547,6 +551,27 @@ mod tests {
             assert_eq!(hit.front_face, sign > 0.0);
             assert!(bvh.any_hit(&ray, 1.0));
             assert!(!bvh.any_hit(&ray, 0.99));
+        }
+    }
+
+    #[test]
+    fn non_unit_direction_hits_inclusive_planar_interval() {
+        let mesh = TriangleMesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            indices: vec![[0, 1, 2]],
+            ..TriangleMesh::default()
+        };
+        let bvh = Bvh::build(&[mesh]).unwrap();
+        for tmin in [0.0, 1.0] {
+            let ray = Ray::with_interval(
+                Vec3::new(0.25, 0.25, 49.0),
+                Vec3::new(0.0, 0.0, -49.0),
+                tmin,
+                1.0,
+            );
+            assert_eq!(bvh.closest_hit(&ray).unwrap().t, 1.0);
+            assert!(bvh.any_hit(&ray, 1.0));
+            assert!(!bvh.any_hit(&ray, f32::from_bits(1.0_f32.to_bits() - 1)));
         }
     }
 
