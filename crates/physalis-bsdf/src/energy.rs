@@ -28,15 +28,12 @@ impl AlbedoTable {
             .map(|i| (i as f32 / COSINE_INTERVALS as f32).powi(2))
             .collect();
         let alpha = f64::from((roughness * roughness).max(1e-4));
-        if eta.is_none() {
-            // Resolve the conductor's grazing masking transition on the GGX
-            // width scale, including when it falls between the regular nodes.
-            let mut mu = alpha * 0.125;
-            let growth = 2.0_f64.powf(1.0 / 8.0);
-            while mu < 0.125 {
-                cosines.push(mu as f32);
-                mu *= growth;
-            }
+        // Resolve the grazing masking transition on the GGX width scale.
+        let growth = 2.0_f64.powf(1.0 / 8.0);
+        let mut mu = alpha * 0.125;
+        while mu < 0.125 {
+            cosines.push(mu as f32);
+            mu *= growth;
         }
         if let Some(eta) = eta.filter(|&eta| eta < 1.0) {
             let critical = (1.0 - eta * eta).sqrt();
@@ -47,7 +44,6 @@ impl AlbedoTable {
             // critical angle the magnitude of d(cos(theta))/d(theta) is eta.
             // Extend the grid into both tails with eight intervals per doubling.
             let mut offset = width * 0.125;
-            let growth = 2.0_f64.powf(1.0 / 8.0);
             while offset < critical.max(1.0 - critical) {
                 for mu in [critical - offset, critical + offset] {
                     let mu = mu as f32;

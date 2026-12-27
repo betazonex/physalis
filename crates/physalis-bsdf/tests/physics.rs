@@ -96,6 +96,27 @@ fn white_furnace_near_smooth_conductor_at_grazing_angles() {
 }
 
 #[test]
+fn white_furnace_near_smooth_opaque_dielectric_at_grazing_angles() {
+    let bsdf = material(OpenPbrParams {
+        base_color: [1.0; 3],
+        specular_roughness: 0.01,
+        ..OpenPbrParams::default()
+    });
+    let angles = [1e-4_f32, 3e-4, 4e-4].map(f32::acos);
+    let report = white_furnace(&bsdf, &angles, 1_048_576, SEED).unwrap();
+    println!("Grazing opaque dielectric: {:?}", report.samples);
+    assert_lossless(&report, 0.003);
+}
+
+#[test]
+fn white_furnace_near_smooth_glass_at_grazing_angle() {
+    let bsdf = material(glass(0.01));
+    let report = white_furnace(&bsdf, &[3e-4_f32.acos()], 1_048_576, SEED).unwrap();
+    println!("Grazing glass: {:?}", report.samples);
+    assert_lossless(&report, 0.003);
+}
+
+#[test]
 fn white_furnace_dielectric_from_both_media() {
     // The last three angles are inside. The middle one lies above the critical angle.
     let angles = [0.0, 0.65, 1.3, PI - 1.3, PI - 0.76, PI];

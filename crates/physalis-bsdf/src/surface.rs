@@ -347,7 +347,7 @@ impl OpenPbrBsdf {
         if side.0 { Rgb::ONE } else { self.specular }
     }
 
-    fn cosine_probability(loss: f32) -> f32 {
+    fn loss_probability(loss: f32) -> f32 {
         loss.clamp(0.02, 0.8)
     }
 
@@ -364,7 +364,7 @@ impl OpenPbrBsdf {
         transmission / (transmission + reflection)
     }
 
-    fn dielectric_cosine_transmission(&self, energy: &DielectricEnergy, side: Side) -> f32 {
+    fn dielectric_loss_transmission(&self, energy: &DielectricEnergy, side: Side) -> f32 {
         let reflect = self.reflection_weight * self.dielectric_tint(side).luminance();
         let transmit = self.transmission.luminance();
         if reflect == 0.0 {
@@ -399,7 +399,7 @@ impl OpenPbrBsdf {
         let preimages = [wi, flip_z(wi)];
         if wi.z > 0.0 {
             if let Some((table, _)) = &self.conductor_energy {
-                let p = Self::cosine_probability(table.at(wo.z).loss);
+                let p = Self::loss_probability(table.at(wo.z).loss);
                 let glossy: f32 = preimages
                     .into_iter()
                     .filter_map(|w| reflection_half(wo, w))
@@ -410,9 +410,9 @@ impl OpenPbrBsdf {
         }
         if let Some(energy) = self.dielectric_energy.as_ref().filter(|_| mixture[2] > 0.0) {
             let eta = side.eta(self.ior);
-            let p = Self::cosine_probability(energy.sides[side.index()].at(wo.z).loss);
-            let t = self.dielectric_cosine_transmission(energy, side);
-            let (cosine_weight, glossy) = if wi.z > 0.0 {
+            let p = Self::loss_probability(energy.sides[side.index()].at(wo.z).loss);
+            let t = self.dielectric_loss_transmission(energy, side);
+            let (compensation, glossy) = if wi.z > 0.0 {
                 let glossy = preimages
                     .into_iter()
                     .filter_map(|w| reflection_half(wo, w))
@@ -422,7 +422,10 @@ impl OpenPbrBsdf {
                             * (1.0 - self.transmission_probability(side, f))
                     })
                     .sum::<f32>();
-                (1.0 - t, glossy)
+                (
+                    (1.0 - t) * energy.sides[side.index()].loss_pdf(wi.z),
+                    glossy,
+                )
             } else {
                 let glossy = preimages
                     .into_iter()
@@ -433,9 +436,9 @@ impl OpenPbrBsdf {
                             * event.jacobian
                     })
                     .sum::<f32>();
-                (t, glossy)
+                (t * energy.sides[1 - side.index()].loss_pdf(-wi.z), glossy)
             };
-            pdf += mixture[2] * (p * cosine_weight * cos_pdf + (1.0 - p) * glossy);
+            pdf += mixture[2] * (p * compensation + (1.0 - p) * glossy);
         }
         pdf
     }
@@ -475,7 +478,7 @@ impl OpenPbrBsdf {
             }
             Group::Metal(u) => {
                 let (table, _) = self.conductor_energy.as_ref()?;
-                let p = Self::cosine_probability(table.at(wo.z).loss);
+                let p = Self::loss_probability(table.at(wo.z).loss);
                 let w = if u < p {
                     table.sample_loss(u_dir)
                 } else {
@@ -531,16 +534,19 @@ impl OpenPbrBsdf {
         u_dir: [f32; 2],
     ) -> Option<(Vec3, LobeKind)> {
         let energy = self.dielectric_energy.as_ref()?;
-        let p = Self::cosine_probability(energy.sides[side.index()].at(wo.z).loss);
+        let p = Self::loss_probability(energy.sides[side.index()].at(wo.z).loss);
         if u < p {
-            let w = cosine_sample(u_dir);
-            return Some(
-                if u < p * self.dielectric_cosine_transmission(energy, side) {
-                    (-w, LobeKind::DielectricTransmission)
-                } else {
-                    (w, LobeKind::SpecularReflection)
-                },
-            );
+            return Some(if u < p * self.dielectric_loss_transmission(energy, side) {
+                (
+                    -energy.sides[1 - side.index()].sample_loss(u_dir),
+                    LobeKind::DielectricTransmission,
+                )
+            } else {
+                (
+                    energy.sides[side.index()].sample_loss(u_dir),
+                    LobeKind::SpecularReflection,
+                )
+            });
         }
         let h = self.ggx.sample_visible(wo, u_dir);
         let eta = side.eta(self.ior);
