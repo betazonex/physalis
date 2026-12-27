@@ -222,7 +222,10 @@ impl OpenPbrBsdf {
         };
         if diffuse_weight > 0.0 && base_color != Rgb::ZERO && ior != 1.0 {
             bsdf.diffuse_layer = Some([Side(false), Side(true)].map(|side| {
-                DiffuseLayer::new(base_diffuse_roughness, |mu| bsdf.reflected_albedo(side, mu))
+                let critical = Interface::critical_cosine(side.eta(ior));
+                DiffuseLayer::new(base_diffuse_roughness, critical, |mu| {
+                    bsdf.reflected_albedo(side, mu)
+                })
             }));
         }
         Ok(bsdf)
@@ -677,13 +680,28 @@ struct DiffuseLayer {
 }
 
 impl DiffuseLayer {
-    fn new(roughness: f32, reflection: impl Fn(f32) -> f32) -> Self {
-        let quadrature: Vec<_> = (0..DIFFUSE_QUADRATURE)
-            .map(|i| {
-                let mu = (i as f32 + 0.5) / DIFFUSE_QUADRATURE as f32;
-                let r = reflection(mu);
-                (mu, r, 2.0 * mu / DIFFUSE_QUADRATURE as f32, eon_loss(mu))
+    fn new(roughness: f32, critical: Option<f64>, reflection: impl Fn(f32) -> f32) -> Self {
+        let critical = critical.unwrap_or(0.0);
+        let intervals = [(0.0, critical), (critical, 1.0)];
+        let step = 1.0 / DIFFUSE_QUADRATURE as f64;
+        let quadrature: Vec<_> = intervals
+            .into_iter()
+            .filter(|(start, end)| end > start)
+            .flat_map(|(start, end)| {
+                (0..DIFFUSE_QUADRATURE).map(move |i| {
+                    let t = (i as f64 + 0.5) * step;
+                    let span = end - start;
+                    // On the transmitting side, mu = mu_c + span * t²
+                    // resolves the square-root onset of transmission.
+                    let (mu, jacobian) = if start > 0.0 {
+                        (start + span * t * t, 2.0 * span * t)
+                    } else {
+                        (start + span * t, span)
+                    };
+                    (mu as f32, 2.0 * mu * jacobian * step)
+                })
             })
+            .map(|(mu, weight)| (mu, reflection(mu), weight, eon_loss(mu)))
             .collect();
         let (a, b) = eon_coefficients(roughness);
         let blocked = (0..=DIFFUSE_NODES)
@@ -698,7 +716,7 @@ impl DiffuseLayer {
                         // opposite means, with a grazing boost on the positive half.
                         let shape = sine * (1.0 - v * v).sqrt() * (mu.max(v).recip() - 1.0) / PI;
                         let white = a + b * (shape + loss * other_loss / EON_LOSS_MEAN);
-                        f64::from(white * r * weight)
+                        f64::from(white * r) * weight
                     })
                     .sum::<f64>() as f32
             })
@@ -709,7 +727,7 @@ impl DiffuseLayer {
         };
         layer.average_deficit = quadrature
             .iter()
-            .map(|&(mu, r, weight, _)| f64::from(layer.blocked_at(mu) * (1.0 - r) * weight))
+            .map(|&(mu, r, weight, _)| f64::from(layer.blocked_at(mu) * (1.0 - r)) * weight)
             .sum::<f64>() as f32;
         layer
     }

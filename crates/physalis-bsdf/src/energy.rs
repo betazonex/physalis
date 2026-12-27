@@ -26,17 +26,23 @@ impl AlbedoTable {
         let mut cosines: Vec<_> = (0..=COSINE_INTERVALS)
             .map(|i| (i as f32 / COSINE_INTERVALS as f32).powi(2))
             .collect();
-        if let Some(eta) = eta.filter(|eta| *eta < 1.0) {
-            let critical = (1.0 - eta * eta).sqrt() as f32;
-            let width = (roughness * roughness).max(1e-4);
-            for offset in [
-                -16.0, -8.0, -4.0, -2.0, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0,
-                16.0,
-            ] {
-                let node = critical + offset * width;
-                if (0.0..1.0).contains(&node) {
-                    cosines.push(node);
+        if let Some(critical) = eta.and_then(Interface::critical_cosine) {
+            let width = f64::from((roughness * roughness).max(1e-4));
+            cosines.push(critical as f32);
+
+            // Resolve the rounded critical-angle transition at the GGX scale,
+            // then follow its tails with eight intervals per doubling. A fixed
+            // range of offsets leaves gaps for nearly smooth interfaces.
+            let mut offset = width * 0.25;
+            let growth = 2.0_f64.powf(1.0 / 8.0);
+            while offset < critical.max(1.0 - critical) {
+                for mu in [critical - offset, critical + offset] {
+                    let mu = mu as f32;
+                    if (0.0..1.0).contains(&mu) {
+                        cosines.push(mu);
+                    }
                 }
+                offset *= growth;
             }
             cosines.sort_unstable_by(f32::total_cmp);
             cosines.dedup();

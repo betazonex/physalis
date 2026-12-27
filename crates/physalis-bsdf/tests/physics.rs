@@ -149,6 +149,63 @@ fn white_furnace_layered_and_mixed_dielectrics() {
 }
 
 #[test]
+fn smooth_high_contrast_critical_escape_cone_is_lossless() {
+    for (ior, metalness, wo) in [
+        (4.0, 0.0, -Vec3::Z),
+        (4.0, 0.5, -Vec3::Z),
+        (0.25, 0.0, Vec3::Z),
+    ] {
+        let bsdf = material(OpenPbrParams {
+            base_color: [1.0; 3],
+            base_metalness: metalness,
+            specular_roughness: 0.0,
+            specular_ior: ior,
+            specular_ior_level: 1.0,
+            ..OpenPbrParams::default()
+        });
+        let mirror = bsdf.sample(wo, 0.999, [0.5; 2]).unwrap();
+        assert!(mirror.is_delta);
+        // Integrate independently over the full hemisphere, including the
+        // narrow escape cone, using a much finer uniform grid.
+        let count = 2_097_152;
+        let continuous = (0..count)
+            .map(|i| {
+                let mu = (i as f32 + 0.5) / count as f32;
+                let wi = Vec3::new((1.0 - mu * mu).sqrt(), 0.0, mu) * wo.z;
+                f64::from(bsdf.eval(wo, wi).to_array()[0] * mu)
+            })
+            .sum::<f64>()
+            * f64::from(TAU)
+            / f64::from(count);
+        let total = continuous + f64::from(mirror.value.to_array()[0]);
+        println!("Smooth critical IOR {ior}, metalness {metalness}: {total:.9}");
+        assert!(
+            (total - 1.0).abs() < 2e-5,
+            "IOR {ior}, metalness {metalness}: {total}"
+        );
+    }
+}
+
+#[test]
+fn rough_dielectric_just_above_critical_cosine_is_lossless() {
+    for (ior, cosine) in [(1.5, -0.749_f32), (2.0, -0.871)] {
+        let bsdf = material(OpenPbrParams {
+            base_color: [1.0; 3],
+            specular_roughness: 0.01,
+            specular_ior: ior,
+            ..OpenPbrParams::default()
+        });
+        let report = white_furnace(&bsdf, &[cosine.acos()], 1_048_576, SEED).unwrap();
+        let result = &report.samples[0];
+        println!(
+            "Rough critical IOR {ior}, cosine {cosine}: {:?} ± {:?}",
+            result.directional_albedo, result.standard_error
+        );
+        assert_lossless(&report, 0.005);
+    }
+}
+
+#[test]
 fn dielectric_weight_modulates_ior_and_keeps_glass_lossless() {
     let mut params = glass(0.0);
     params.specular_weight = 0.0;

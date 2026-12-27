@@ -19,6 +19,14 @@ pub(crate) struct Interface {
 }
 
 impl Interface {
+    pub fn critical_cosine(eta: f64) -> Option<f64> {
+        if eta < 1.0 {
+            Some((1.0 - eta * eta).sqrt())
+        } else {
+            None
+        }
+    }
+
     pub fn new(cosine: f32, eta: f64) -> Self {
         if eta == 1.0 {
             return Self {
