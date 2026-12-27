@@ -1,4 +1,4 @@
-use std::f32::consts::PI;
+use std::f32::consts::{PI, TAU};
 
 use physalis_math::{Rgb, Sampler, SobolSampler, Vec3};
 
@@ -19,6 +19,7 @@ pub(crate) struct Albedo {
 pub(crate) struct AlbedoTable {
     nodes: Box<[(f32, Albedo)]>,
     pub average_loss: f32,
+    loss_cdf: Box<[f64]>,
 }
 
 impl AlbedoTable {
@@ -26,9 +27,19 @@ impl AlbedoTable {
         let mut cosines: Vec<_> = (0..=COSINE_INTERVALS)
             .map(|i| (i as f32 / COSINE_INTERVALS as f32).powi(2))
             .collect();
+        let alpha = f64::from((roughness * roughness).max(1e-4));
+        if eta.is_none() {
+            // Resolve the conductor's grazing masking transition on the GGX
+            // width scale, including when it falls between the regular nodes.
+            let mut mu = alpha * 0.125;
+            let growth = 2.0_f64.powf(1.0 / 8.0);
+            while mu < 0.125 {
+                cosines.push(mu as f32);
+                mu *= growth;
+            }
+        }
         if let Some(eta) = eta.filter(|&eta| eta < 1.0) {
             let critical = (1.0 - eta * eta).sqrt();
-            let alpha = f64::from((roughness * roughness).max(1e-4));
             let width = alpha * eta;
             cosines.push(critical as f32);
 
@@ -46,9 +57,9 @@ impl AlbedoTable {
                 }
                 offset *= growth;
             }
-            cosines.sort_unstable_by(f32::total_cmp);
-            cosines.dedup();
         }
+        cosines.sort_unstable_by(f32::total_cmp);
+        cosines.dedup();
         let samples: Vec<_> = (0..QUADRATURE_COUNT)
             .map(|i| SobolSampler::new([0, 0], i, 0x1492).next_2d())
             .collect();
@@ -58,17 +69,53 @@ impl AlbedoTable {
             .collect();
 
         // Exact cosine-weighted mean of the piecewise linear interpolant.
-        let average_loss = nodes
-            .windows(2)
-            .map(|interval| {
+        let loss_cdf: Box<[_]> = std::iter::once(0.0)
+            .chain(nodes.windows(2).scan(0.0, |sum, interval| {
                 let [(a, left), (b, right)] = [interval[0], interval[1]];
-                (b - a) * ((2.0 * a + b) * left.loss + (a + 2.0 * b) * right.loss) / 3.0
-            })
-            .sum();
+                *sum += integrated_loss(a, left.loss, b, right.loss);
+                Some(*sum)
+            }))
+            .collect();
         Self {
+            average_loss: loss_cdf[nodes.len() - 1] as f32,
             nodes,
-            average_loss,
+            loss_cdf,
         }
+    }
+
+    pub fn loss_pdf(&self, mu: f32) -> f32 {
+        if self.average_loss > 0.0 {
+            mu * self.at(mu).loss / (PI * self.average_loss)
+        } else {
+            mu / PI
+        }
+    }
+
+    // Invert the projected loss CDF within the chosen linear table interval.
+    pub fn sample_loss(&self, [u, v]: [f32; 2]) -> Vec3 {
+        if self.average_loss == 0.0 {
+            return crate::microfacet::cosine_sample([u, v]);
+        }
+        let mass = f64::from(u) * self.loss_cdf[self.nodes.len() - 1];
+        let upper = self.loss_cdf.partition_point(|&cdf| cdf <= mass);
+        let target = mass - self.loss_cdf[upper - 1];
+        let (a, left) = self.nodes[upper - 1];
+        let (b, right) = self.nodes[upper];
+        let mut low = a;
+        let mut high = b;
+        for _ in 0..24 {
+            let mid = low + 0.5 * (high - low);
+            let loss = left.loss + (mid - a) / (b - a) * (right.loss - left.loss);
+            if integrated_loss(a, left.loss, mid, loss) < target {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        let mu = low + 0.5 * (high - low);
+        let (sin, cos) = (TAU * v).sin_cos();
+        let radius = (1.0 - mu * mu).sqrt();
+        Vec3::new(radius * cos, radius * sin, mu)
     }
 
     pub fn cosines(&self) -> impl Iterator<Item = f32> + '_ {
@@ -96,6 +143,16 @@ impl AlbedoTable {
             loss: left.loss + t * (right.loss - left.loss),
         }
     }
+}
+
+fn integrated_loss(a: f32, left: f32, b: f32, right: f32) -> f64 {
+    let (a, left, b, right) = (
+        f64::from(a),
+        f64::from(left),
+        f64::from(b),
+        f64::from(right),
+    );
+    (b - a) * ((2.0 * a + b) * left + (a + 2.0 * b) * right) / 3.0
 }
 
 fn integrate(ggx: Ggx, mu: f32, eta: Option<f64>, samples: &[[f32; 2]]) -> Albedo {

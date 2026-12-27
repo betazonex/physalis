@@ -87,6 +87,15 @@ fn white_furnace_conductor() {
 }
 
 #[test]
+fn white_furnace_near_smooth_conductor_at_grazing_angles() {
+    let bsdf = material(metallic(0.01));
+    let angles = [1e-6_f32.acos(), 3e-4_f32.acos()];
+    let report = white_furnace(&bsdf, &angles, 1_048_576, SEED).unwrap();
+    println!("Grazing conductor: {:?}", report.samples);
+    assert_lossless(&report, 0.001);
+}
+
+#[test]
 fn white_furnace_dielectric_from_both_media() {
     // The last three angles are inside. The middle one lies above the critical angle.
     let angles = [0.0, 0.65, 1.3, PI - 1.3, PI - 0.76, PI];

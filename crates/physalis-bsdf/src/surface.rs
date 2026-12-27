@@ -289,13 +289,9 @@ impl OpenPbrBsdf {
             if self.smooth {
                 return lobes;
             }
-            // Both directions face the same hemisphere, so their sum has
-            // positive z. Its length gives a symmetric half-angle cosine
-            // without rounding across the critical angle in either order.
-            let sum = wo.as_dvec3().normalize() + wi.as_dvec3().normalize();
-            let length = sum.length();
-            let h = (sum / length).as_vec3();
-            let cos = 0.5 * length;
+            let Some((h, cos)) = reflection_half(wo, wi) else {
+                return lobes;
+            };
             let single = self.ggx.density(h) * self.ggx.geometry_over_cosines(wo, wi) * 0.25;
             if let Some((table, factor)) = &self.conductor_energy {
                 let multiple = table.reflection_loss(wo.z, wi.z);
@@ -407,9 +403,9 @@ impl OpenPbrBsdf {
                 let glossy: f32 = preimages
                     .into_iter()
                     .filter_map(|w| reflection_half(wo, w))
-                    .map(|h| self.ggx.reflection_pdf(wo, h))
+                    .map(|(h, _)| self.ggx.reflection_pdf(wo, h))
                     .sum();
-                pdf += mixture[1] * (p * cos_pdf + (1.0 - p) * glossy);
+                pdf += mixture[1] * (p * table.loss_pdf(wi.z) + (1.0 - p) * glossy);
             }
         }
         if let Some(energy) = self.dielectric_energy.as_ref().filter(|_| mixture[2] > 0.0) {
@@ -420,8 +416,8 @@ impl OpenPbrBsdf {
                 let glossy = preimages
                     .into_iter()
                     .filter_map(|w| reflection_half(wo, w))
-                    .map(|h| {
-                        let f = Interface::new(f64::from(wo.dot(h)), eta).reflectance;
+                    .map(|(h, cos)| {
+                        let f = Interface::new(cos, eta).reflectance;
                         self.ggx.reflection_pdf(wo, h)
                             * (1.0 - self.transmission_probability(side, f))
                     })
@@ -481,7 +477,7 @@ impl OpenPbrBsdf {
                 let (table, _) = self.conductor_energy.as_ref()?;
                 let p = Self::cosine_probability(table.at(wo.z).loss);
                 let w = if u < p {
-                    cosine_sample(u_dir)
+                    table.sample_loss(u_dir)
                 } else {
                     reflect(wo, self.ggx.sample_visible(wo, u_dir))
                 };

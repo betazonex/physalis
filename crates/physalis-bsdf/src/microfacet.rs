@@ -134,9 +134,16 @@ impl Ggx {
     }
 }
 
-pub(crate) fn reflection_half(wo: Vec3, wi: Vec3) -> Option<Vec3> {
-    let h = (wo + wi).try_normalize()?;
-    (h.z > 0.0).then_some(h)
+// Normalize in f64 before adding to avoid cancellation at grazing angles.
+// The sum length gives a reciprocal half-angle cosine near the critical angle.
+pub(crate) fn reflection_half(wo: Vec3, wi: Vec3) -> Option<(Vec3, f64)> {
+    let sum = wo.as_dvec3().normalize() + wi.as_dvec3().normalize();
+    let length = sum.length();
+    if length == 0.0 {
+        return None;
+    }
+    let h = (sum / length).as_vec3();
+    (h.z > 0.0).then_some((h, (0.5 * length).min(1.0)))
 }
 
 pub(crate) struct Refraction {
