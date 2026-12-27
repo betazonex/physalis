@@ -39,13 +39,18 @@ defines the hooks and recorder storage. The integrator will wire them in during 
 
 ## BSDF diagnostics
 
-`physalis-bsdf::diagnostics` holds the data shared by render tools and the desktop
-editor. A `LobeSlice` describes a cross-section for a fixed outgoing direction
-and a set of incident directions in the local shading frame. These samples
-will drive live BRDF plots. A `FurnaceSample` records the outgoing linear RGB
-estimate under unit incident radiance. This White Furnace test will help check
-energy conservation and identify missing energy in materials expected to
-preserve it.
+`OpenPbrBsdf` validates material parameters and builds directional albedo tables
+once per material. The evaluator and sampler share the local shading frame,
+with +Z pointing toward the exterior. The sampler reports solid-angle densities
+for continuous scattering and probability masses for delta events.
+
+`physalis-bsdf::diagnostics` serves render tools and the desktop editor.
+`lobe_cross_section` samples the continuous BSDF and its cosine-weighted lobe
+contributions in the plane of incidence. `white_furnace` integrates the BSDF
+under a unit environment, including delta events, with a deterministic sampler.
+It reports outgoing radiance, directional albedo and its standard error, and
+the largest measured albedo excess. Directional albedo removes the
+transmission IOR factor so the energy bound applies from either medium.
 
 ## Desktop application
 

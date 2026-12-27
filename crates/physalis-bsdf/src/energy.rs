@@ -1,0 +1,175 @@
+use std::f32::consts::PI;
+
+use physalis_math::{Rgb, Sampler, SobolSampler, Vec3};
+
+use crate::microfacet::{Ggx, Interface, reflect};
+
+// Integrate over visible normals rather than solid angle to resolve sharp GGX
+// peaks and the reflection/transmission partition near a critical angle.
+const COSINE_INTERVALS: usize = 128;
+const QUADRATURE_COUNT: u32 = 4096;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Albedo {
+    pub reflection: f32,
+    pub loss: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AlbedoTable {
+    nodes: Box<[(f32, Albedo)]>,
+    pub average_loss: f32,
+}
+
+impl AlbedoTable {
+    pub fn new(ggx: Ggx, roughness: f32, eta: Option<f32>) -> Self {
+        let mut cosines: Vec<_> = (0..=COSINE_INTERVALS)
+            .map(|i| (i as f32 / COSINE_INTERVALS as f32).powi(2))
+            .collect();
+        if let Some(eta) = eta.filter(|eta| *eta < 1.0) {
+            let critical = (1.0 - eta * eta).sqrt();
+            let width = (roughness * roughness).max(1e-4);
+            for offset in [
+                -16.0, -8.0, -4.0, -2.0, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0,
+                16.0,
+            ] {
+                let node = critical + offset * width;
+                if (0.0..1.0).contains(&node) {
+                    cosines.push(node);
+                }
+            }
+            cosines.sort_unstable_by(f32::total_cmp);
+            cosines.dedup();
+        }
+        let samples: Vec<_> = (0..QUADRATURE_COUNT)
+            .map(|i| SobolSampler::new([0, 0], i, 0x1492).next_2d())
+            .collect();
+        let nodes: Box<[_]> = cosines
+            .into_iter()
+            .map(|mu| (mu, integrate(ggx, mu.max(1e-7), eta, &samples)))
+            .collect();
+
+        // Exact cosine-weighted mean of the piecewise linear interpolant.
+        let average_loss = nodes
+            .windows(2)
+            .map(|interval| {
+                let [(a, left), (b, right)] = [interval[0], interval[1]];
+                (b - a) * ((2.0 * a + b) * left.loss + (a + 2.0 * b) * right.loss) / 3.0
+            })
+            .sum();
+        Self {
+            nodes,
+            average_loss,
+        }
+    }
+
+    pub fn at(&self, cosine: f32) -> Albedo {
+        let index = self.nodes.partition_point(|(mu, _)| *mu < cosine);
+        if index == 0 {
+            return self.nodes[0].1;
+        }
+        let (b, right) = self.nodes[index.min(self.nodes.len() - 1)];
+        let (a, left) = self.nodes[index.min(self.nodes.len() - 1) - 1];
+        let t = ((cosine - a) / (b - a)).min(1.0);
+        Albedo {
+            reflection: left.reflection + t * (right.reflection - left.reflection),
+            loss: left.loss + t * (right.loss - left.loss),
+        }
+    }
+}
+
+fn integrate(ggx: Ggx, mu: f32, eta: Option<f32>, samples: &[[f32; 2]]) -> Albedo {
+    let wo = Vec3::new((1.0 - mu * mu).sqrt(), 0.0, mu);
+    let mut reflection = 0.0_f64;
+    let mut loss = 0.0_f64;
+    for &u in samples {
+        let h = ggx.sample_visible(wo, u);
+        let wi = reflect(wo, h);
+        let reflected = if wi.z > 0.0 {
+            ggx.geometry_over_masking(wo, wi).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (f, transmitted) = match eta {
+            Some(eta) => {
+                let interface = Interface::new(wo.dot(h), eta);
+                let mut transmitted = 0.0;
+                if interface.reflectance < 1.0 {
+                    let wi = interface.refract(wo, h, eta);
+                    if wi.z < 0.0 {
+                        transmitted = ggx.geometry_over_masking(wo, wi).clamp(0.0, 1.0);
+                    }
+                }
+                (interface.reflectance, transmitted)
+            }
+            None => (1.0, 0.0),
+        };
+        reflection += f64::from(f * reflected);
+        loss += f64::from(f * (1.0 - reflected) + (1.0 - f) * (1.0 - transmitted));
+    }
+    let n = samples.len() as f64;
+    Albedo {
+        reflection: (reflection / n) as f32,
+        loss: (loss / n) as f32,
+    }
+}
+
+pub(crate) fn conductor_fresnel(f0: Rgb, tint: Rgb, cosine: f32) -> Rgb {
+    let c = cosine.clamp(0.0, 1.0);
+    let grazing = (1.0 - c).powi(5);
+    let schlick = f0 + (Rgb::ONE - f0) * grazing;
+    // Set the curve at cos(theta) = 1/7, preserving its two endpoints.
+    let reference_grazing = (6.0_f32 / 7.0).powi(5);
+    let reference = f0 + (Rgb::ONE - f0) * reference_grazing;
+    let correction = c * (1.0 - c) * grazing / (6.0 / 49.0 * reference_grazing);
+    (schlick - reference * (Rgb::ONE - tint) * correction).clamped_non_negative()
+}
+
+pub(crate) fn conductor_return(f0: Rgb, tint: Rgb, average_loss: f32) -> Rgb {
+    let mut mean = Rgb::ZERO;
+    for i in 0..128 {
+        let mu = (i as f32 + 0.5) / 128.0;
+        mean += conductor_fresnel(f0, tint, mu) * (2.0 * mu / 128.0);
+    }
+    // Kulla–Conty geometric series with the average microfacet Fresnel.
+    let mean = Rgb::from_array(mean.to_array().map(|channel| channel.min(1.0)));
+    mean * mean * (1.0 - average_loss) / (Rgb::ONE - mean * average_loss)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DielectricEnergy {
+    pub sides: [AlbedoTable; 2],
+    pub cross_probability: [f32; 2],
+}
+
+impl DielectricEnergy {
+    pub fn new(ggx: Ggx, roughness: f32, ior: f32) -> Self {
+        let outside = AlbedoTable::new(ggx, roughness, Some(ior));
+        let inside = AlbedoTable::new(ggx, roughness, Some(ior.recip()));
+        // Balance exchange in projected optical measure (n² cos(theta) dω).
+        // The shared budget is bounded by each side's missing single scatter.
+        let budgets = [outside.average_loss, ior * ior * inside.average_loss];
+        let escape = (0..128)
+            .map(|i| {
+                let mu = (i as f32 + 0.5) / 128.0;
+                2.0 * mu * (1.0 - Interface::new(mu, ior).reflectance) / 128.0
+            })
+            .sum::<f32>()
+            .min(1.0);
+        let exchange = budgets[0].min(budgets[1]) * escape;
+        let cross_probability =
+            budgets.map(|budget| if budget > 0.0 { exchange / budget } else { 0.0 });
+        Self {
+            sides: [outside, inside],
+            cross_probability,
+        }
+    }
+}
+
+pub(crate) fn loss_shape(table: &AlbedoTable, cosine: f32) -> f32 {
+    if table.average_loss > 0.0 {
+        table.at(cosine).loss / (PI * table.average_loss)
+    } else {
+        0.0
+    }
+}

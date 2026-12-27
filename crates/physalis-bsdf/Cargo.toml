@@ -13,5 +13,8 @@ readme.workspace = true
 physalis-math.workspace = true
 serde.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true
