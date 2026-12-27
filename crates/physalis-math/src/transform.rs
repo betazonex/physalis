@@ -1,4 +1,6 @@
-use crate::{Aabb, Mat4, Normal3, Point3, Ray, Vec3};
+use glam::{DMat3, DMat4, DVec4};
+
+use crate::{Aabb, DVec3, Mat4, Normal3, Point3, Ray, Vec3};
 
 /// An invertible affine transform with a cached inverse.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,26 +23,23 @@ impl Transform {
             return None;
         }
         let wide = matrix.as_dmat4();
-        if wide.determinant() == 0.0 {
-            return None;
-        }
-        let inverse = wide.inverse().as_mat4();
+        let linear_inverse = invert_linear(DMat3::from_mat4(wide))?;
+        let translation = -(linear_inverse * wide.w_axis.truncate());
+        let inverse = DMat4::from_mat3_translation(linear_inverse, translation).as_mat4();
         if !inverse.is_finite() {
             return None;
         }
         let wide_inverse = inverse.as_dmat4();
-        let identity = Mat4::IDENTITY.as_dmat4();
-        // Check the stored inverse in both orders. Measure translation error in
-        // proportion to the translation being canceled, since it carries units.
+        // Check both products with the stored inverse. Each entry's roundoff
+        // allowance scales with the magnitude of the terms in its dot product.
         for (left, right) in [(wide, wide_inverse), (wide_inverse, wide)] {
-            let product = left * right;
+            let residual = (left * right - DMat4::IDENTITY).abs();
+            let magnitudes = left.abs() * right.abs();
             let tolerance = 8.0 * f64::from(f32::EPSILON);
-            if !product.x_axis.abs_diff_eq(identity.x_axis, tolerance)
-                || !product.y_axis.abs_diff_eq(identity.y_axis, tolerance)
-                || !product.z_axis.abs_diff_eq(identity.z_axis, tolerance)
-                || product.w_axis.truncate().abs().max_element()
-                    > tolerance * left.w_axis.truncate().abs().max_element().max(1.0)
-            {
+            if !(0..4).all(|column| {
+                let bound = magnitudes.col(column).max(DVec4::ONE) * tolerance;
+                residual.col(column).cmple(bound).all()
+            }) {
                 return None;
             }
         }
@@ -186,6 +185,41 @@ impl Transform {
     }
 }
 
+fn invert_linear(linear: DMat3) -> Option<DMat3> {
+    // Equilibrate the columns so different axis scales do not look like
+    // near-linear dependence.
+    let scale = DVec3::new(
+        linear.x_axis.length(),
+        linear.y_axis.length(),
+        linear.z_axis.length(),
+    );
+    if scale.min_element() == 0.0 {
+        return None;
+    }
+    let normalizer = DMat3::from_diagonal(scale.recip());
+    let normalized = linear * normalizer;
+    if normalized.determinant() == 0.0 {
+        return None;
+    }
+    let inverse = normalizer * normalized.inverse();
+    let residual = (linear * inverse - DMat3::IDENTITY).abs();
+    let rounding = (linear.abs() * inverse.abs()) * (8.0 * f64::EPSILON);
+    let error = residual + rounding;
+    // A residual with infinity norm below one certifies invertibility.
+    // Bounding each entry by 1/4 keeps every row sum below one.
+    if !error.is_finite()
+        || error
+            .x_axis
+            .max(error.y_axis)
+            .max(error.z_axis)
+            .max_element()
+            >= 0.25
+    {
+        return None;
+    }
+    Some(inverse)
+}
+
 /// A right-handed orthonormal basis with its local Z axis aligned to a normal.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Onb {
@@ -251,6 +285,25 @@ impl Onb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orthogonal_columns_with_different_scales_are_invertible() {
+        let matrix = Mat4::from_cols(
+            Vec3::new(0.625, 0.875, 0.0).extend(0.0),
+            Vec3::new(-28.0, 20.0, 0.0).extend(0.0),
+            Mat4::IDENTITY.z_axis,
+            Mat4::IDENTITY.w_axis,
+        );
+        assert_eq!(matrix.as_dmat4().determinant(), 37.0);
+        let transform = Transform::from_matrix(matrix).unwrap();
+        let point = Vec3::new(0.25, -0.5, 2.0);
+        assert!(
+            transform
+                .inverse()
+                .transform_point(transform.transform_point(point))
+                .abs_diff_eq(point, 2e-6)
+        );
+    }
 
     #[test]
     fn singular_matrix_with_repeated_non_integer_columns_is_rejected() {

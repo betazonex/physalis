@@ -251,6 +251,36 @@ mod tests {
     }
 
     #[test]
+    fn scene_instances_accept_orthogonal_scales_and_reject_singular_transforms() {
+        let transform = Mat4::from_cols(
+            Vec3::new(0.625, 0.875, 0.0).extend(0.0),
+            Vec3::new(-28.0, 20.0, 0.0).extend(0.0),
+            Mat4::IDENTITY.z_axis,
+            Mat4::IDENTITY.w_axis,
+        );
+        let mut scene = Scene {
+            materials: vec![OpenPbrParams::default()],
+            meshes: vec![TriangleMesh::quad(Vec3::ZERO, Vec3::X, Vec3::Y, 0)],
+            instances: vec![MeshInstance {
+                mesh_index: 0,
+                transform,
+            }],
+            ..Scene::default()
+        };
+        let decoded = Scene::from_json(&scene.to_json().unwrap()).unwrap();
+        let world_point = transform.transform_point3(Vec3::new(0.25, 0.5, 0.0));
+        let ray = Ray::new(world_point + Vec3::Z, Vec3::NEG_Z);
+        let hit = decoded.build_bvh().unwrap().closest_hit(&ray).unwrap();
+        assert_eq!(hit.instance_index, Some(0));
+
+        let a = Vec3::new(0.1, 0.1, 0.2).extend(0.0);
+        let b = Vec3::new(0.3, 0.2, 0.1).extend(0.0);
+        scene.instances[0].transform = Mat4::from_cols(a, a, b, Mat4::IDENTITY.w_axis);
+        assert!(scene.build_bvh().is_err());
+        assert!(scene.to_json().is_err());
+    }
+
+    #[test]
     fn native_scene_round_trips() -> serde_json::Result<()> {
         let mesh = TriangleMesh::quad(Vec3::ZERO, Vec3::X, Vec3::Y, 0);
         let instance = MeshInstance {

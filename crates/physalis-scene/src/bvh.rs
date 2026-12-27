@@ -155,8 +155,9 @@ impl Bvh {
     fn trace<const ANY: bool>(&self, ray: &Ray, max_t: f32) -> Option<(&Triangle, Intersection)> {
         let slabs = RaySlabs::new(ray)?;
         let (enter, _) = slabs.intersect(self.nodes.first()?.bounds, max_t)?;
-        let triangle_ray = TriangleRay::new(ray);
-        let mut limit = f64::from(ray.tmax.min(max_t));
+        let tmax = ray.tmax.min(max_t);
+        let triangle_ray = TriangleRay::new(&Ray { tmax, ..*ray });
+        let mut limit = f64::from(tmax);
         let mut best: Option<(&Triangle, Intersection)> = None;
 
         // At most one sibling per level is deferred. Construction bounds the depth.
@@ -361,6 +362,7 @@ struct TriangleRay {
     shear: [f64; 2],
     depth_direction: f64,
     tmin: f64,
+    tmax: f64,
 }
 
 pub(crate) fn triangle_parameter(ray: &Ray, positions: [Point3; 3]) -> Option<f64> {
@@ -397,6 +399,7 @@ impl TriangleRay {
             ],
             depth_direction: direction[kz],
             tmin: f64::from(ray.tmin),
+            tmax: f64::from(ray.tmax),
         }
     }
 
@@ -424,13 +427,29 @@ impl TriangleRay {
         }
         // Divide once after interpolation so an exact endpoint is not displaced
         // by a rounded reciprocal of the dominant direction.
-        let t = (weights[0] * a[2] + weights[1] * b[2] + weights[2] * c[2])
-            / (determinant * self.depth_direction);
-        if t < self.tmin || t > limit || !t.is_finite() {
+        let depths = [weights[0] * a[2], weights[1] * b[2], weights[2] * c[2]];
+        let denominator = determinant * self.depth_direction;
+        let t = depths.iter().sum::<f64>() / denominator;
+        if !t.is_finite() {
+            return None;
+        }
+        let clamped = t.clamp(self.tmin, self.tmax);
+        if t != clamped {
+            // Bound rounding of the weighted depth sum, denominator, and
+            // division. Never accept a neighboring f32 parameter outside the
+            // ray interval even if the bound grows under cancellation.
+            let magnitude = depths.iter().map(|value| value.abs()).sum::<f64>();
+            let tolerance = (8.0 * f64::EPSILON) * magnitude / denominator.abs();
+            if t as f32 != clamped as f32 || (t - clamped).abs() > tolerance {
+                return None;
+            }
+        }
+        // Keep comparisons against an earlier triangle hit strict.
+        if clamped > limit {
             return None;
         }
         Some(Intersection {
-            t,
+            t: clamped,
             barycentric: weights.map(|weight| weight / determinant),
         })
     }
@@ -573,6 +592,42 @@ mod tests {
             assert!(bvh.any_hit(&ray, 1.0));
             assert!(!bvh.any_hit(&ray, f32::from_bits(1.0_f32.to_bits() - 1)));
         }
+    }
+
+    #[test]
+    fn triangle_depth_rounding_respects_inclusive_endpoints() {
+        let positions = [Vec3::ZERO, 1.3 * Vec3::X, 1.3 * Vec3::Y];
+        let bvh = Bvh::build(&[TriangleMesh {
+            positions: positions.to_vec(),
+            indices: vec![[0, 1, 2]],
+            ..TriangleMesh::default()
+        }])
+        .unwrap();
+        let ray = Ray::with_interval(
+            Vec3::new(0.1, 0.2, 13.0),
+            Vec3::new(0.0, 0.0, -13.0),
+            0.0,
+            1.0,
+        );
+        assert_eq!(bvh.closest_hit(&ray).unwrap().t, 1.0);
+        assert!(bvh.any_hit(&ray, 1.0));
+
+        let reversed = Ray::with_interval(ray.origin, -ray.direction, -1.0, 0.0);
+        assert_eq!(bvh.closest_hit(&reversed).unwrap().t, -1.0);
+        assert!(bvh.any_hit(&reversed, 0.0));
+
+        let next = f32::from_bits(1.0_f32.to_bits() + 1);
+        let outside = Ray::with_interval(Vec3::new(0.1, 0.2, next), Vec3::NEG_Z, 0.0, 1.0);
+        assert!(triangle_parameter(&outside, positions).is_none());
+        assert!(bvh.closest_hit(&outside).is_none());
+        assert!(!bvh.any_hit(&outside, 1.0));
+        let extended = Ray {
+            tmax: next,
+            ..outside
+        };
+        assert_eq!(bvh.closest_hit(&extended).unwrap().t, next);
+        assert!(!bvh.any_hit(&extended, 1.0));
+        assert!(bvh.any_hit(&extended, next));
     }
 
     #[test]
