@@ -66,7 +66,10 @@ impl Transform {
     #[must_use]
     pub fn from_scale(scale: Vec3) -> Option<Self> {
         let reciprocal = scale.recip();
-        (scale.is_finite() && reciprocal.is_finite()).then(|| Self {
+        if !scale.is_finite() || !reciprocal.is_finite() {
+            return None;
+        }
+        Some(Self {
             matrix: Mat4::from_scale(scale),
             inverse: Mat4::from_scale(reciprocal),
         })

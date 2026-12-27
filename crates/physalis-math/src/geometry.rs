@@ -154,7 +154,10 @@ impl RaySlabs {
     /// Precomputes reciprocals, rejecting invalid rays.
     #[must_use]
     pub fn new(ray: &Ray) -> Option<Self> {
-        ray.is_valid().then(|| Self {
+        if !ray.is_valid() {
+            return None;
+        }
+        Some(Self {
             origin: ray.origin.to_array().map(f64::from),
             inverse: ray
                 .direction

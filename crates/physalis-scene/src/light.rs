@@ -168,8 +168,11 @@ impl TriangleAreaLight {
         } else {
             projected
         };
-        (projected > 0.0 && distance_squared > 0.0)
-            .then(|| (2.0 * distance_squared / projected) as f32)
+        if projected > 0.0 && distance_squared > 0.0 {
+            Some((2.0 * distance_squared / projected) as f32)
+        } else {
+            None
+        }
     }
 }
 
