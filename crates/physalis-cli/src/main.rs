@@ -1,5 +1,6 @@
 //! Command-line entry point for Physalis.
 
+mod furnace;
 mod presets;
 
 use std::{
@@ -11,12 +12,10 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-use physalis_bsdf::{OpenPbrBsdf, diagnostics::white_furnace};
 use physalis_render::{CompiledScene, ImageDiff, RenderConfig, render, render_pixel_trace};
 use physalis_scene::Scene;
 use presets::Preset;
 use serde::Serialize;
-use serde_json::json;
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
 
@@ -43,31 +42,7 @@ enum Command {
         exposure: f32,
     },
     /// Estimate directional albedo under a unit environment.
-    Furnace {
-        /// Built-in material preset.
-        #[arg(
-            long,
-            value_enum,
-            required_unless_present = "material",
-            conflicts_with = "material"
-        )]
-        preset: Option<Preset>,
-        /// Native JSON file containing one OpenPBR material.
-        #[arg(long)]
-        material: Option<PathBuf>,
-        /// Monte Carlo trials per angle.
-        #[arg(long, default_value_t = 8192, value_parser = clap::value_parser!(u32).range(2..))]
-        spp: u32,
-        /// Sampling seed.
-        #[arg(long, default_value_t = 0)]
-        seed: u64,
-        /// Fail if any measured channel exceeds unit albedo by more than this amount.
-        #[arg(long, value_parser = nonnegative)]
-        tolerance: Option<f64>,
-        /// Print structured JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    Furnace(furnace::Furnace),
     /// Re-trace a pixel and write its sample paths as JSON.
     InspectPixel {
         #[command(flatten)]
@@ -211,23 +186,7 @@ fn run(command: Command) -> CliResult<()> {
                 frame.write_exr(output)?;
             }
         }
-        Command::Furnace {
-            preset,
-            material,
-            spp,
-            seed,
-            tolerance,
-            json,
-        } => {
-            let material = if let Some(path) = material {
-                serde_json::from_reader(io::BufReader::new(File::open(path)?))?
-            } else {
-                preset
-                    .ok_or("a furnace preset or material file is required")?
-                    .material()
-            };
-            run_furnace(&OpenPbrBsdf::new(&material)?, spp, seed, tolerance, json)?;
-        }
+        Command::Furnace(args) => args.run()?,
         Command::InspectPixel {
             scene,
             settings,
@@ -261,48 +220,6 @@ fn run(command: Command) -> CliResult<()> {
                 return Err("image difference exceeded a requested threshold".into());
             }
         }
-    }
-    Ok(())
-}
-
-fn run_furnace(
-    bsdf: &OpenPbrBsdf,
-    spp: u32,
-    seed: u64,
-    tolerance: Option<f64>,
-    json: bool,
-) -> CliResult<()> {
-    let angles = [0.0_f32, 30.0, 60.0, 80.0, 100.0, 120.0, 150.0, 180.0];
-    let report = white_furnace(bsdf, &angles.map(f32::to_radians), spp, seed)
-        .ok_or("unable to evaluate the furnace sweep")?;
-    if json {
-        let samples: Vec<_> = angles
-            .into_iter()
-            .zip(&report.samples)
-            .map(|(angle, sample)| {
-                json!({
-                    "angle_degrees": angle,
-                    "outgoing": sample.outgoing,
-                    "radiance": sample.radiance,
-                    "directional_albedo": sample.directional_albedo,
-                    "standard_error": sample.standard_error,
-                    "sample_count": sample.sample_count,
-                })
-            })
-            .collect();
-        write_json(
-            None,
-            &json!({ "max_excess": report.max_excess, "samples": samples }),
-        )?;
-    } else {
-        for (angle, sample) in angles.into_iter().zip(&report.samples) {
-            let [r, g, b] = sample.directional_albedo.to_array();
-            println!("{angle:>5.1} degrees  directional albedo [{r:.6}, {g:.6}, {b:.6}]");
-        }
-        println!("Maximum excess above unit albedo {:.6}", report.max_excess);
-    }
-    if tolerance.is_some_and(|limit| f64::from(report.max_excess) > limit) {
-        return Err("furnace albedo excess exceeded the requested tolerance".into());
     }
     Ok(())
 }

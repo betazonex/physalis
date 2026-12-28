@@ -50,6 +50,19 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+Run the M1 verification commands from the workspace root:
+
+```sh
+cargo run --release -p physalis-render --example noop_overhead
+cargo run --release -p physalis-cli -- furnace --sweep --samples 262144 --seed 29 --tolerance 0.01
+```
+
+The benchmark checks for bit-identical RGB pixels and reports paired timings
+against the same path loop compiled without recording hooks. The furnace
+sweep reports directional albedo and standard error for each material, angle,
+and roughness. Add `--json` for machine-readable output. The tolerance limits
+the measured energy excess above unit albedo across the entire sweep.
+
 ## License
 
 Physalis is dual-licensed under [MIT](LICENSE-MIT) OR
