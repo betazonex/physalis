@@ -14,7 +14,7 @@ pub use framebuffer::{
 };
 pub use integrator::{
     RenderConfig, SamplerKind, accumulate_samples, render, render_pixel_trace, render_tile_samples,
-    render_tile_samples_cancellable,
+    render_tile_samples_cancellable, render_tile_samples_with_cancel_check,
 };
 pub use recording::{
     BounceTrace, Emission, Hit, LightSource, Miss, Nee, NoOpRecorder, PathRecorder, PixelTrace,

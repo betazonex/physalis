@@ -152,7 +152,8 @@ pub fn render_tile_samples(
     samples: Range<u32>,
     accum: &mut ProgressiveFramebuffer,
 ) -> Result<(), RenderError> {
-    render_tiles(scene, config, [x, y], samples, accum, || false).map(|_| ())
+    render_tile_samples_with_cancel_check(scene, config, [x, y], samples, accum, || false)
+        .map(|_| ())
 }
 
 /// Accumulates samples like [render_tile_samples], with cooperative cancellation.
@@ -173,12 +174,20 @@ pub fn render_tile_samples_cancellable(
     accum: &mut ProgressiveFramebuffer,
     cancel: &AtomicBool,
 ) -> Result<bool, RenderError> {
-    render_tiles(scene, config, [x, y], samples, accum, || {
+    render_tile_samples_with_cancel_check(scene, config, [x, y], samples, accum, || {
         cancel.load(Ordering::Relaxed)
     })
 }
 
-fn render_tiles(
+/// Accumulates samples with a cancellation predicate checked before each tile.
+///
+/// The predicate may run concurrently on render threads. Returns `Ok(false)`
+/// and leaves the framebuffer unchanged if any tile observes cancellation.
+///
+/// # Errors
+///
+/// Returns the same errors as [render_tile_samples].
+pub fn render_tile_samples_with_cancel_check(
     scene: &CompiledScene,
     config: &RenderConfig,
     [x, y]: [Range<u32>; 2],
@@ -855,11 +864,18 @@ mod tests {
         let checks = std::sync::atomic::AtomicUsize::new(0);
         let completed = pool
             .install(|| {
-                render_tiles(&scene, &config, [0..32, 0..16], 8..9, &mut accum, || {
-                    checks.fetch_add(1, Ordering::Relaxed);
-                    // Permit the first tile to stage its result, then cancel at the next tile.
-                    cancel.swap(true, Ordering::Relaxed)
-                })
+                render_tile_samples_with_cancel_check(
+                    &scene,
+                    &config,
+                    [0..32, 0..16],
+                    8..9,
+                    &mut accum,
+                    || {
+                        checks.fetch_add(1, Ordering::Relaxed);
+                        // Permit the first tile to stage its result, then cancel at the next tile.
+                        cancel.swap(true, Ordering::Relaxed)
+                    },
+                )
             })
             .unwrap();
         assert!(!completed);
