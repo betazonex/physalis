@@ -1,41 +1,99 @@
-use physalis_math::{Ray, Vec3};
+use physalis_bsdf::LobeKind;
+use physalis_math::{Ray, Rgb, Vec3};
+use serde::{Serialize, Serializer};
 
 /// The camera ray that starts a path.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct PrimaryRay {
     /// The world-space camera ray.
+    #[serde(serialize_with = "serialize_ray")]
     pub ray: Ray,
 }
 
-/// A ray intersection with a surface.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A ray intersection with a material surface.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Hit {
     /// The world-space hit position.
     pub position: Vec3,
-    /// The world-space geometric normal.
+    /// The world-space geometric normal facing the incoming segment.
     pub geometric_normal: Vec3,
+    /// The world-space shading normal facing the geometric normal.
+    pub shading_normal: Vec3,
+    /// Whether the ray hit the exterior side.
+    pub front_face: bool,
+    /// Index of the intersected material.
+    pub material_index: usize,
+    /// Index of the source mesh.
+    pub mesh_index: usize,
+    /// Index of the triangle within the mesh.
+    pub primitive_index: usize,
+    /// Index of the scene instance, if explicitly placed.
+    pub instance_index: Option<usize>,
+}
+
+/// The emitter sampled by next-event estimation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightSource {
+    /// An explicit light at the given scene index.
+    Light(usize),
+    /// The scene environment.
+    Environment,
 }
 
 /// A next-event estimation sample.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Nee {
-    /// The world-space direction from the hit toward the sampled light.
+    /// The sampled emitter.
+    pub source: LightSource,
+    /// The world-space direction toward the emitter.
     pub direction: Vec3,
-    /// The resulting linear RGB contribution after visibility testing.
+    /// The distance to the emitter, or None for distant emitters.
+    pub distance: Option<f32>,
+    /// The emitter's incident linear radiance.
+    pub radiance: Rgb,
+    /// Whether the shadow segment reaches the emitter.
+    pub visible: bool,
+    /// The evaluated continuous BSDF.
+    pub bsdf: Rgb,
+    /// Joint light selection and directional density or discrete probability mass.
+    pub pdf: f32,
+    /// Solid-angle BSDF density in the sampled direction.
+    pub bsdf_pdf: f32,
+    /// Whether the light direction is discrete.
+    pub is_delta: bool,
+    /// Weight applied to the light sample.
+    pub mis_weight: f32,
+    /// The linear RGB contribution including path throughput and visibility.
     pub contribution: Vec3,
 }
 
 /// A sampled surface scattering event.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Scatter {
-    /// The continuation direction in world space.
+    /// The continuation direction in world space, also stored as wi.
     pub direction: Vec3,
-    /// The updated linear RGB path throughput.
+    /// The direction leaving the surface toward the next vertex.
+    pub wi: Vec3,
+    /// The direction leaving the surface toward the previous vertex.
+    pub wo: Vec3,
+    /// The selected BSDF component.
+    #[serde(serialize_with = "serialize_lobe")]
+    pub lobe: LobeKind,
+    /// The BSDF value or integrated delta coefficient.
+    pub bsdf: Rgb,
+    /// Solid-angle density or discrete probability mass.
+    pub pdf: f32,
+    /// Whether the scattering direction is discrete.
+    pub is_delta: bool,
+    /// Weight at the next emitter reached by this sample, or one if none was reached.
+    pub mis_weight: f32,
+    /// The updated linear RGB path throughput before Russian roulette.
     pub throughput: Vec3,
 }
 
 /// A subsurface scattering event.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Subsurface {
     /// The world-space entry point.
     pub entry: Vec3,
@@ -44,17 +102,42 @@ pub struct Subsurface {
 }
 
 /// A ray that left the scene without an intersection.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Miss {
     /// The escaping world-space ray.
+    #[serde(serialize_with = "serialize_ray")]
     pub ray: Ray,
+    /// Environment radiance before weighting.
+    pub radiance: Rgb,
+    /// Weight applied to the BSDF sample.
+    pub mis_weight: f32,
+    /// The resulting linear RGB contribution.
+    pub contribution: Rgb,
+}
+
+/// Intersection with a visible triangle emitter.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Emission {
+    /// Index of the emitter in the scene's explicit light list.
+    pub light_index: usize,
+    /// The world-space intersection point.
+    pub position: Vec3,
+    /// Radiance emitted toward the previous vertex.
+    pub radiance: Rgb,
+    /// Weight applied to the BSDF sample.
+    pub mis_weight: f32,
+    /// The resulting linear RGB contribution.
+    pub contribution: Rgb,
 }
 
 /// The reason a path ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TerminateReason {
     /// The path reached the environment.
     Escaped,
+    /// The path hit an explicit area emitter.
+    Emitter,
     /// The configured bounce limit was reached.
     DepthLimit,
     /// The path was stopped by Russian roulette.
@@ -64,7 +147,7 @@ pub enum TerminateReason {
 }
 
 /// The final event for a path.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Terminate {
     /// The reason the path ended.
     pub reason: TerminateReason,
@@ -89,6 +172,8 @@ pub trait PathRecorder {
     fn on_subsurface(&mut self, event: Subsurface);
     /// Records a ray that misses the scene.
     fn on_miss(&mut self, event: Miss);
+    /// Records an intersection with an explicit area emitter.
+    fn on_emission(&mut self, _event: Emission) {}
     /// Records the end of the path.
     fn on_terminate(&mut self, event: Terminate);
 }
@@ -117,5 +202,178 @@ impl PathRecorder for NoOpRecorder {
     fn on_miss(&mut self, _: Miss) {}
 
     #[inline(always)]
+    fn on_emission(&mut self, _: Emission) {}
+
+    #[inline(always)]
     fn on_terminate(&mut self, _: Terminate) {}
+}
+
+/// A primary sample's material bounces and terminal events.
+#[derive(Debug, Clone, Serialize)]
+pub struct SampleTrace {
+    /// Zero-based sample index.
+    pub sample_index: usize,
+    /// The primary camera ray.
+    pub primary_ray: PrimaryRay,
+    /// Surface bounces in order from the camera.
+    pub hits: Vec<BounceTrace>,
+    /// A terminal environment event, if the ray escaped.
+    pub miss: Option<Miss>,
+    /// A terminal area-emitter event, if the ray hit one.
+    pub emission: Option<Emission>,
+    /// How the path ended.
+    pub terminate_reason: TerminateReason,
+    /// Total linear RGB contribution of this sample.
+    pub radiance: Rgb,
+}
+
+/// One material surface and the events evaluated there.
+#[derive(Debug, Clone, Serialize)]
+pub struct BounceTrace {
+    /// The ray's intersection with the surface.
+    pub hit: Hit,
+    /// The direct light sample, if the emitter yielded a direction.
+    pub nee: Option<Nee>,
+    /// The sampled continuation, if one was generated.
+    pub scatter: Option<Scatter>,
+    /// Subsurface events associated with this bounce.
+    pub subsurface: Vec<Subsurface>,
+}
+
+/// The rendered pixel and its individual primary samples.
+#[derive(Debug, Clone, Serialize)]
+pub struct PixelTrace {
+    /// Horizontal raster coordinate, from the left.
+    pub x: u32,
+    /// Vertical raster coordinate, from the top.
+    pub y: u32,
+    /// The pixel's average linear RGB radiance.
+    pub radiance: Rgb,
+    /// Path trees in sample order.
+    pub samples: Vec<SampleTrace>,
+}
+
+/// A recorder that retains full path trees for later inspection.
+///
+/// The tracer emits one primary event before each path and one termination
+/// event after it. Only terminated paths appear in the serialized output.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TraceRecorder {
+    samples: Vec<SampleTrace>,
+    #[serde(skip)]
+    active: Option<SampleTrace>,
+}
+
+impl TraceRecorder {
+    /// Completed samples in recording order.
+    pub fn samples(&self) -> &[SampleTrace] {
+        &self.samples
+    }
+
+    /// Consumes the recorder and returns the completed samples.
+    pub fn into_samples(self) -> Vec<SampleTrace> {
+        self.samples
+    }
+
+    fn last_hit(&mut self) -> Option<&mut BounceTrace> {
+        self.active.as_mut()?.hits.last_mut()
+    }
+
+    fn set_emitter_weight(&mut self, weight: f32) {
+        if let Some(scatter) = self.last_hit().and_then(|hit| hit.scatter.as_mut()) {
+            scatter.mis_weight = weight;
+        }
+    }
+}
+
+impl PathRecorder for TraceRecorder {
+    fn on_primary_ray(&mut self, event: PrimaryRay) {
+        self.active = Some(SampleTrace {
+            sample_index: self.samples.len(),
+            primary_ray: event,
+            hits: Vec::new(),
+            miss: None,
+            emission: None,
+            terminate_reason: TerminateReason::NoThroughput,
+            radiance: Rgb::ZERO,
+        });
+    }
+
+    fn on_hit(&mut self, event: Hit) {
+        if let Some(path) = self.active.as_mut() {
+            path.hits.push(BounceTrace {
+                hit: event,
+                nee: None,
+                scatter: None,
+                subsurface: Vec::new(),
+            });
+        }
+    }
+
+    fn on_nee(&mut self, event: Nee) {
+        if let Some(hit) = self.last_hit() {
+            hit.nee = Some(event);
+        }
+    }
+
+    fn on_scatter(&mut self, event: Scatter) {
+        if let Some(hit) = self.last_hit() {
+            hit.scatter = Some(event);
+        }
+    }
+
+    fn on_subsurface(&mut self, event: Subsurface) {
+        if let Some(hit) = self.last_hit() {
+            hit.subsurface.push(event);
+        }
+    }
+
+    fn on_miss(&mut self, event: Miss) {
+        self.set_emitter_weight(event.mis_weight);
+        if let Some(path) = self.active.as_mut() {
+            path.miss = Some(event);
+        }
+    }
+
+    fn on_emission(&mut self, event: Emission) {
+        self.set_emitter_weight(event.mis_weight);
+        if let Some(path) = self.active.as_mut() {
+            path.emission = Some(event);
+        }
+    }
+
+    fn on_terminate(&mut self, event: Terminate) {
+        if let Some(mut path) = self.active.take() {
+            path.terminate_reason = event.reason;
+            path.radiance = Rgb::from_array(event.radiance.to_array());
+            self.samples.push(path);
+        }
+    }
+}
+
+fn serialize_ray<S: Serializer>(ray: &Ray, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct RayFields {
+        origin: Vec3,
+        direction: Vec3,
+        tmin: f32,
+        tmax: Option<f32>,
+    }
+
+    RayFields {
+        origin: ray.origin,
+        direction: ray.direction,
+        tmin: ray.tmin,
+        tmax: ray.tmax.is_finite().then_some(ray.tmax),
+    }
+    .serialize(serializer)
+}
+
+fn serialize_lobe<S: Serializer>(lobe: &LobeKind, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(match lobe {
+        LobeKind::Diffuse => "diffuse",
+        LobeKind::SpecularReflection => "specular_reflection",
+        LobeKind::Metallic => "metallic",
+        LobeKind::DielectricTransmission => "dielectric_transmission",
+    })
 }

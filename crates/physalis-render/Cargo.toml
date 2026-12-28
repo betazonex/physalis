@@ -13,6 +13,13 @@ readme.workspace = true
 physalis-math.workspace = true
 physalis-bsdf.workspace = true
 physalis-scene.workspace = true
+serde.workspace = true
+exr = "1.74"
+image = { version = "=0.25.6", default-features = false, features = ["png"] }
+rayon = "1.10"
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

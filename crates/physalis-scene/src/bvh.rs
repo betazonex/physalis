@@ -9,10 +9,14 @@ const SMALL_LEAF: usize = 4;
 /// A world-space ray-triangle intersection.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hit {
-    /// Parameter along the input ray.
+    /// Parameter along the input ray, rounded to single precision.
     pub t: f32,
+    /// Double-precision ray parameter for ordering hits across hierarchies.
+    pub t_exact: f64,
     /// World-space position.
     pub position: Point3,
+    /// Componentwise world-space error bound for the reconstructed position.
+    pub position_error: DVec3,
     /// Unit winding normal, oriented against the incident ray.
     pub geometric_normal: Normal3,
     /// Unit interpolated normal in the geometric normal's hemisphere.
@@ -353,6 +357,7 @@ fn best_split(primitives: &[BuildPrimitive], bounds: Aabb) -> Option<Split> {
 #[derive(Clone, Copy)]
 struct Intersection {
     t: f64,
+    t_exact: f64,
     barycentric: [f64; 3],
 }
 
@@ -421,15 +426,34 @@ impl TriangleRay {
         if weights.iter().any(|&e| e < 0.0) && weights.iter().any(|&e| e > 0.0) {
             return None;
         }
-        let determinant = weights.iter().sum::<f64>();
+        // Sum coincident triangles in the same vertex order so cyclic
+        // permutations produce identical hit distances. Keep each weight
+        // associated with its original vertex and preserve winding.
+        // Adding positive zero gives both signs of zero the same sort key.
+        let keys = positions.map(|p| (p + Point3::ZERO).to_array());
+        let mut order = [0, 1, 2];
+        order.sort_unstable_by(|&i, &j| {
+            let [ax, ay, az] = keys[i];
+            let [bx, by, bz] = keys[j];
+            ax.total_cmp(&bx)
+                .then_with(|| ay.total_cmp(&by))
+                .then_with(|| az.total_cmp(&bz))
+        });
+        let determinant = order.map(|i| weights[i]).iter().sum::<f64>();
         if determinant == 0.0 {
             return None;
         }
         // Divide once after interpolation so an exact endpoint is not displaced
         // by a rounded reciprocal of the dominant direction.
-        let depths = [weights[0] * a[2], weights[1] * b[2], weights[2] * c[2]];
+        let z = [a[2], b[2], c[2]];
+        let depths = order.map(|i| weights[i] * z[i]);
         let denominator = determinant * self.depth_direction;
-        let t = depths.iter().sum::<f64>() / denominator;
+        let t = if a[2] == b[2] && a[2] == c[2] {
+            // A constant-depth plane has the same parameter for every triangle on it.
+            a[2] / self.depth_direction
+        } else {
+            depths.iter().sum::<f64>() / denominator
+        };
         if !t.is_finite() {
             return None;
         }
@@ -450,6 +474,7 @@ impl TriangleRay {
         }
         Some(Intersection {
             t: clamped,
+            t_exact: t,
             barycentric: weights.map(|weight| weight / determinant),
         })
     }
@@ -463,7 +488,17 @@ impl Triangle {
     fn hit(&self, ray: &Ray, intersection: Intersection) -> Hit {
         let [a, b, c] = intersection.barycentric;
         let [p, q, r] = self.positions.map(|v| v.as_dvec3());
-        let position = (a * p + b * q + c * r).as_vec3();
+        let [ap, bq, cr] = [a * p, b * q, c * r];
+        let reconstructed = ap + bq + cr;
+        let position = reconstructed.as_vec3();
+        // Bound f64 barycentric reconstruction error before accounting for the
+        // actual f32 conversion error. The magnitude sum retains cancellation
+        // error from large vertices even when the reconstructed point is small.
+        // Use its largest component to cover error in the ray projection across axes.
+        let reconstruction_error =
+            (16.0 * f64::EPSILON) * (ap.abs() + bq.abs() + cr.abs()).max_element();
+        let position_error =
+            DVec3::splat(reconstruction_error) + (reconstructed - position.as_dvec3()).abs();
         let front_face = ray.direction.as_dvec3().dot(self.winding_normal.as_dvec3()) < 0.0;
         let geometric_normal = if front_face {
             self.winding_normal
@@ -483,7 +518,9 @@ impl Triangle {
         });
         Hit {
             t: intersection.t as f32,
+            t_exact: intersection.t_exact,
             position,
+            position_error,
             geometric_normal,
             shading_normal,
             uv,
