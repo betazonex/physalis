@@ -466,7 +466,7 @@ mod tests {
         assert_eq!((frame.generation, frame.version, frame.spp), (next, 1, 1));
         let reference = render(&CompiledScene::new(scene).unwrap(), &replacement).unwrap();
         assert_eq!(frame.rgba.len(), reference.pixels.len() * 4);
-        for (actual, expected) in frame.rgba.chunks_exact(4).zip(reference.pixels) {
+        for (actual, expected) in frame.rgba.as_chunks::<4>().0.iter().zip(reference.pixels) {
             let [r, g, b] = expected.to_array();
             for (&channel, expected) in actual.iter().zip([r, g, b, 1.0]) {
                 assert_eq!(channel.to_bits(), expected.to_bits());

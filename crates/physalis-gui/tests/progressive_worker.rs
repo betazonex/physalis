@@ -57,7 +57,13 @@ fn assert_bitwise_frame(frame: &FrameSnapshot, scene: Scene, config: RenderConfi
         (reference.width, reference.height)
     );
     assert_eq!(frame.rgba.len(), reference.pixels.len() * 4);
-    for (index, (actual, expected)) in frame.rgba.chunks_exact(4).zip(reference.pixels).enumerate()
+    for (index, (actual, expected)) in frame
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(reference.pixels)
+        .enumerate()
     {
         let [red, green, blue] = expected.to_array();
         for (&actual, expected) in actual.iter().zip([red, green, blue, 1.0]) {

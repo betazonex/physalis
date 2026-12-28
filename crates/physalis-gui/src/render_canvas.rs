@@ -518,7 +518,10 @@ mod tests {
                     [f32::MIN_POSITIVE, 1e30, f32::MAX],
                 ];
                 let actual = render_offscreen(&device, &queue, &mut pipeline, format, pixels, ev);
-                for (pixel, bytes) in pixels.into_iter().zip(actual.chunks_exact(4)) {
+                let (rgba, remainder) = actual.as_chunks::<4>();
+                assert!(remainder.is_empty());
+                assert_eq!(rgba.len(), pixels.len());
+                for (pixel, bytes) in pixels.into_iter().zip(rgba) {
                     let reference = preview_srgb(Rgb::from_array(pixel), ev);
                     for (&actual, expected) in bytes.iter().zip(reference) {
                         let expected = (expected * 255.0).round() as u8;

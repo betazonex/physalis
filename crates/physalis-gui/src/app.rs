@@ -19,7 +19,7 @@ pub(crate) fn run() -> iced::Result {
         .title("Physalis Material Lab")
         .subscription(AppState::subscription)
         .theme(Theme::Dark)
-        .window_size((1200.0, 760.0))
+        .window_size((1200.0_f32, 760.0_f32))
         .default_font(fonts::UI);
     for face in fonts::FACES {
         app = app.font(face);
@@ -138,7 +138,7 @@ fn render_viewport(state: &AppState) -> Element<'_, Message> {
                     .font(fonts::MONO)
                     .size(13)
                     .width(68),
-                slider(EXPOSURE_RANGE, state.exposure, Message::Exposure).step(0.1),
+                slider(EXPOSURE_RANGE, state.exposure, Message::Exposure).step(0.1_f32),
             ]
             .spacing(8)
             .align_y(alignment::Vertical::Center),
@@ -211,7 +211,7 @@ fn selection(label: &'static str, selected: bool, message: Message) -> Element<'
                 background: Some(background.into()),
                 text_color: if selected { ACCENT } else { INK },
                 border: Border {
-                    radius: 4.0.into(),
+                    radius: 4.0_f32.into(),
                     ..Border::default()
                 },
                 ..button::Style::default()
@@ -227,7 +227,7 @@ fn surface(background: Color) -> container::Style {
         border: Border {
             color: OUTLINE,
             width: 1.0,
-            radius: 4.0.into(),
+            radius: 4.0_f32.into(),
         },
         ..container::Style::default()
     }
