@@ -10,8 +10,8 @@ pub const ALIGNMENT: usize = 16;
 #[must_use]
 pub fn pack_vec4(value: [f32; 4]) -> [u8; ALIGNMENT] {
     let mut packed = [0; ALIGNMENT];
-    for (dst, channel) in packed.chunks_exact_mut(4).zip(value) {
-        dst.copy_from_slice(&channel.to_le_bytes());
+    for (dst, channel) in packed.as_chunks_mut::<4>().0.iter_mut().zip(value) {
+        *dst = channel.to_le_bytes();
     }
     packed
 }
@@ -21,10 +21,12 @@ pub fn pack_vec4(value: [f32; 4]) -> [u8; ALIGNMENT] {
 pub fn pack_mat4(value: Mat4) -> [u8; 4 * ALIGNMENT] {
     let mut packed = [0; 4 * ALIGNMENT];
     for (dst, column) in packed
-        .chunks_exact_mut(ALIGNMENT)
+        .as_chunks_mut::<ALIGNMENT>()
+        .0
+        .iter_mut()
         .zip(value.to_cols_array_2d())
     {
-        dst.copy_from_slice(&pack_vec4(column));
+        *dst = pack_vec4(column);
     }
     packed
 }

@@ -86,9 +86,9 @@ impl ProgressiveFramebuffer {
     /// Returns an error unless the destination has four elements per pixel.
     pub fn resolve_rgba32f_into(&self, dst: &mut [f32]) -> Result<(), RenderError> {
         self.validate_rgba_len(dst.len())?;
-        for (output, accumulated) in dst.chunks_exact_mut(4).zip(&self.pixels) {
+        for (output, accumulated) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&self.pixels) {
             let [r, g, b] = accumulated.resolve().to_array();
-            output.copy_from_slice(&[r, g, b, 1.0]);
+            *output = [r, g, b, 1.0];
         }
         Ok(())
     }
@@ -104,9 +104,9 @@ impl ProgressiveFramebuffer {
         if !exposure_ev.is_finite() {
             return Err(RenderError::Invalid("preview exposure must be finite"));
         }
-        for (output, accumulated) in dst.chunks_exact_mut(4).zip(&self.pixels) {
+        for (output, accumulated) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&self.pixels) {
             let [r, g, b] = preview_rgb8(accumulated.resolve(), exposure_ev);
-            output.copy_from_slice(&[r, g, b, 255]);
+            *output = [r, g, b, 255];
         }
         Ok(())
     }
