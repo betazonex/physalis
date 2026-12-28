@@ -1,7 +1,6 @@
 //! Command-line entry point for Physalis.
 
 mod furnace;
-mod presets;
 
 use std::{
     error::Error,
@@ -11,10 +10,15 @@ use std::{
     process::ExitCode,
 };
 
-use clap::{Args, Parser, Subcommand};
+use clap::{
+    Args, Parser, Subcommand,
+    builder::{PossibleValue, PossibleValuesParser, TypedValueParser},
+};
 use physalis_render::{CompiledScene, ImageDiff, RenderConfig, render, render_pixel_trace};
-use physalis_scene::Scene;
-use presets::Preset;
+use physalis_scene::{
+    Scene,
+    presets::{self, Preset},
+};
 use serde::Serialize;
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
@@ -81,8 +85,24 @@ struct SceneSource {
     #[arg(required_unless_present = "builtin", conflicts_with = "builtin")]
     scene: Option<PathBuf>,
     /// Built-in scene.
-    #[arg(long, value_enum)]
+    #[arg(long, value_parser = preset_parser())]
     builtin: Option<Preset>,
+}
+
+fn preset_parser() -> impl TypedValueParser<Value = Preset> {
+    let names = [
+        PossibleValue::new("furnace-diffuse").alias("diffuse"),
+        PossibleValue::new("furnace-conductor").alias("conductor"),
+        PossibleValue::new("furnace-glass").alias("glass"),
+        PossibleValue::new("material-ball"),
+    ];
+    PossibleValuesParser::new(names).map(|name| match name.as_str() {
+        "furnace-diffuse" | "diffuse" => Preset::FurnaceDiffuse,
+        "furnace-conductor" | "conductor" => Preset::FurnaceConductor,
+        "furnace-glass" | "glass" => Preset::FurnaceGlass,
+        "material-ball" => Preset::MaterialBall,
+        _ => unreachable!("the value parser accepts only known preset names"),
+    })
 }
 
 impl SceneSource {

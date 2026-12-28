@@ -1,23 +1,25 @@
-use clap::ValueEnum;
+//! Built-in White Furnace and material preview scenes.
+use crate::{Camera, EnvironmentMap, Light, MeshError, Scene, TriangleAreaLight, TriangleMesh};
 use physalis_bsdf::OpenPbrParams;
 use physalis_math::{Rgb, Vec3};
-use physalis_scene::{
-    Camera, EnvironmentMap, Light, MeshError, Scene, TriangleAreaLight, TriangleMesh,
-};
 
-#[derive(Clone, Copy, ValueEnum)]
-pub(crate) enum Preset {
-    #[value(alias = "diffuse")]
+/// A built-in material and its matching preview scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    /// A white diffuse sphere in a unit environment.
     FurnaceDiffuse,
-    #[value(alias = "conductor")]
+    /// A rough white conductor sphere in a unit environment.
     FurnaceConductor,
-    #[value(alias = "glass")]
+    /// A smooth glass sphere in a unit environment.
     FurnaceGlass,
+    /// A blue material sphere above a ground plane with an area light.
     MaterialBall,
 }
 
 impl Preset {
-    pub(crate) fn material(self) -> OpenPbrParams {
+    /// Returns the parameters of the primary material.
+    #[must_use]
+    pub fn material(self) -> OpenPbrParams {
         match self {
             Self::FurnaceDiffuse => OpenPbrParams {
                 base_color: [1.0; 3],
@@ -46,7 +48,12 @@ impl Preset {
     }
 }
 
-pub(crate) fn scene(preset: Preset, aspect_ratio: f32) -> Result<Scene, MeshError> {
+/// Builds the preview scene with the supplied camera aspect ratio.
+///
+/// # Errors
+///
+/// Returns an error if the sphere mesh cannot be generated.
+pub fn scene(preset: Preset, aspect_ratio: f32) -> Result<Scene, MeshError> {
     let mut scene = Scene {
         materials: vec![preset.material()],
         camera: Camera {

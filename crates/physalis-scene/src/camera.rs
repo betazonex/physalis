@@ -39,7 +39,12 @@ impl Default for Camera {
 }
 
 impl Camera {
-    pub(crate) fn validate(self) -> Result<(), &'static str> {
+    /// Checks the camera frame, projection, and optional lens parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for non-finite parameters or invalid camera geometry.
+    pub fn validate(self) -> Result<(), &'static str> {
         if !self.position.is_finite()
             || !self.target.is_finite()
             || !self.up.is_finite()

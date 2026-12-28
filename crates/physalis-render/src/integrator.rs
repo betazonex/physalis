@@ -1,4 +1,7 @@
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use physalis_bsdf::OpenPbrBsdf;
 use physalis_math::{DVec3, IndependentSampler, Onb, Ray, Rgb, Sampler, SobolSampler, Vec3};
@@ -149,6 +152,40 @@ pub fn render_tile_samples(
     samples: Range<u32>,
     accum: &mut ProgressiveFramebuffer,
 ) -> Result<(), RenderError> {
+    render_tiles(scene, config, [x, y], samples, accum, || false).map(|_| ())
+}
+
+/// Accumulates samples like [render_tile_samples], with cooperative cancellation.
+///
+/// Each 16×16 tile checks the flag once before rendering. Returns `Ok(false)`
+/// and leaves the framebuffer unchanged if any tile observes cancellation.
+/// Returns `Ok(true)` when all tiles finish, including for an empty sample range.
+///
+/// # Errors
+///
+/// Returns the same errors as [render_tile_samples].
+pub fn render_tile_samples_cancellable(
+    scene: &CompiledScene,
+    config: &RenderConfig,
+    x: Range<u32>,
+    y: Range<u32>,
+    samples: Range<u32>,
+    accum: &mut ProgressiveFramebuffer,
+    cancel: &AtomicBool,
+) -> Result<bool, RenderError> {
+    render_tiles(scene, config, [x, y], samples, accum, || {
+        cancel.load(Ordering::Relaxed)
+    })
+}
+
+fn render_tiles(
+    scene: &CompiledScene,
+    config: &RenderConfig,
+    [x, y]: [Range<u32>; 2],
+    samples: Range<u32>,
+    accum: &mut ProgressiveFramebuffer,
+    cancelled: impl Fn() -> bool + Sync,
+) -> Result<bool, RenderError> {
     config.validate_sampling()?;
     if (accum.width, accum.height) != (config.width, config.height) {
         return Err(RenderError::Invalid(
@@ -162,7 +199,7 @@ pub fn render_tile_samples(
         return Err(RenderError::Invalid("sample range is reversed"));
     }
     if samples.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let tiles_x = (x.end - x.start).div_ceil(TILE_EDGE) as usize;
     let tiles_y = (y.end - y.start).div_ceil(TILE_EDGE) as usize;
@@ -172,6 +209,9 @@ pub fn render_tile_samples(
     let tiles = (0..tiles_x * tiles_y)
         .into_par_iter()
         .map(|tile| {
+            if cancelled() {
+                return Ok(None);
+            }
             let left = x.start + (tile % tiles_x) as u32 * TILE_EDGE;
             let top = y.start + (tile / tiles_x) as u32 * TILE_EDGE;
             let width = (x.end - left).min(TILE_EDGE) as usize;
@@ -195,16 +235,19 @@ pub fn render_tile_samples(
                     pixels.push(pixel);
                 }
             }
-            Ok((left as usize, top as usize, width, pixels))
+            Ok(Some((left as usize, top as usize, width, pixels)))
         })
         .collect::<Result<Vec<_>, RenderError>>()?;
-    for (left, top, width, pixels) in tiles {
+    if tiles.iter().any(Option::is_none) {
+        return Ok(false);
+    }
+    for (left, top, width, pixels) in tiles.into_iter().flatten() {
         for (row, pixels) in pixels.chunks_exact(width).enumerate() {
             let start = (top + row) * frame_width + left;
             accum.pixels[start..start + width].copy_from_slice(pixels);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 impl PathTracer<NoOpRecorder> {
@@ -430,16 +473,16 @@ impl<R: PathRecorder> PathTracer<R> {
                 break TerminateReason::DepthLimit;
             }
             let surface = Surface::new(hit, -ray.direction, &scene.materials[hit.material_index]);
-            if surface.bsdf.has_continuous_lobe(surface.wo) {
-                if let Some(contribution) = surface.direct::<RECORD, R>(
+            if surface.bsdf.has_continuous_lobe(surface.wo)
+                && let Some(contribution) = surface.direct::<RECORD, R>(
                     scene,
                     &mut sampler,
                     config,
                     throughput,
                     &mut self.recorder,
-                ) {
-                    radiance += contribution;
-                }
+                )
+            {
+                radiance += contribution;
             }
             let Some(sample) =
                 surface
@@ -528,17 +571,17 @@ fn emission_weight(
     previous: Option<ContinuousVertex>,
     conditional_pdf: impl FnOnce(&ContinuousVertex) -> f32,
 ) -> f32 {
-    if config.enable_nee {
-        if let Some(vertex) = previous {
-            let light_pdf = conditional_pdf(&vertex) / scene.emitter_count().max(1) as f32;
-            if light_pdf > 0.0 {
-                // Without MIS, direct lighting alone estimates reachable continuous emitters.
-                return if config.enable_mis {
-                    power_heuristic(vertex.pdf, light_pdf)
-                } else {
-                    0.0
-                };
-            }
+    if config.enable_nee
+        && let Some(vertex) = previous
+    {
+        let light_pdf = conditional_pdf(&vertex) / scene.emitter_count().max(1) as f32;
+        if light_pdf > 0.0 {
+            // Without MIS, direct lighting alone estimates reachable continuous emitters.
+            return if config.enable_mis {
+                power_heuristic(vertex.pdf, light_pdf)
+            } else {
+                0.0
+            };
         }
     }
     1.0
@@ -743,5 +786,88 @@ fn next_down(value: f32) -> f32 {
         f32::from_bits(if value > 0.0 { bits - 1 } else { bits + 1 })
     } else {
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_cancelled_tiles_leave_the_framebuffer_unchanged_and_can_be_retried() {
+        let scene = CompiledScene::new(physalis_scene::Scene::default()).unwrap();
+        let config = RenderConfig {
+            width: 17,
+            height: 17,
+            ..RenderConfig::default()
+        };
+        let mut accum = ProgressiveFramebuffer::new(config.width, config.height).unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(
+            !render_tile_samples_cancellable(
+                &scene,
+                &config,
+                0..config.width,
+                0..config.height,
+                0..2,
+                &mut accum,
+                &cancel,
+            )
+            .unwrap()
+        );
+        assert!(accum.pixels.iter().all(|pixel| pixel.count == 0));
+
+        cancel.store(false, Ordering::Relaxed);
+        assert!(
+            render_tile_samples_cancellable(
+                &scene,
+                &config,
+                0..config.width,
+                0..config.height,
+                0..2,
+                &mut accum,
+                &cancel,
+            )
+            .unwrap()
+        );
+        assert!(accum.pixels.iter().all(|pixel| pixel.count == 2));
+    }
+
+    #[test]
+    fn cancellation_after_the_first_tile_discards_the_staged_pass() {
+        let scene = CompiledScene::new(physalis_scene::Scene {
+            environment: physalis_scene::EnvironmentMap::Uniform(Rgb::ONE),
+            ..physalis_scene::Scene::default()
+        })
+        .unwrap();
+        let config = RenderConfig {
+            width: 32,
+            height: 16,
+            ..RenderConfig::default()
+        };
+        let mut accum = ProgressiveFramebuffer::new(config.width, config.height).unwrap();
+        accumulate_samples(&scene, &config, 7..8, &mut accum).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let completed = pool
+            .install(|| {
+                render_tiles(&scene, &config, [0..32, 0..16], 8..9, &mut accum, || {
+                    checks.fetch_add(1, Ordering::Relaxed);
+                    // Permit the first tile to stage its result, then cancel at the next tile.
+                    cancel.swap(true, Ordering::Relaxed)
+                })
+            })
+            .unwrap();
+        assert!(!completed);
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
+        assert!(accum.pixels.iter().all(|pixel| {
+            pixel.count == 1 && pixel.next_sample == 8 && pixel.sum == DVec3::ONE
+        }));
+        accumulate_samples(&scene, &config, 8..9, &mut accum).unwrap();
+        assert!(accum.pixels.iter().all(|pixel| pixel.count == 2));
     }
 }

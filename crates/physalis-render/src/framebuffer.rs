@@ -62,6 +62,64 @@ impl ProgressiveFramebuffer {
         })
     }
 
+    /// Returns the image width in pixels.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Returns the image height in pixels.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Drops accumulated samples and resets sample indices while retaining storage.
+    pub fn clear(&mut self) {
+        self.pixels.fill(AccumulatedPixel::default());
+    }
+
+    /// Resolves samples into row-major linear RGBA with alpha set to one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the destination has four elements per pixel.
+    pub fn resolve_rgba32f_into(&self, dst: &mut [f32]) -> Result<(), RenderError> {
+        self.validate_rgba_len(dst.len())?;
+        for (output, accumulated) in dst.chunks_exact_mut(4).zip(&self.pixels) {
+            let [r, g, b] = accumulated.resolve().to_array();
+            output.copy_from_slice(&[r, g, b, 1.0]);
+        }
+        Ok(())
+    }
+
+    /// Resolves samples with [preview_srgb] into row-major RGBA8 with opaque alpha.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for non-finite exposure or unless the destination has
+    /// four elements per pixel.
+    pub fn resolve_rgba8_into(&self, exposure_ev: f32, dst: &mut [u8]) -> Result<(), RenderError> {
+        self.validate_rgba_len(dst.len())?;
+        if !exposure_ev.is_finite() {
+            return Err(RenderError::Invalid("preview exposure must be finite"));
+        }
+        for (output, accumulated) in dst.chunks_exact_mut(4).zip(&self.pixels) {
+            let [r, g, b] = preview_rgb8(accumulated.resolve(), exposure_ev);
+            output.copy_from_slice(&[r, g, b, 255]);
+        }
+        Ok(())
+    }
+
+    fn validate_rgba_len(&self, len: usize) -> Result<(), RenderError> {
+        if self.pixels.len().checked_mul(4) != Some(len) {
+            return Err(RenderError::Invalid(
+                "RGBA buffer length does not match image dimensions",
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns the number of samples accumulated at a pixel, if it is in bounds.
     #[must_use]
     pub fn sample_count(&self, x: u32, y: u32) -> Option<u32> {
@@ -205,9 +263,7 @@ impl Framebuffer {
         let preview: Vec<_> = self
             .pixels
             .iter()
-            .flat_map(|pixel| {
-                preview_srgb(*pixel, exposure_ev).map(|channel| (channel * 255.0).round() as u8)
-            })
+            .flat_map(|pixel| preview_rgb8(*pixel, exposure_ev))
             .collect();
         image::save_buffer_with_format(
             path,
@@ -228,6 +284,10 @@ pub(crate) fn pixel_count(width: u32, height: u32) -> Result<usize, RenderError>
         .ok_or(RenderError::Invalid(
             "image dimensions are zero or too large",
         ))
+}
+
+fn preview_rgb8(color: Rgb, exposure_ev: f32) -> [u8; 3] {
+    preview_srgb(color, exposure_ev).map(|channel| (channel * 255.0).round() as u8)
 }
 
 /// Applies exposure in stops, Reinhard tonemapping, and the sRGB transfer curve.
@@ -319,5 +379,45 @@ impl ImageDiff {
     /// Returns an error on decoding or I/O failure, invalid pixel data, or mismatched dimensions.
     pub fn compare_exr(a: impl AsRef<Path>, b: impl AsRef<Path>) -> Result<Self, RenderError> {
         Self::compare(&Framebuffer::read_exr(a)?, &Framebuffer::read_exr(b)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progressive_rgba_resolve_and_clear_reuse_the_buffers() {
+        let mut accum = ProgressiveFramebuffer::new(2, 1).unwrap();
+        assert_eq!((accum.width(), accum.height()), (2, 1));
+        accum.pixels[0] = AccumulatedPixel {
+            sum: DVec3::new(1.0, 2.0, 8.0),
+            count: 2,
+            next_sample: 12,
+        };
+
+        let mut linear = [0.0; 8];
+        accum.resolve_rgba32f_into(&mut linear).unwrap();
+        assert_eq!(linear, [0.5, 1.0, 4.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let mut preview = [0; 8];
+        for exposure in [-2.0, 0.0, 1.5] {
+            accum.resolve_rgba8_into(exposure, &mut preview).unwrap();
+            let rgb = preview_srgb(accum.resolve().pixels[0], exposure)
+                .map(|channel| (255.0 * channel).round() as u8);
+            assert_eq!(preview, [rgb[0], rgb[1], rgb[2], 255, 0, 0, 0, 255]);
+        }
+        assert!(accum.resolve_rgba8_into(f32::NAN, &mut preview).is_err());
+        assert!(accum.resolve_rgba32f_into(&mut linear[..7]).is_err());
+        assert!(accum.resolve_rgba8_into(0.0, &mut preview[..7]).is_err());
+
+        let allocation = accum.pixels.as_ptr();
+        accum.clear();
+        assert_eq!(accum.pixels.as_ptr(), allocation);
+        assert_eq!(accum.sample_count(0, 0), Some(0));
+        assert_eq!(accum.pixels[0].next_sample, 0);
+        accum.resolve_rgba32f_into(&mut linear).unwrap();
+        accum.resolve_rgba8_into(0.0, &mut preview).unwrap();
+        assert_eq!(linear, [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(preview, [0, 0, 0, 255, 0, 0, 0, 255]);
     }
 }
