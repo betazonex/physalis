@@ -2285,7 +2285,9 @@ dependencies = [
  "physalis-math",
  "physalis-render",
  "physalis-scene",
+ "rayon",
  "rfd",
+ "tokio",
 ]
 
 [[package]]

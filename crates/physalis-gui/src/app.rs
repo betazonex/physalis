@@ -1,8 +1,11 @@
-use iced::widget::{Row, button, column, container, row, space, text, toggler};
+use iced::widget::{
+    Row, button, column, container, pick_list, row, shader, slider, space, text, toggler,
+};
 use iced::{Border, Color, Element, Fill, Theme, alignment};
 
 use crate::fonts;
-use crate::state::{AppState, InspectorTab, Message, ViewportMode};
+use crate::render_canvas::{EXPOSURE_RANGE, InteractionMode, RenderCanvas};
+use crate::state::{AppState, InspectorTab, Message, Resolution, ViewportMode};
 
 const INK: Color = Color::from_rgb8(230, 234, 239);
 const MUTED: Color = Color::from_rgb8(159, 171, 186);
@@ -12,8 +15,9 @@ const VIEWPORT: Color = Color::from_rgb8(14, 18, 24);
 const OUTLINE: Color = Color::from_rgb8(47, 56, 68);
 
 pub(crate) fn run() -> iced::Result {
-    let mut app = iced::application(AppState::default, AppState::update, view)
+    let mut app = iced::application(AppState::new, AppState::update, view)
         .title("Physalis Material Lab")
+        .subscription(AppState::subscription)
         .theme(Theme::Dark)
         .window_size((1200.0, 760.0))
         .default_font(fonts::UI);
@@ -52,15 +56,18 @@ fn view(state: &AppState) -> Element<'_, Message> {
 
     let viewport_host: Element<'_, Message> = if state.split_view {
         row![
-            viewport(ViewportMode::Render),
-            viewport(ViewportMode::GlassBox3D)
+            render_viewport(state),
+            placeholder_viewport(ViewportMode::GlassBox3D)
         ]
         .spacing(8)
         .width(Fill)
         .height(Fill)
         .into()
     } else {
-        viewport(state.viewport_mode)
+        match state.viewport_mode {
+            ViewportMode::Render => render_viewport(state),
+            mode => placeholder_viewport(mode),
+        }
     };
     let workspace = row![viewport_host, inspector(state.inspector_tab)]
         .spacing(8)
@@ -68,7 +75,10 @@ fn view(state: &AppState) -> Element<'_, Message> {
         .height(Fill);
     let status = container(
         row![
-            text("Ready").font(fonts::MONO).size(12).color(ACCENT),
+            text(state.status())
+                .font(fonts::MONO)
+                .size(12)
+                .color(ACCENT),
             space::horizontal(),
             text(if state.split_view {
                 "Split view"
@@ -87,7 +97,75 @@ fn view(state: &AppState) -> Element<'_, Message> {
     column![toolbar, workspace, status].height(Fill).into()
 }
 
-fn viewport(mode: ViewportMode) -> Element<'static, Message> {
+fn render_viewport(state: &AppState) -> Element<'_, Message> {
+    let pause = if state.paused { "Resume" } else { "Pause" };
+    let controls = row![
+        selection(pause, state.paused, Message::TogglePause),
+        selection("Restart", false, Message::Restart),
+        space::horizontal(),
+        pick_list(Resolution::ALL, Some(state.resolution), Message::Resolution)
+            .text_size(14)
+            .padding([4, 8]),
+    ]
+    .spacing(4)
+    .align_y(alignment::Vertical::Center);
+    let interactions = row![
+        selection(
+            "Image",
+            state.interaction_mode == InteractionMode::Image,
+            Message::InteractionMode(InteractionMode::Image)
+        ),
+        selection(
+            "Camera",
+            state.interaction_mode == InteractionMode::Camera,
+            Message::InteractionMode(InteractionMode::Camera)
+        ),
+        space::horizontal(),
+        selection("Fit", false, Message::Fit),
+        selection("1:1", false, Message::OneToOne),
+        selection("Reset camera", false, Message::ResetCamera),
+    ]
+    .spacing(4);
+    let hint = match state.interaction_mode {
+        InteractionMode::Image => "Drag to pan the image. Scroll to zoom.",
+        InteractionMode::Camera => "Drag to orbit. Right-drag to pan. Scroll to dolly.",
+    };
+    let view_options = container(
+        column![
+            controls,
+            row![
+                text(format!("{:+.1} EV", state.exposure))
+                    .font(fonts::MONO)
+                    .size(13)
+                    .width(68),
+                slider(EXPOSURE_RANGE, state.exposure, Message::Exposure).step(0.1),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center),
+            interactions,
+            text(hint).size(12).color(MUTED),
+        ]
+        .spacing(5),
+    )
+    .padding(8)
+    .width(Fill)
+    .style(|_| surface(CHROME));
+    let canvas = shader(RenderCanvas {
+        frame: state.frame.clone(),
+        exposure: state.exposure,
+        transform: state.transform,
+        mode: state.interaction_mode,
+    })
+    .width(Fill)
+    .height(Fill);
+    container(column![view_options, canvas].height(Fill))
+        .width(Fill)
+        .height(Fill)
+        .style(|_| surface(VIEWPORT))
+        .into()
+}
+
+fn placeholder_viewport(mode: ViewportMode) -> Element<'static, Message> {
     container(
         column![
             text(mode.label()).font(fonts::UI_MEDIUM).size(20),

@@ -3,8 +3,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod camera_controller;
 mod fonts;
+mod render_canvas;
 mod state;
+mod viewport;
 
 fn main() -> iced::Result {
     app::run()
