@@ -280,3 +280,264 @@ fn diff_prints_metrics_and_fails_independent_thresholds() {
         assert_eq!(metrics["per_channel"][1]["max_abs_error"], 1.0);
     }
 }
+
+#[test]
+fn furnace_sweep_reports_the_canonical_matrix() {
+    let result = cli(&[
+        "furnace",
+        "--sweep",
+        "--samples",
+        "16",
+        "--seed",
+        "7",
+        "--tolerance",
+        "0",
+        "--json",
+    ]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("albedo excess"));
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(report["max_excess"].as_f64().unwrap() > 0.0);
+    assert_eq!(report["seed"], 7);
+    assert_eq!(report["spp"], 16);
+    let cases = report["cases"].as_array().unwrap();
+    let matrix: &[(&str, &[f64], usize)] = &[
+        ("diffuse", &[0.0, 0.5, 1.0], 4),
+        ("conductor", &[0.01, 0.25, 0.5, 0.8, 1.0], 4),
+        ("dielectric_glass", &[0.01, 0.25, 0.5, 0.8], 8),
+        ("layered_diffuse_dielectric", &[0.01, 0.25, 0.5, 0.8], 4),
+        ("half_metallic", &[0.01, 0.25, 0.5, 0.8], 4),
+    ];
+    let mut cases = cases.iter();
+    for &(name, roughnesses, angles) in matrix {
+        for &roughness in roughnesses {
+            let case = cases.next().unwrap();
+            assert_eq!(case["material"], name);
+            assert!((case["roughness"].as_f64().unwrap() - roughness).abs() < 1e-7);
+            let samples = case["report"]["samples"].as_array().unwrap();
+            assert_eq!(samples.len(), angles);
+            assert_eq!(samples[0]["sample_count"], 16);
+            if name == "dielectric_glass" {
+                assert_eq!(samples[4]["angle_degrees"], 100.0);
+                assert!(samples[4]["outgoing"][2].as_f64().unwrap() < 0.0);
+            }
+        }
+    }
+    assert!(cases.next().is_none());
+    assert!(
+        !cli(&["furnace", "--sweep", "--preset", "glass"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn canonical_scenes_agree_with_physical_and_sampling_references() {
+    use physalis_bsdf::OpenPbrParams;
+    use physalis_math::Vec3;
+    use physalis_scene::{Camera, EnvironmentMap, Light, Scene, TriangleAreaLight, TriangleMesh};
+
+    let scratch = Scratch::new();
+    let input = scratch.path("scene.physalis.json");
+    let actual = scratch.path("actual.exr");
+    let reference = scratch.path("reference.exr");
+    let round_trip = scratch.path("round-trip.exr");
+    let white = OpenPbrParams {
+        base_color: [1.0; 3],
+        ..OpenPbrParams::default()
+    };
+    let albedo = [0.25, 0.5, 0.75];
+    let mut scene = Scene {
+        camera: Camera {
+            position: Vec3::Z * 3.0,
+            ..Camera::default()
+        },
+        materials: vec![OpenPbrParams {
+            base_color: albedo,
+            specular_weight: 0.0,
+            ..white.clone()
+        }],
+        meshes: vec![TriangleMesh::quad(
+            Vec3::new(-4.0, -4.0, 0.0),
+            Vec3::X * 8.0,
+            Vec3::Y * 8.0,
+            0,
+        )],
+        environment: EnvironmentMap::Uniform(Rgb::ONE),
+        ..Scene::default()
+    };
+
+    let render_scene = |scene: &Scene, output: &str, spp: &str, bsdf_only: bool| {
+        fs::write(&input, scene.to_json().unwrap()).unwrap();
+        let mut args = vec![
+            "render", &input, "--width", "9", "--height", "9", "--seed", "19", "--spp", spp, "-o",
+            output,
+        ];
+        if bsdf_only {
+            args.push("--no-nee");
+        }
+        success(&args);
+        Framebuffer::read_exr(output).unwrap()
+    };
+    let inspect_center = |bsdf_only: bool| {
+        let mut args = vec![
+            "inspect-pixel",
+            &input,
+            "--width",
+            "9",
+            "--height",
+            "9",
+            "--seed",
+            "19",
+            "--spp",
+            "16",
+            "--x",
+            "4",
+            "--y",
+            "4",
+        ];
+        if bsdf_only {
+            args.push("--no-nee");
+        }
+        let trace: Value = serde_json::from_slice(&success(&args)).unwrap();
+        let samples = trace["samples"].as_array().unwrap();
+        for sample in samples {
+            let hit = &sample["hits"][0]["hit"];
+            assert_eq!(hit["front_face"], true);
+            let position: [f32; 3] = serde_json::from_value(hit["position"].clone()).unwrap();
+            let distance = Vec3::from_array(position).distance(Vec3::Z * 3.0);
+            assert!(
+                (2.0..2.03).contains(&distance),
+                "unexpected first hit distance: {distance}"
+            );
+        }
+        trace
+    };
+    let compare = |a: &str, b: &str, rmse: &str, mae: &str| {
+        success(&["diff", a, b, "--max-rmse", rmse, "--max-mae", mae, "--json"]);
+    };
+    let constant = |color| {
+        Framebuffer::new(9, 9, vec![color; 81])
+            .unwrap()
+            .write_exr(&reference)
+            .unwrap();
+    };
+
+    let diffuse = render_scene(&scene, &actual, "32", true);
+    constant(Rgb::from_array(albedo));
+    compare(&actual, &reference, "0.000001", "0.000001");
+    diffuse.write_exr(&round_trip).unwrap();
+    compare(&actual, &round_trip, "0", "0");
+
+    scene.meshes = vec![TriangleMesh::uv_sphere(Vec3::ZERO, 1.0, 32, 16, 0).unwrap()];
+    scene.materials[0] = OpenPbrParams {
+        base_metalness: 1.0,
+        specular_roughness: 0.25,
+        ..white.clone()
+    };
+    let conductor = render_scene(&scene, &actual, "256", true);
+    assert!(conductor.pixel(4, 4).unwrap().to_array()[0] > 0.97);
+    constant(Rgb::ONE);
+    compare(&actual, &reference, "0.045", "0.02");
+
+    let conductor_trace = inspect_center(true);
+    assert!(
+        conductor_trace["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|sample| { sample["hits"][0]["scatter"]["lobe"] == "metallic" })
+    );
+
+    scene.materials[0] = OpenPbrParams {
+        specular_roughness: 0.0,
+        transmission_weight: 1.0,
+        ..white
+    };
+    let glass = render_scene(&scene, &actual, "256", false);
+    assert!((glass.pixel(4, 4).unwrap().to_array()[0] - 1.0).abs() < 0.005);
+    compare(&actual, &reference, "0.025", "0.01");
+
+    let glass_trace = inspect_center(false);
+    assert!(
+        glass_trace["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|sample| {
+                let entry = &sample["hits"][0];
+                let exit = &sample["hits"][1];
+                entry["scatter"]["lobe"] == "dielectric_transmission"
+                    && exit["hit"]["front_face"] == false
+                    && exit["scatter"]["lobe"] == "dielectric_transmission"
+            })
+    );
+
+    let mut backlit = scene.clone();
+    let stripe = Rgb::new(1.0, 0.25, 0.0);
+    backlit.environment =
+        EnvironmentMap::from_pixels(4, 2, [Rgb::ONE, Rgb::ONE, stripe, Rgb::ONE].repeat(2))
+            .unwrap();
+    let refracted = render_scene(&backlit, &actual, "256", false);
+    backlit.meshes.clear();
+    let background = render_scene(&backlit, &actual, "256", false);
+    assert!(
+        (2..=6).any(|x| {
+            let glass = refracted.pixel(x, 4).unwrap().to_array()[2];
+            let clear = background.pixel(x, 4).unwrap().to_array()[2];
+            (glass - clear).abs() > 0.15
+        }),
+        "expected refraction to shift the colored background stripe"
+    );
+
+    let mut colored = scene.clone();
+    colored.materials[0].base_metalness = 1.0;
+    colored.materials[0].transmission_weight = 0.0;
+    colored.materials[0].specular_roughness = 0.25;
+    colored.materials[0].base_color = albedo;
+    let colored_conductor = render_scene(&colored, &actual, "256", true);
+    let [red, _, blue] = colored_conductor.pixel(4, 4).unwrap().to_array();
+    assert!(
+        blue - red > 0.3,
+        "expected colored reflection over a white background"
+    );
+
+    scene.materials[0] = OpenPbrParams {
+        base_color: [0.6; 3],
+        specular_weight: 0.0,
+        ..OpenPbrParams::default()
+    };
+    scene.environment = EnvironmentMap::from_pixels(
+        2,
+        2,
+        vec![
+            Rgb::ONE,
+            Rgb::ONE,
+            Rgb::new(0.25, 0.25, 0.25),
+            Rgb::new(0.25, 0.25, 0.25),
+        ],
+    )
+    .unwrap();
+    let no_emitter = render_scene(&scene, &actual, "512", false);
+    scene.lights = vec![Light::TriangleArea(TriangleAreaLight {
+        vertices: [
+            Vec3::new(-1.0, -0.3, 2.0),
+            Vec3::new(-0.8, 0.9, 1.6),
+            Vec3::new(-1.5, 0.2, 1.1),
+        ],
+        radiance: Rgb::new(4.0, 4.0, 4.0),
+        two_sided: true,
+    })];
+    let with_mis = render_scene(&scene, &actual, "512", false);
+    render_scene(&scene, &reference, "2048", true);
+    let mean = |image: &Framebuffer| {
+        image
+            .pixels
+            .iter()
+            .map(|pixel| pixel.to_array()[0])
+            .sum::<f32>()
+            / image.pixels.len() as f32
+    };
+    assert!(mean(&with_mis) > mean(&no_emitter) + 0.02);
+    compare(&actual, &reference, "0.045", "0.025");
+}

@@ -160,6 +160,9 @@ pub struct Terminate {
 /// Hooks accept event data by value and may accumulate state in the recorder.
 /// The tracer selects the recorder at compile time.
 pub trait PathRecorder {
+    /// Whether the tracer should construct events for this recorder.
+    const RECORDS: bool = true;
+
     /// Records the camera ray.
     fn on_primary_ray(&mut self, event: PrimaryRay);
     /// Records a surface intersection.
@@ -183,6 +186,8 @@ pub trait PathRecorder {
 pub struct NoOpRecorder;
 
 impl PathRecorder for NoOpRecorder {
+    const RECORDS: bool = false;
+
     #[inline(always)]
     fn on_primary_ray(&mut self, _: PrimaryRay) {}
 
