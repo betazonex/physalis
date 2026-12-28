@@ -510,6 +510,63 @@ fn opaque_triangle_blocks_a_separate_emitter_and_allows_coincident_emission() {
 }
 
 #[test]
+fn coincident_emitter_is_visible_at_oblique_angles_for_every_cyclic_vertex_order() {
+    let config = RenderConfig {
+        width: 1,
+        height: 1,
+        spp: 32,
+        max_bounces: 0,
+        ..RenderConfig::default()
+    };
+    let radiance = Rgb::ONE;
+    let tilted = [
+        Vec3::new(-2.0, -2.0, -0.25),
+        Vec3::new(2.0, -2.0, 0.25),
+        Vec3::new(0.0, 2.0, 0.0),
+    ];
+    for (vertices, position, vertical_fov) in [
+        (tilted, 1.3 * Vec3::Z, 25.0),
+        (horizontal_triangle(0.0), Vec3::new(2.0, 0.0, 1.0), 10.0),
+    ] {
+        let [a, b, c] = vertices;
+        for emitter_vertices in [[a, b, c], [b, c, a], [c, a, b]] {
+            let scene = CompiledScene::new(Scene {
+                camera: Camera {
+                    position,
+                    vertical_fov,
+                    ..Camera::default()
+                },
+                materials: vec![diffuse()],
+                meshes: vec![triangle(vertices)],
+                lights: vec![Light::TriangleArea(TriangleAreaLight {
+                    vertices: emitter_vertices,
+                    radiance,
+                    two_sided: false,
+                })],
+                ..Scene::default()
+            })
+            .unwrap();
+            let trace = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+            assert_eq!(
+                trace
+                    .samples
+                    .iter()
+                    .filter(|sample| sample.terminate_reason == TerminateReason::Emitter)
+                    .count(),
+                config.spp as usize,
+                "camera at {position:?}, emitter vertices {emitter_vertices:?}"
+            );
+            assert!(
+                trace
+                    .samples
+                    .iter()
+                    .all(|sample| sample.radiance == radiance)
+            );
+        }
+    }
+}
+
+#[test]
 fn analytic_lighting_survives_every_nee_and_mis_setting() {
     let directional = Light::Directional(DirectionalLight {
         direction: Vec3::NEG_Z,

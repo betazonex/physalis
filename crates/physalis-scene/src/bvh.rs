@@ -426,13 +426,27 @@ impl TriangleRay {
         if weights.iter().any(|&e| e < 0.0) && weights.iter().any(|&e| e > 0.0) {
             return None;
         }
-        let determinant = weights.iter().sum::<f64>();
+        // Sum coincident triangles in the same vertex order so cyclic
+        // permutations produce identical hit distances. Keep each weight
+        // associated with its original vertex and preserve winding.
+        // Adding positive zero gives both signs of zero the same sort key.
+        let keys = positions.map(|p| (p + Point3::ZERO).to_array());
+        let mut order = [0, 1, 2];
+        order.sort_unstable_by(|&i, &j| {
+            let [ax, ay, az] = keys[i];
+            let [bx, by, bz] = keys[j];
+            ax.total_cmp(&bx)
+                .then_with(|| ay.total_cmp(&by))
+                .then_with(|| az.total_cmp(&bz))
+        });
+        let determinant = order.map(|i| weights[i]).iter().sum::<f64>();
         if determinant == 0.0 {
             return None;
         }
         // Divide once after interpolation so an exact endpoint is not displaced
         // by a rounded reciprocal of the dominant direction.
-        let depths = [weights[0] * a[2], weights[1] * b[2], weights[2] * c[2]];
+        let z = [a[2], b[2], c[2]];
+        let depths = order.map(|i| weights[i] * z[i]);
         let denominator = determinant * self.depth_direction;
         let t = if a[2] == b[2] && a[2] == c[2] {
             // A constant-depth plane has the same parameter for every triangle on it.
