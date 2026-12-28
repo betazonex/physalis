@@ -10,8 +10,17 @@ authors.workspace = true
 readme.workspace = true
 
 [dependencies]
-physalis-render.workspace = true
+iced = { version = "0.14", default-features = false, features = [
+    "wgpu",
+    "canvas",
+    "tokio",
+    "advanced",
+    "x11",
+    "advanced-shaping",
+] }
 physalis-bsdf.workspace = true
+physalis-math.workspace = true
+physalis-render.workspace = true
 physalis-scene.workspace = true
 
 [lints]

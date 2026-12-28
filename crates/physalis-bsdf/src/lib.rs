@@ -9,7 +9,8 @@ mod microfacet;
 mod surface;
 
 pub use surface::{
-    BsdfEval, BsdfSample, InvalidMaterial, LobeKind, LobeValues, OpenPbrBsdf, TransportMode,
+    BsdfEval, BsdfOptions, BsdfSample, InvalidMaterial, LobeKind, LobeValues, OpenPbrBsdf,
+    TransportMode,
 };
 
 /// Core OpenPBR Surface parameters in linear RGB.

@@ -17,7 +17,7 @@ always point to an earlier row, so the graph is acyclic.
 | `physalis-scene` | `physalis-math`, `physalis-bsdf`, `physalis-mtlx` |
 | `physalis-render` | `physalis-math`, `physalis-bsdf`, `physalis-scene` |
 | `physalis-cli` | `physalis-bsdf`, `physalis-math`, `physalis-scene`, `physalis-render` |
-| `physalis-gui` | `physalis-render`, `physalis-bsdf`, `physalis-scene` |
+| `physalis-gui` | `physalis-render`, `physalis-bsdf`, `physalis-scene`, `physalis-math` |
 
 `physalis-math` shares glam vectors and a ray type. `physalis-bsdf` owns
 serializable OpenPBR parameters that both the renderer and MaterialX
@@ -62,11 +62,15 @@ transmission IOR factor so the energy bound applies from either medium.
 
 ## Desktop application
 
-M2 will add Iced for application state and controls. Its Shader widget will
-use wgpu to present the progressively updated CPU render, and its Canvas widget
-will draw lobe cross-sections, White Furnace results, and path overlays.
-The application will use rfd for native open and save dialogs. The desktop crate
-is a placeholder in M0, so the workspace builds without desktop libraries.
+The Material Lab shell uses Iced 0.14 and wgpu, with bundled IBM Plex fonts.
+It hosts Render, 3D Glass-Box, and Overlay viewports, a split layout, and tabs for
+material controls, diagnostics, and path inspection. Later M2 milestones will
+connect the render preview, Canvas plots, and recorded paths to the shell.
+
+The Linux backend uses X11 (or XWayland) and loads the desktop libraries at
+runtime. Its Rust `x11-dl` dependency probes for optional library paths through
+the Rust `pkg-config` crate. Ubuntu CI disables the `pkg-config`, C, and C++
+build tools to verify that the workspace builds without them.
 
 ## Native scenes and MaterialX
 

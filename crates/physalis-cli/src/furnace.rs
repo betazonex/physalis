@@ -5,9 +5,10 @@ use physalis_bsdf::{
     OpenPbrBsdf, OpenPbrParams,
     diagnostics::{FurnaceReport, white_furnace},
 };
+use physalis_scene::presets::Preset;
 use serde_json::{Value, json};
 
-use crate::{CliResult, nonnegative, presets::Preset, write_json};
+use crate::{CliResult, nonnegative, preset_parser, write_json};
 
 const BOTH_SIDES: [f32; 8] = [0.0, 30.0, 60.0, 80.0, 100.0, 120.0, 150.0, 180.0];
 const EXTERIOR: &[f32] = &[0.0, 30.0, 60.0, 80.0];
@@ -15,7 +16,7 @@ const EXTERIOR: &[f32] = &[0.0, 30.0, 60.0, 80.0];
 #[derive(Args)]
 pub(crate) struct Furnace {
     /// Built-in material preset.
-    #[arg(long, value_enum, required_unless_present_any = ["material", "sweep"], conflicts_with_all = ["material", "sweep"])]
+    #[arg(long, value_parser = preset_parser(), required_unless_present_any = ["material", "sweep"], conflicts_with_all = ["material", "sweep"])]
     preset: Option<Preset>,
     /// Native JSON file containing one OpenPBR material.
     #[arg(long, conflicts_with = "sweep")]

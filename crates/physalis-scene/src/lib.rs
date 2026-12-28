@@ -5,6 +5,7 @@ mod camera;
 mod environment;
 mod light;
 mod mesh;
+pub mod presets;
 
 pub use bvh::{Bvh, Hit};
 pub use camera::Camera;

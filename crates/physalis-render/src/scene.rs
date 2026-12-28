@@ -1,5 +1,5 @@
-use physalis_bsdf::OpenPbrBsdf;
-use physalis_math::{Onb, Rgb};
+use physalis_bsdf::{BsdfOptions, OpenPbrBsdf, OpenPbrParams};
+use physalis_math::Rgb;
 use physalis_scene::{Bvh, Camera, EnvironmentMap, Light, Scene, TriangleMesh};
 
 use crate::RenderError;
@@ -27,18 +27,7 @@ impl CompiledScene {
     /// Returns an error for an invalid camera, mesh, material, or emitter.
     pub fn new(scene: Scene) -> Result<Self, RenderError> {
         let camera = scene.camera;
-        if Onb::look_at(camera.position, camera.target, camera.up).is_none()
-            || !(0.0 < camera.vertical_fov && camera.vertical_fov < 180.0)
-            || !positive(camera.aspect_ratio)
-            || camera
-                .aperture_radius
-                .is_some_and(|radius| !radius.is_finite() || radius < 0.0)
-            || camera
-                .focus_distance
-                .is_some_and(|distance| !positive(distance))
-        {
-            return Err(RenderError::Invalid("invalid camera frame or projection"));
-        }
+        camera.validate().map_err(RenderError::Invalid)?;
         for mesh in &scene.meshes {
             if mesh.material_index >= scene.materials.len() {
                 return Err(RenderError::Invalid("mesh material index is out of bounds"));
@@ -74,15 +63,7 @@ impl CompiledScene {
             }
         }
         let emitters = Bvh::build(&area_meshes)?;
-        let sample_environment = match &scene.environment {
-            EnvironmentMap::Uniform(color) => {
-                if !valid_color(*color) {
-                    return Err(RenderError::Invalid("invalid environment radiance"));
-                }
-                *color != Rgb::ZERO
-            }
-            EnvironmentMap::Image(image) => image.pixels().iter().any(|&color| color != Rgb::ZERO),
-        };
+        let sample_environment = samples_environment(&scene.environment)?;
         let materials = scene
             .materials
             .iter()
@@ -100,15 +81,186 @@ impl CompiledScene {
         })
     }
 
+    /// Compiles a scene while leaving the source available for further edits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same scene validation errors as [Self::new].
+    pub fn from_scene(scene: &Scene) -> Result<Self, RenderError> {
+        Self::new(scene.clone())
+    }
+
+    /// Replaces one material using the default BSDF options.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-bounds index or invalid parameters.
+    pub fn update_material(
+        &mut self,
+        index: usize,
+        params: &OpenPbrParams,
+    ) -> Result<(), RenderError> {
+        self.update_material_with_options(index, params, BsdfOptions::default())
+    }
+
+    /// Recompiles one material with the given options and retains the existing BVHs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-bounds index or invalid parameters.
+    pub fn update_material_with_options(
+        &mut self,
+        index: usize,
+        params: &OpenPbrParams,
+        options: BsdfOptions,
+    ) -> Result<(), RenderError> {
+        let material = self.material_slot(index)?;
+        *material = OpenPbrBsdf::new_with_options(params, options)?;
+        Ok(())
+    }
+
+    /// Replaces one material with an already compiled BSDF.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-bounds index.
+    pub fn update_material_bsdf(
+        &mut self,
+        index: usize,
+        bsdf: OpenPbrBsdf,
+    ) -> Result<(), RenderError> {
+        *self.material_slot(index)? = bsdf;
+        Ok(())
+    }
+
+    fn material_slot(&mut self, index: usize) -> Result<&mut OpenPbrBsdf, RenderError> {
+        self.materials
+            .get_mut(index)
+            .ok_or(RenderError::Invalid("material index is out of bounds"))
+    }
+
+    /// Replaces the camera after validating it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the camera is invalid.
+    pub fn set_camera(&mut self, camera: Camera) -> Result<(), RenderError> {
+        camera.validate().map_err(RenderError::Invalid)?;
+        self.camera = camera;
+        Ok(())
+    }
+
+    /// Replaces the environment and its sampling distribution, retaining the BVHs.
+    ///
+    /// Image environments already carry the CDF built when their pixels were supplied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid radiance.
+    pub fn set_environment(&mut self, environment: EnvironmentMap) -> Result<(), RenderError> {
+        self.sample_environment = samples_environment(&environment)?;
+        self.environment = environment;
+        Ok(())
+    }
+
     pub(crate) fn emitter_count(&self) -> usize {
         self.lights.len() + usize::from(self.sample_environment)
     }
 }
 
-fn positive(value: f32) -> bool {
-    value.is_finite() && value > 0.0
+fn samples_environment(environment: &EnvironmentMap) -> Result<bool, RenderError> {
+    match environment {
+        EnvironmentMap::Uniform(color) if !valid_color(*color) => {
+            Err(RenderError::Invalid("invalid environment radiance"))
+        }
+        EnvironmentMap::Uniform(color) => Ok(*color != Rgb::ZERO),
+        EnvironmentMap::Image(image) => Ok(image.pixels().iter().any(|&color| color != Rgb::ZERO)),
+    }
 }
 
 fn valid_color(color: Rgb) -> bool {
     color.is_finite() && color == color.clamped_non_negative()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RenderConfig, render};
+    use physalis_math::Vec3;
+    use physalis_scene::presets::{self, Preset};
+
+    #[test]
+    fn incremental_updates_match_recompiling_the_scene() {
+        let mut source = presets::scene(Preset::FurnaceDiffuse, 1.0).unwrap();
+        let mut compiled = CompiledScene::from_scene(&source).unwrap();
+        let config = RenderConfig {
+            width: 12,
+            height: 12,
+            spp: 2,
+            ..RenderConfig::default()
+        };
+        let initial = render(&compiled, &config).unwrap();
+        source.materials[0] = Preset::FurnaceConductor.material();
+        source.camera.position += Vec3::new(0.4, 0.2, 0.4);
+        source.environment = EnvironmentMap::from_pixels(2, 1, vec![Rgb::ZERO, Rgb::ONE]).unwrap();
+
+        compiled.update_material(0, &source.materials[0]).unwrap();
+        compiled.set_camera(source.camera).unwrap();
+        compiled
+            .set_environment(source.environment.clone())
+            .unwrap();
+        let updated = render(&compiled, &config).unwrap();
+        assert_ne!(initial, updated);
+        assert_eq!(
+            updated,
+            render(&CompiledScene::from_scene(&source).unwrap(), &config).unwrap()
+        );
+
+        let invalid_material = OpenPbrParams {
+            specular_roughness: f32::NAN,
+            ..OpenPbrParams::default()
+        };
+        assert!(matches!(
+            compiled.update_material(0, &invalid_material),
+            Err(RenderError::Material(_))
+        ));
+        assert!(matches!(
+            compiled.update_material(1, &source.materials[0]),
+            Err(RenderError::Invalid(_))
+        ));
+        assert!(
+            compiled
+                .set_camera(Camera {
+                    aspect_ratio: 0.0,
+                    ..source.camera
+                })
+                .is_err()
+        );
+        assert!(
+            compiled
+                .set_environment(EnvironmentMap::Uniform(Rgb::new(-1.0, 0.0, 0.0)))
+                .is_err()
+        );
+        assert_eq!(updated, render(&compiled, &config).unwrap());
+
+        let options = BsdfOptions {
+            multiscatter: false,
+        };
+        compiled
+            .update_material_with_options(0, &source.materials[0], options)
+            .unwrap();
+        let single_scatter = render(&compiled, &config).unwrap();
+        assert_ne!(updated, single_scatter);
+
+        let mut fresh = CompiledScene::new(source).unwrap();
+        fresh
+            .update_material_bsdf(0, compiled.materials[0].clone())
+            .unwrap();
+        assert_eq!(single_scatter, render(&fresh, &config).unwrap());
+        assert!(
+            fresh
+                .update_material_bsdf(1, compiled.materials[0].clone())
+                .is_err()
+        );
+    }
 }

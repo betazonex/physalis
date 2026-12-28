@@ -265,22 +265,31 @@ impl TriangleMesh {
                 }
                 let positions: Vec<_> = mesh
                     .positions
-                    .chunks_exact(3)
-                    .map(Vec3::from_slice)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(Vec3::from_array)
                     .collect();
-                let normals = (mesh.normals.len() == positions.len() * 3)
-                    .then(|| mesh.normals.chunks_exact(3).map(Vec3::from_slice).collect());
-                let uvs = (mesh.texcoords.len() == positions.len() * 2).then(|| {
-                    mesh.texcoords
-                        .chunks_exact(2)
-                        .map(Vec2::from_slice)
+                let normals = (mesh.normals.len() == positions.len() * 3).then(|| {
+                    mesh.normals
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(Vec3::from_array)
                         .collect()
                 });
-                let indices = mesh
-                    .indices
-                    .chunks_exact(3)
-                    .map(|i| [i[0], i[1], i[2]])
-                    .collect();
+                let uvs = (mesh.texcoords.len() == positions.len() * 2).then(|| {
+                    mesh.texcoords
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(Vec2::from_array)
+                        .collect()
+                });
+                let indices = mesh.indices.as_chunks::<3>().0.to_vec();
                 let mesh = Self {
                     positions,
                     normals,

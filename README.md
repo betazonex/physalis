@@ -9,8 +9,8 @@ follow the decisions that turn a camera ray into a pixel.
 - **Glass-Box First.** A generic `PathRecorder` provides hooks for individual
   path events. The material lab will pair path inspection with live BRDF lobe
   cross-sections and White Furnace diagnostics.
-- **Cross-platform desktop.** The M2 editor will use Iced and wgpu for material
-  controls, a rendered preview, and diagnostic plots.
+- **Cross-platform desktop.** The Iced and wgpu desktop shell hosts
+  viewports and an inspector for the material lab.
 
 ## Workspace
 
@@ -34,17 +34,19 @@ follow the decisions that turn a camera ray into a pixel.
 | M3 - Scene and material interchange | Expand the native scene format and implement the OpenPBR MaterialX subset |
 | M4 - Render refinement | Improve performance and convergence, and evaluate optional denoising |
 
-M0 provides a CLI with help and version flags and a desktop placeholder. See
+The desktop shell lets you switch between Render, 3D Glass-Box, and Overlay
+viewports or place Render and 3D Glass-Box side by side. See
 [the architecture](docs/architecture.md) for the crate graph and planned APIs.
 
 ## Build and test
 
 Use stable Rust with the `rustfmt` and `clippy` components. The workspace
-uses Rust 2024 and declares Rust 1.85 as its minimum supported version.
+uses Rust 2024 and declares Rust 1.88 as its minimum supported version.
 
 ```sh
 cargo build --workspace
 cargo run -p physalis-cli -- --help
+cargo run -p physalis-gui
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
