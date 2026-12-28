@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use exr::prelude::{ReadChannels, ReadLayers, read, write_rgb_file};
-use physalis_math::Rgb;
+use physalis_math::{DVec3, Rgb};
 use serde::Serialize;
 
 use crate::RenderError;
@@ -15,6 +15,80 @@ pub struct Framebuffer {
     pub height: u32,
     /// Linear RGB pixels, ordered left to right and then top to bottom.
     pub pixels: Vec<Rgb>,
+}
+
+/// Linear per-pixel sums and sample counts for progressive rendering.
+#[derive(Debug, Clone)]
+pub struct ProgressiveFramebuffer {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<AccumulatedPixel>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct AccumulatedPixel {
+    pub(crate) sum: DVec3,
+    pub(crate) count: u32,
+    pub(crate) next_sample: u32,
+}
+
+impl AccumulatedPixel {
+    pub(crate) fn resolve(self) -> Rgb {
+        Rgb::from_array(
+            (self.sum / f64::from(self.count.max(1)))
+                .as_vec3()
+                .to_array(),
+        )
+    }
+}
+
+impl ProgressiveFramebuffer {
+    /// Creates an accumulation buffer with zero samples per pixel.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dimensions are invalid or allocation fails.
+    pub fn new(width: u32, height: u32) -> Result<Self, RenderError> {
+        let count = pixel_count(width, height)?;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(count)
+            .map_err(|_| RenderError::Invalid("unable to allocate progressive framebuffer"))?;
+        pixels.resize(count, AccumulatedPixel::default());
+        Ok(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// Returns the number of samples accumulated at a pixel, if it is in bounds.
+    #[must_use]
+    pub fn sample_count(&self, x: u32, y: u32) -> Option<u32> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        Some(self.pixels[y as usize * self.width as usize + x as usize].count)
+    }
+
+    /// Averages accumulated samples into a linear image. Unsampled pixels are black.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the output image cannot be allocated.
+    #[must_use]
+    pub fn resolve(&self) -> Framebuffer {
+        self.try_resolve()
+            .expect("unable to allocate resolved framebuffer")
+    }
+
+    pub(crate) fn try_resolve(&self) -> Result<Framebuffer, RenderError> {
+        let mut frame = Framebuffer::empty(self.width, self.height)?;
+        for (output, accumulated) in frame.pixels.iter_mut().zip(&self.pixels) {
+            *output = accumulated.resolve();
+        }
+        Ok(frame)
+    }
 }
 
 impl Framebuffer {

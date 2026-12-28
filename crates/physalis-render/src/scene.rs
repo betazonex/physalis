@@ -15,6 +15,7 @@ pub struct CompiledScene {
     pub(crate) camera: Camera,
     pub(crate) environment: EnvironmentMap,
     pub(crate) lights: Vec<Light>,
+    pub(crate) analytic_lights: Vec<usize>,
     pub(crate) sample_environment: bool,
 }
 
@@ -45,7 +46,11 @@ impl CompiledScene {
         }
         let geometry = scene.build_bvh()?;
         let mut area_meshes = Vec::new();
+        let mut analytic_lights = Vec::new();
         for (index, light) in scene.lights.iter().enumerate() {
+            if matches!(light, Light::Point(_) | Light::Directional(_)) {
+                analytic_lights.push(index);
+            }
             let valid = match *light {
                 Light::Point(light) => light.position.is_finite() && valid_color(light.intensity),
                 Light::Directional(light) => {
@@ -90,6 +95,7 @@ impl CompiledScene {
             camera,
             environment: scene.environment,
             lights: scene.lights,
+            analytic_lights,
             sample_environment,
         })
     }

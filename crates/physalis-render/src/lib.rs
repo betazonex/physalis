@@ -9,8 +9,12 @@ mod scene;
 use physalis_math::Vec3;
 
 pub use error::RenderError;
-pub use framebuffer::{ChannelMetrics, Framebuffer, ImageDiff, preview_srgb};
-pub use integrator::{RenderConfig, SamplerKind, render, render_pixel_trace};
+pub use framebuffer::{
+    ChannelMetrics, Framebuffer, ImageDiff, ProgressiveFramebuffer, preview_srgb,
+};
+pub use integrator::{
+    RenderConfig, SamplerKind, accumulate_samples, render, render_pixel_trace, render_tile_samples,
+};
 pub use recording::{
     BounceTrace, Emission, Hit, LightSource, Miss, Nee, NoOpRecorder, PathRecorder, PixelTrace,
     PrimaryRay, SampleTrace, Scatter, Subsurface, Terminate, TerminateReason, TraceRecorder,

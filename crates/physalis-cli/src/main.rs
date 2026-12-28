@@ -144,7 +144,7 @@ struct RenderSettings {
     /// Sampling seed.
     #[arg(long, default_value_t = RenderConfig::default().seed)]
     seed: u64,
-    /// Disable next-event estimation.
+    /// Disable next-event estimation for area lights and the environment. Point and directional lights are still sampled.
     #[arg(long)]
     no_nee: bool,
     /// Use light-only direct estimation when next-event estimation is enabled.

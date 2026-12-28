@@ -218,6 +218,33 @@ fn render_and_inspect_share_settings_and_support_native_scenes() {
 }
 
 #[test]
+fn inspect_pixel_skips_nee_on_builtin_smooth_glass() {
+    let stdout = success(&[
+        "inspect-pixel",
+        "--builtin",
+        "glass",
+        "--width",
+        "5",
+        "--height",
+        "5",
+        "--x",
+        "2",
+        "--y",
+        "2",
+        "--spp",
+        "1",
+    ]);
+    let trace: Value = serde_json::from_slice(&stdout).unwrap();
+    let hits = trace["samples"][0]["hits"].as_array().unwrap();
+    assert!(hits.len() >= 2);
+    for hit in hits {
+        assert_eq!(hit["scatter"]["lobe"], "dielectric_transmission");
+        assert_eq!(hit["scatter"]["is_delta"], true);
+        assert!(hit["nee"].is_null());
+    }
+}
+
+#[test]
 fn diff_prints_metrics_and_fails_independent_thresholds() {
     let scratch = Scratch::new();
     let black = scratch.path("black.exr");

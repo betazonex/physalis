@@ -3,8 +3,8 @@
 use physalis_bsdf::{LobeKind, OpenPbrParams};
 use physalis_math::{Rgb, Vec3};
 use physalis_render::{
-    CompiledScene, PixelTrace, RenderConfig, SamplerKind, TerminateReason, render,
-    render_pixel_trace,
+    CompiledScene, LightSource, PixelTrace, ProgressiveFramebuffer, RenderConfig, SamplerKind,
+    TerminateReason, accumulate_samples, render, render_pixel_trace, render_tile_samples,
 };
 use physalis_scene::{
     Camera, DirectionalLight, EnvironmentMap, Light, PointLight, Scene, TriangleAreaLight,
@@ -39,6 +39,22 @@ fn glass() -> OpenPbrParams {
 
 fn sphere(center: Vec3, material_index: usize) -> TriangleMesh {
     TriangleMesh::uv_sphere(center, 1.0, 40, 20, material_index).unwrap()
+}
+
+fn triangle(vertices: [Vec3; 3]) -> TriangleMesh {
+    TriangleMesh {
+        positions: vertices.to_vec(),
+        indices: vec![[0, 1, 2]],
+        ..TriangleMesh::default()
+    }
+}
+
+fn horizontal_triangle(z: f32) -> [Vec3; 3] {
+    [
+        Vec3::new(-2.0, -2.0, z),
+        Vec3::new(2.0, -2.0, z),
+        Vec3::new(0.0, 2.0, z),
+    ]
 }
 
 fn area_light() -> Light {
@@ -180,6 +196,69 @@ fn pixel_trace_matches_parallel_frames_bitwise() {
         }
     }
     println!("Pixel re-trace and 1-thread versus 3-thread maximum error = 0");
+
+    config.spp = 8;
+    for sampler in [SamplerKind::Sobol, SamplerKind::Independent] {
+        config.sampler_kind = sampler;
+        let expected = parallel.install(|| render(&scene, &config)).unwrap();
+        for (first, second) in [(&single, &parallel), (&parallel, &single)] {
+            let mut accum = ProgressiveFramebuffer::new(config.width, config.height).unwrap();
+            first
+                .install(|| accumulate_samples(&scene, &config, 0..4, &mut accum))
+                .unwrap();
+            assert_eq!(accum.sample_count(4, 4), Some(4));
+            second
+                .install(|| accumulate_samples(&scene, &config, 4..8, &mut accum))
+                .unwrap();
+            let resolved = accum.resolve();
+            for y in 0..config.height {
+                for x in 0..config.width {
+                    let trace = render_pixel_trace(&scene, x, y, &config).unwrap();
+                    let pixel = bits(resolved.pixel(x, y).unwrap());
+                    assert_eq!(accum.sample_count(x, y), Some(8));
+                    assert_eq!(pixel, bits(expected.pixel(x, y).unwrap()));
+                    assert_eq!(pixel, bits(trace.radiance));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tiled_passes_update_only_the_requested_pixels() {
+    let scene = CompiledScene::new(Scene {
+        environment: EnvironmentMap::from_pixels(2, 1, vec![Rgb::ONE, Rgb::ZERO]).unwrap(),
+        ..Scene::default()
+    })
+    .unwrap();
+    let config = RenderConfig {
+        width: 21,
+        height: 19,
+        spp: 8,
+        ..RenderConfig::default()
+    };
+    let expected = render(&scene, &config).unwrap();
+    let mut accum = ProgressiveFramebuffer::new(config.width, config.height).unwrap();
+    render_tile_samples(&scene, &config, 2..20, 1..18, 0..4, &mut accum).unwrap();
+    let first = accum.resolve();
+    // This overlaps both sampled and unsampled pixels. A failed pass must
+    // leave every pixel intact, including tiles with valid sample ranges.
+    assert!(render_tile_samples(&scene, &config, 2..21, 0..18, 0..4, &mut accum).is_err());
+    assert_eq!(accum.resolve(), first);
+    render_tile_samples(&scene, &config, 2..20, 1..18, 4..8, &mut accum).unwrap();
+    let resolved = accum.resolve();
+    for y in 0..config.height {
+        for x in 0..config.width {
+            let inside = (2..20).contains(&x) && (1..18).contains(&y);
+            let expected = if inside {
+                expected.pixel(x, y).unwrap()
+            } else {
+                Rgb::ZERO
+            };
+            assert_eq!(bits(resolved.pixel(x, y).unwrap()), bits(expected));
+            assert_eq!(accum.sample_count(x, y), Some(if inside { 8 } else { 0 }));
+        }
+    }
 }
 
 #[test]
@@ -321,6 +400,13 @@ fn smooth_transmission_uses_the_exterior_frame_and_unit_mis_weight() {
         ..RenderConfig::default()
     };
     let trace = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+    assert!(
+        trace
+            .samples
+            .iter()
+            .flat_map(|sample| &sample.hits)
+            .all(|bounce| bounce.nee.is_none())
+    );
     assert!(trace.samples.iter().any(|sample| {
         sample.hits.len() == 2
             && sample.hits[0].hit.front_face
@@ -340,46 +426,230 @@ fn smooth_transmission_uses_the_exterior_frame_and_unit_mis_weight() {
 }
 
 #[test]
-fn area_light_is_visible_when_it_shares_its_triangle_with_a_mesh() {
-    let vertices = [
-        Vec3::new(-2.0, -2.0, 0.0),
-        Vec3::new(2.0, -2.0, 0.0),
-        Vec3::new(0.0, 2.0, 0.0),
-    ];
-    let radiance = Rgb::new(4.0, 2.0, 1.0);
+fn mixed_diffuse_and_smooth_specular_still_samples_direct_light() {
     let scene = CompiledScene::new(Scene {
+        materials: vec![OpenPbrParams {
+            base_color: [1.0; 3],
+            base_weight: 0.1,
+            specular_roughness: 0.0,
+            ..OpenPbrParams::default()
+        }],
+        environment: EnvironmentMap::Uniform(Rgb::ONE),
+        meshes: vec![sphere(Vec3::ZERO, 0)],
         camera: Camera {
-            position: Vec3::Z * 1.3,
-            vertical_fov: 25.0,
+            position: 3.2 * Vec3::Z,
             ..Camera::default()
         },
+        ..Scene::default()
+    })
+    .unwrap();
+    let config = RenderConfig {
+        width: 5,
+        height: 5,
+        spp: 32,
+        max_bounces: 1,
+        ..RenderConfig::default()
+    };
+    let trace = render_pixel_trace(&scene, 2, 2, &config).unwrap();
+    let mut saw_delta = false;
+    let mut saw_diffuse = false;
+    for sample in trace.samples {
+        let bounce = &sample.hits[0];
+        assert_eq!(bounce.nee.unwrap().source, LightSource::Environment);
+        let scatter = bounce.scatter.unwrap();
+        saw_delta |= scatter.is_delta;
+        saw_diffuse |= scatter.lobe == LobeKind::Diffuse;
+    }
+    assert!(saw_delta && saw_diffuse);
+}
+
+#[test]
+fn opaque_triangle_blocks_a_separate_emitter_and_allows_coincident_emission() {
+    let vertices = horizontal_triangle(0.0);
+    let radiance = Rgb::new(4.0, 2.0, 1.0);
+    let config = RenderConfig {
+        width: 1,
+        height: 1,
+        spp: 32,
+        max_bounces: 0,
+        ..RenderConfig::default()
+    };
+    for z in [-1e-8, -1e-7, 0.0] {
+        let [a, b, c] = vertices.map(|v| v + z * Vec3::Z);
+        let scene = CompiledScene::new(Scene {
+            camera: Camera {
+                position: Vec3::Z * 1.3,
+                vertical_fov: 25.0,
+                ..Camera::default()
+            },
+            materials: vec![diffuse()],
+            meshes: vec![triangle(vertices)],
+            lights: vec![Light::TriangleArea(TriangleAreaLight {
+                vertices: [b, c, a],
+                radiance,
+                two_sided: false,
+            })],
+            ..Scene::default()
+        })
+        .unwrap();
+        let trace = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+        for sample in trace.samples {
+            if z == 0.0 {
+                assert!(sample.hits.is_empty());
+                assert_eq!(sample.terminate_reason, TerminateReason::Emitter);
+                assert_eq!(sample.radiance, radiance);
+                assert_eq!(sample.emission.unwrap().mis_weight, 1.0);
+            } else {
+                assert_eq!(sample.hits.len(), 1);
+                assert_eq!(sample.terminate_reason, TerminateReason::DepthLimit);
+                assert_eq!(sample.radiance, Rgb::ZERO);
+                assert!(sample.emission.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn analytic_lighting_survives_every_nee_and_mis_setting() {
+    let directional = Light::Directional(DirectionalLight {
+        direction: Vec3::NEG_Z,
+        radiance: Rgb::ONE,
+    });
+    let point = Light::Point(PointLight {
+        position: Vec3::Z,
+        intensity: Rgb::ONE,
+    });
+    let surface = Scene {
         materials: vec![diffuse()],
-        meshes: vec![TriangleMesh {
-            positions: vertices.to_vec(),
-            indices: vec![[0, 1, 2]],
-            ..TriangleMesh::default()
-        }],
-        lights: vec![Light::TriangleArea(TriangleAreaLight {
-            vertices,
-            radiance,
-            two_sided: false,
-        })],
+        meshes: vec![triangle(horizontal_triangle(0.0))],
+        ..Scene::default()
+    };
+    let mut config = RenderConfig {
+        width: 1,
+        height: 1,
+        spp: 32,
+        max_bounces: 1,
+        ..RenderConfig::default()
+    };
+    let modes = [(true, true), (true, false), (false, true), (false, false)];
+    for light in [directional, point] {
+        let scene = CompiledScene::new(Scene {
+            lights: vec![light],
+            ..surface.clone()
+        })
+        .unwrap();
+        let mut reference = None;
+        for (nee, mis) in modes {
+            config.enable_nee = nee;
+            config.enable_mis = mis;
+            let trace = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+            assert_eq!(
+                bits(trace.radiance),
+                *reference.get_or_insert(bits(trace.radiance))
+            );
+            for path in trace.samples {
+                let bounce = &path.hits[0];
+                let event = bounce.nee.unwrap();
+                let expected = match light {
+                    Light::Point(_) => {
+                        let distance = (Vec3::Z - bounce.hit.position).as_dvec3().length();
+                        (std::f64::consts::PI * distance.powi(3)).recip() as f32
+                    }
+                    _ => std::f32::consts::FRAC_1_PI,
+                };
+                assert_eq!(event.source, LightSource::Light(0));
+                assert!(event.is_delta && event.visible);
+                assert_eq!(event.pdf, 1.0);
+                assert_eq!(event.mis_weight, 1.0);
+                for channel in path.radiance.to_array() {
+                    assert!((channel - expected).abs() < 1e-7);
+                }
+            }
+        }
+    }
+
+    let scene = CompiledScene::new(Scene {
+        // Interleave analytic and continuous emitters to exercise original indices.
+        lights: vec![point, area_light(), directional],
+        environment: EnvironmentMap::Uniform(Rgb::ONE),
+        ..surface
+    })
+    .unwrap();
+    config.spp = 4096;
+    let mut reference = None;
+    for (nee, mis) in modes {
+        config.enable_nee = nee;
+        config.enable_mis = mis;
+        let trace = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+        let mean = trace.radiance.to_array()[0];
+        assert!((mean - *reference.get_or_insert(mean)).abs() < 0.08);
+        let mut counts = [0; 4];
+        for path in trace.samples {
+            let event = path.hits[0].nee.unwrap();
+            let index = match event.source {
+                LightSource::Light(index) => index,
+                LightSource::Environment => 3,
+            };
+            counts[index] += 1;
+            assert_eq!(event.is_delta, index == 0 || index == 2);
+            if event.is_delta {
+                assert_eq!(event.pdf, if nee { 0.25 } else { 0.5 });
+                assert_eq!(event.mis_weight, 1.0);
+            }
+            if !nee {
+                assert!(path.miss.is_none_or(|event| event.mis_weight == 1.0));
+                assert!(path.emission.is_none_or(|event| event.mis_weight == 1.0));
+            }
+        }
+        assert_eq!(counts, if nee { [1024; 4] } else { [2048, 0, 2048, 0] });
+    }
+}
+
+#[test]
+fn ray_offset_clears_large_triangles_and_preserves_nearby_surfaces() {
+    let scene = CompiledScene::new(Scene {
+        materials: vec![diffuse()],
+        environment: EnvironmentMap::Uniform(Rgb::ONE),
+        meshes: vec![triangle([
+            Vec3::new(-2e8, -2e8, -2e8),
+            Vec3::new(2e8, -2e8, 2e8),
+            Vec3::new(0.0, 2e8, 0.0),
+        ])],
         ..Scene::default()
     })
     .unwrap();
     let config = RenderConfig {
         width: 1,
         height: 1,
-        spp: 16,
-        max_bounces: 0,
+        spp: 512,
+        enable_nee: false,
+        max_bounces: 1,
         ..RenderConfig::default()
     };
     let trace = render_pixel_trace(&scene, 0, 0, &config).unwrap();
-    for sample in trace.samples {
-        assert!(sample.hits.is_empty());
-        assert_eq!(sample.terminate_reason, TerminateReason::Emitter);
-        assert_eq!(sample.radiance, radiance);
-        assert_eq!(sample.emission.unwrap().mis_weight, 1.0);
+    assert_eq!(bits(trace.radiance), bits(Rgb::ONE));
+    for path in trace.samples {
+        assert_eq!(path.hits.len(), 1);
+        assert_eq!(path.terminate_reason, TerminateReason::Escaped);
+    }
+
+    let [a, b, c] = horizontal_triangle(1e-4);
+    let scene = CompiledScene::new(Scene {
+        camera: Camera {
+            position: 5e-5 * Vec3::Z,
+            ..Camera::default()
+        },
+        materials: vec![diffuse()],
+        meshes: vec![triangle(horizontal_triangle(0.0)), triangle([a, c, b])],
+        ..Scene::default()
+    })
+    .unwrap();
+    let trace = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+    for path in trace.samples {
+        assert_eq!(path.hits.len(), 2);
+        assert_eq!(path.hits[0].hit.mesh_index, 0);
+        assert_eq!(path.hits[1].hit.mesh_index, 1, "{path:?}");
+        assert_eq!(path.hits[1].hit.position.z, 1e-4);
     }
 }
 

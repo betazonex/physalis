@@ -1,14 +1,19 @@
+use std::ops::Range;
+
 use physalis_bsdf::OpenPbrBsdf;
 use physalis_math::{DVec3, IndependentSampler, Onb, Ray, Rgb, Sampler, SobolSampler, Vec3};
 use physalis_scene::{Hit as SurfaceHit, Light, LightPdf};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::framebuffer::pixel_count;
+use crate::framebuffer::{AccumulatedPixel, pixel_count};
 use crate::{
     CompiledScene, Emission, Framebuffer, Hit, LightSource, Miss, Nee, NoOpRecorder, PathRecorder,
-    PathTracer, PixelTrace, PrimaryRay, RenderError, Scatter, Terminate, TerminateReason,
+    PathTracer, PixelTrace, PrimaryRay, ProgressiveFramebuffer, RenderError, Scatter, Terminate,
+    TerminateReason,
 };
+
+const TILE_EDGE: u32 = 16;
 
 /// Sample sequence used to generate primary rays and scattering decisions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,7 +42,8 @@ pub struct RenderConfig {
     pub rr_start_bounce: u32,
     /// Global sampling seed.
     pub seed: u64,
-    /// Sample emitters at surface vertices.
+    /// Sample triangle emitters and the environment at surface vertices.
+    /// Point and directional lights are sampled whenever the BSDF has continuous support.
     pub enable_nee: bool,
     /// Combine emitter and BSDF sampling with the power heuristic.
     pub enable_mis: bool,
@@ -70,6 +76,10 @@ impl RenderConfig {
         if self.spp == 0 {
             return Err(RenderError::Invalid("samples per pixel must be positive"));
         }
+        self.validate_sampling()
+    }
+
+    fn validate_sampling(&self) -> Result<(), RenderError> {
         if self
             .firefly_clamp
             .is_some_and(|limit| !limit.is_finite() || limit <= 0.0)
@@ -93,6 +103,110 @@ pub fn render(scene: &CompiledScene, config: &RenderConfig) -> Result<Framebuffe
     PathTracer::default().render(scene, config)
 }
 
+/// Accumulates the given absolute sample indices across the whole framebuffer.
+///
+/// Each pass uses the supplied range in place of [`RenderConfig::spp`]. See
+/// [`render_tile_samples`] for range and scene consistency requirements.
+///
+/// # Errors
+///
+/// Returns an error for invalid settings, mismatched dimensions or sample
+/// ranges, allocation failure, or non-finite rendered radiance.
+pub fn accumulate_samples(
+    scene: &CompiledScene,
+    config: &RenderConfig,
+    samples: Range<u32>,
+    accum: &mut ProgressiveFramebuffer,
+) -> Result<(), RenderError> {
+    render_tile_samples(
+        scene,
+        config,
+        0..config.width,
+        0..config.height,
+        samples,
+        accum,
+    )
+}
+
+/// Accumulates absolute sample indices for a rectangular pixel region.
+///
+/// The region is partitioned into tiles for parallel rendering. At each pixel,
+/// a nonempty sample range must start where the previous range ended. The first
+/// range may start at any index. Use the same scene and sampling settings for
+/// successive passes. `config.spp` is ignored. A failed pass leaves the
+/// accumulation buffer intact.
+///
+/// # Errors
+///
+/// Returns an error for invalid settings, an empty or out-of-bounds region,
+/// mismatched dimensions, reversed or noncontiguous ranges, allocation failure,
+/// or non-finite rendered radiance.
+pub fn render_tile_samples(
+    scene: &CompiledScene,
+    config: &RenderConfig,
+    x: Range<u32>,
+    y: Range<u32>,
+    samples: Range<u32>,
+    accum: &mut ProgressiveFramebuffer,
+) -> Result<(), RenderError> {
+    config.validate_sampling()?;
+    if (accum.width, accum.height) != (config.width, config.height) {
+        return Err(RenderError::Invalid(
+            "progressive framebuffer dimensions differ",
+        ));
+    }
+    if x.is_empty() || y.is_empty() || x.end > config.width || y.end > config.height {
+        return Err(RenderError::Invalid("tile is empty or outside the image"));
+    }
+    if samples.start > samples.end {
+        return Err(RenderError::Invalid("sample range is reversed"));
+    }
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let tiles_x = (x.end - x.start).div_ceil(TILE_EDGE) as usize;
+    let tiles_y = (y.end - y.start).div_ceil(TILE_EDGE) as usize;
+    let frame_width = accum.width as usize;
+    // Stage the requested region so a failed pass can be retried without
+    // replaying any samples that have already been added to the buffer.
+    let tiles = (0..tiles_x * tiles_y)
+        .into_par_iter()
+        .map(|tile| {
+            let left = x.start + (tile % tiles_x) as u32 * TILE_EDGE;
+            let top = y.start + (tile / tiles_x) as u32 * TILE_EDGE;
+            let width = (x.end - left).min(TILE_EDGE) as usize;
+            let height = (y.end - top).min(TILE_EDGE);
+            let mut pixels = Vec::new();
+            pixels
+                .try_reserve_exact(width * height as usize)
+                .map_err(|_| RenderError::Invalid("unable to allocate render tile"))?;
+            let mut tracer = PathTracer::default();
+            for row in top..top + height {
+                let start = row as usize * frame_width + left as usize;
+                for (column, &pixel) in accum.pixels[start..start + width].iter().enumerate() {
+                    let mut pixel = pixel;
+                    tracer.add_samples(
+                        scene,
+                        [left + column as u32, row],
+                        config,
+                        samples.clone(),
+                        &mut pixel,
+                    )?;
+                    pixels.push(pixel);
+                }
+            }
+            Ok((left as usize, top as usize, width, pixels))
+        })
+        .collect::<Result<Vec<_>, RenderError>>()?;
+    for (left, top, width, pixels) in tiles {
+        for (row, pixels) in pixels.chunks_exact(width).enumerate() {
+            let start = (top + row) * frame_width + left;
+            accum.pixels[start..start + width].copy_from_slice(pixels);
+        }
+    }
+    Ok(())
+}
+
 impl PathTracer<NoOpRecorder> {
     /// Renders the image using the no-op recorder specialization.
     ///
@@ -105,20 +219,9 @@ impl PathTracer<NoOpRecorder> {
         config: &RenderConfig,
     ) -> Result<Framebuffer, RenderError> {
         config.validate()?;
-        let mut frame = Framebuffer::empty(config.width, config.height)?;
-        let width = config.width as usize;
-        frame.pixels.par_iter_mut().enumerate().try_for_each_init(
-            Self::default,
-            |tracer, (index, pixel)| {
-                *pixel = tracer.pixel(
-                    scene,
-                    [(index % width) as u32, (index / width) as u32],
-                    config,
-                )?;
-                Ok::<_, RenderError>(())
-            },
-        )?;
-        Ok(frame)
+        let mut accum = ProgressiveFramebuffer::new(config.width, config.height)?;
+        accumulate_samples(scene, config, 0..config.spp, &mut accum)?;
+        accum.try_resolve()
     }
 }
 
@@ -162,17 +265,25 @@ impl<R: PathRecorder> PathTracer<R> {
                 "pixel coordinates are outside the image",
             ));
         }
-        self.pixel(scene, [x, y], config)
+        let mut accum = AccumulatedPixel::default();
+        self.add_samples(scene, [x, y], config, 0..config.spp, &mut accum)?;
+        Ok(accum.resolve())
     }
 
-    fn pixel(
+    fn add_samples(
         &mut self,
         scene: &CompiledScene,
         pixel: [u32; 2],
         config: &RenderConfig,
-    ) -> Result<Rgb, RenderError> {
-        let mut sum = DVec3::ZERO;
-        for index in 0..config.spp {
+        samples: Range<u32>,
+        accum: &mut AccumulatedPixel,
+    ) -> Result<(), RenderError> {
+        if accum.count > 0 && samples.start != accum.next_sample {
+            return Err(RenderError::Invalid(
+                "sample range does not continue the pixel",
+            ));
+        }
+        for index in samples.clone() {
             let sample = match config.sampler_kind {
                 SamplerKind::Independent => self.trace(
                     scene,
@@ -187,11 +298,11 @@ impl<R: PathRecorder> PathTracer<R> {
                     SobolSampler::new(pixel, index, config.seed),
                 ),
             }?;
-            sum += Vec3::from_array(sample.to_array()).as_dvec3();
+            accum.sum += Vec3::from_array(sample.to_array()).as_dvec3();
         }
-        Ok(Rgb::from_array(
-            (sum / f64::from(config.spp)).as_vec3().to_array(),
-        ))
+        accum.count += samples.end - samples.start;
+        accum.next_sample = samples.end;
+        Ok(())
     }
 
     fn trace(
@@ -221,12 +332,11 @@ impl<R: PathRecorder> PathTracer<R> {
         let mut bounce = 0;
         let reason = loop {
             let hit = scene.geometry.closest_hit(&ray);
-            // A light may share its triangle with scene geometry. Compare hit distances
-            // at the same precision so the light takes precedence at a coincident hit.
+            // Give an emitter precedence at a coincident hit, before rounding distances.
             let emitter = scene
                 .emitters
                 .closest_hit(&ray)
-                .filter(|emitter| hit.is_none_or(|hit| emitter.t <= hit.t));
+                .filter(|emitter| hit.is_none_or(|hit| emitter.t_exact <= hit.t_exact));
             if let Some(emitter) = emitter {
                 let light_index = emitter.material_index;
                 let Light::TriangleArea(light) = scene.lights[light_index] else {
@@ -288,10 +398,8 @@ impl<R: PathRecorder> PathTracer<R> {
                 break TerminateReason::DepthLimit;
             }
             let surface = Surface::new(hit, -ray.direction, &scene.materials[hit.material_index]);
-            if config.enable_nee {
-                if let Some(event) =
-                    surface.direct(scene, &mut sampler, config.enable_mis, throughput)
-                {
+            if surface.bsdf.has_continuous_lobe(surface.wo) {
+                if let Some(event) = surface.direct(scene, &mut sampler, config, throughput) {
                     radiance += Rgb::from_array(event.contribution.to_array());
                     self.recorder.on_nee(event);
                 }
@@ -348,7 +456,7 @@ impl<R: PathRecorder> PathTracer<R> {
                 position: hit.position,
                 pdf: sample.pdf,
             });
-            ray = Ray::new(offset_origin(hit.position, hit.geometric_normal, wi), wi);
+            ray = Ray::new(surface.offset(wi), wi);
             bounce += 1;
         };
         if !radiance.is_finite() {
@@ -436,18 +544,36 @@ impl<'a> Surface<'a> {
         geometric_cosine != 0.0 && (geometric_cosine > 0.0) == (self.wo.z * local.z > 0.0)
     }
 
+    fn offset(&self, direction: Vec3) -> Vec3 {
+        offset_origin(
+            self.hit.position,
+            self.hit.position_error,
+            self.hit.geometric_normal,
+            direction,
+        )
+    }
+
     fn direct(
         &self,
         scene: &CompiledScene,
         sampler: &mut impl Sampler,
-        mis: bool,
+        config: &RenderConfig,
         throughput: Rgb,
     ) -> Option<Nee> {
-        let count = scene.emitter_count();
+        let count = if config.enable_nee {
+            scene.emitter_count()
+        } else {
+            scene.analytic_lights.len()
+        };
         if count == 0 {
             return None;
         }
         let index = (f64::from(sampler.next_1d()) * count as f64) as usize;
+        let index = if config.enable_nee {
+            index
+        } else {
+            scene.analytic_lights[index]
+        };
         let u = sampler.next_2d();
         let position = self.hit.position;
         let (light, source, target) = if let Some(&light) = scene.lights.get(index) {
@@ -463,6 +589,7 @@ impl<'a> Surface<'a> {
                     let t = (a - reference).dot(normal) / direction.dot(normal);
                     Some(offset_origin(
                         (reference + t * direction).as_vec3(),
+                        DVec3::ZERO,
                         normal.as_vec3(),
                         -sample.direction,
                     ))
@@ -499,12 +626,12 @@ impl<'a> Surface<'a> {
         } else {
             (Rgb::ZERO, 0.0)
         };
-        let weight = if mis && !is_delta {
+        let weight = if config.enable_mis && !is_delta {
             power_heuristic(pdf, bsdf_pdf)
         } else {
             1.0
         };
-        let origin = offset_origin(position, self.hit.geometric_normal, light.direction);
+        let origin = self.offset(light.direction);
         let shadow = match target {
             Some(target) => Ray::with_interval(origin, target - origin, 0.0, next_down(1.0)),
             None => Ray::new(origin, light.direction),
@@ -533,17 +660,22 @@ impl<'a> Surface<'a> {
     }
 }
 
-fn offset_origin(position: Vec3, geometric_normal: Vec3, direction: Vec3) -> Vec3 {
+fn offset_origin(
+    position: Vec3,
+    position_error: DVec3,
+    geometric_normal: Vec3,
+    direction: Vec3,
+) -> Vec3 {
     let normal = if geometric_normal.dot(direction) >= 0.0 {
         geometric_normal
     } else {
         -geometric_normal
     };
-    // The BVH interpolates in f64 and rounds each coordinate once. Project
-    // the local rounding bounds onto the normal, then round outward.
-    let error = Vec3::from_array(position.to_array().map(|v| v.abs() - next_down(v.abs())));
-    let distance = error.dot(normal.abs());
-    let mut origin = position + distance * normal;
+    // Project the reconstruction bound onto the normal and round outward.
+    let ulp = Vec3::from_array(position.to_array().map(|v| v.abs() - next_down(v.abs())));
+    let normal = normal.as_dvec3();
+    let distance = position_error.max(ulp.as_dvec3()).dot(normal.abs());
+    let mut origin = (position.as_dvec3() + distance * normal).as_vec3();
     for axis in 0..3 {
         if normal[axis] > 0.0 {
             origin[axis] = -next_down(-origin[axis]);

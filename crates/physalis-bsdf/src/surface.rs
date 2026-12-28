@@ -235,6 +235,18 @@ impl OpenPbrBsdf {
         Ok(bsdf)
     }
 
+    /// Returns whether the outgoing direction has a diffuse or rough lobe.
+    #[must_use]
+    pub fn has_continuous_lobe(&self, wo: Vec3) -> bool {
+        let Some(wo) = direction(wo) else {
+            return false;
+        };
+        let [diffuse, metal, dielectric] = self.mixture[Side::new(wo).index()];
+        diffuse > 0.0
+            || (metal > 0.0 && self.conductor_energy.is_some())
+            || (dielectric > 0.0 && self.dielectric_energy.is_some())
+    }
+
     /// Evaluates the continuous radiance BSDF. Delta events have zero density here.
     #[must_use]
     pub fn eval(&self, wo: Vec3, wi: Vec3) -> Rgb {

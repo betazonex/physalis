@@ -16,7 +16,7 @@ always point to an earlier row, so the graph is acyclic.
 | `physalis-mtlx` | `physalis-bsdf` |
 | `physalis-scene` | `physalis-math`, `physalis-bsdf`, `physalis-mtlx` |
 | `physalis-render` | `physalis-math`, `physalis-bsdf`, `physalis-scene` |
-| `physalis-cli` | `physalis-render` |
+| `physalis-cli` | `physalis-bsdf`, `physalis-math`, `physalis-scene`, `physalis-render` |
 | `physalis-gui` | `physalis-render`, `physalis-bsdf`, `physalis-scene` |
 
 `physalis-math` shares glam vectors and a ray type. `physalis-bsdf` owns
@@ -25,17 +25,25 @@ interchange can use. Front ends depend on these shared libraries.
 
 ## Glass-Box First recording
 
-`PathTracer<R: PathRecorder>` owns its recorder. Once the integrator is in
-place, it will call typed hooks for the primary ray, surface hits, next-event
-estimation, surface scattering, subsurface scattering, misses, and termination.
-`TerminateReason` captures how the path ended. A diagnostic recorder can retain
-events for a selected pixel and expose them to a front end.
+`PathTracer<R: PathRecorder>` owns its recorder. The integrator calls typed
+hooks for primary rays, surface hits, next-event estimation, scattering,
+environment misses, emitter hits, and termination. The recorder interface
+also defines a hook for subsurface events. `TraceRecorder` groups events by
+sample and bounce, recording the radiance and `TerminateReason` for each
+completed path. `render_pixel_trace` uses it to expose a selected pixel's
+paths to front ends such as the CLI's `inspect-pixel` command.
 
 The default `NoOpRecorder` occupies zero bytes and provides empty, always-inlined
 hooks. Static dispatch lets the optimizer remove the hooks and any event
-values used solely by them. The hot path can use this specialization without
-allocating a recording buffer or performing a runtime recorder check. M0
-defines the hooks and recorder storage. The integrator will wire them in during M1.
+values used solely by them. Tiled frame rendering uses this specialization
+and shares the pixel sampling loop with recorded re-traces.
+
+## Progressive rendering
+
+`ProgressiveFramebuffer` keeps linear sums and sample counts for each pixel.
+The integrator schedules tiles on Rayon and adds samples in absolute index
+order within each pixel. Whole-frame and region passes use the same engine.
+`resolve` averages the samples into a linear RGB image for display or export.
 
 ## BSDF diagnostics
 
