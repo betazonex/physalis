@@ -211,6 +211,7 @@ impl PathTracer<NoOpRecorder> {
     // Compile the same loop with event construction and dispatch removed.
     // This entry point is used by the release benchmark.
     #[doc(hidden)]
+    #[inline]
     pub fn render_pixel_uninstrumented(
         &mut self,
         scene: &CompiledScene,
@@ -346,7 +347,7 @@ impl<R: PathRecorder> PathTracer<R> {
         if !ray.is_valid() {
             return Err(RenderError::Invalid("camera produced an invalid ray"));
         }
-        if RECORD {
+        if RECORD && R::RECORDS {
             self.recorder.on_primary_ray(PrimaryRay { ray });
         }
         let mut radiance = Rgb::ZERO;
@@ -380,7 +381,7 @@ impl<R: PathRecorder> PathTracer<R> {
                 });
                 let contribution = throughput * le * weight;
                 radiance += contribution;
-                if RECORD {
+                if RECORD && R::RECORDS {
                     self.recorder.on_emission(Emission {
                         light_index,
                         position: emitter.position,
@@ -402,7 +403,7 @@ impl<R: PathRecorder> PathTracer<R> {
                 });
                 let contribution = throughput * le * weight;
                 radiance += contribution;
-                if RECORD {
+                if RECORD && R::RECORDS {
                     self.recorder.on_miss(Miss {
                         ray,
                         radiance: le,
@@ -413,7 +414,7 @@ impl<R: PathRecorder> PathTracer<R> {
                 break TerminateReason::Escaped;
             };
 
-            if RECORD {
+            if RECORD && R::RECORDS {
                 self.recorder.on_hit(Hit {
                     position: hit.position,
                     geometric_normal: hit.geometric_normal,
@@ -430,11 +431,14 @@ impl<R: PathRecorder> PathTracer<R> {
             }
             let surface = Surface::new(hit, -ray.direction, &scene.materials[hit.material_index]);
             if surface.bsdf.has_continuous_lobe(surface.wo) {
-                if let Some(event) = surface.direct(scene, &mut sampler, config, throughput) {
-                    radiance += Rgb::from_array(event.contribution.to_array());
-                    if RECORD {
-                        self.recorder.on_nee(event);
-                    }
+                if let Some(contribution) = surface.direct::<RECORD, R>(
+                    scene,
+                    &mut sampler,
+                    config,
+                    throughput,
+                    &mut self.recorder,
+                ) {
+                    radiance += contribution;
                 }
             }
             let Some(sample) =
@@ -461,7 +465,7 @@ impl<R: PathRecorder> PathTracer<R> {
             if !throughput.is_finite() {
                 return Err(RenderError::Invalid("path throughput is non-finite"));
             }
-            if RECORD {
+            if RECORD && R::RECORDS {
                 self.recorder.on_scatter(Scatter {
                     direction: wi,
                     wi,
@@ -503,7 +507,7 @@ impl<R: PathRecorder> PathTracer<R> {
                 radiance *= limit / peak;
             }
         }
-        if RECORD {
+        if RECORD && R::RECORDS {
             self.recorder.on_terminate(Terminate {
                 reason,
                 radiance: Vec3::from_array(radiance.to_array()),
@@ -590,13 +594,14 @@ impl<'a> Surface<'a> {
         )
     }
 
-    fn direct(
+    fn direct<const RECORD: bool, R: PathRecorder>(
         &self,
         scene: &CompiledScene,
         sampler: &mut impl Sampler,
         config: &RenderConfig,
         throughput: Rgb,
-    ) -> Option<Nee> {
+        recorder: &mut R,
+    ) -> Option<Rgb> {
         let count = if config.enable_nee {
             scene.emitter_count()
         } else {
@@ -613,7 +618,7 @@ impl<'a> Surface<'a> {
         };
         let u = sampler.next_2d();
         let position = self.hit.position;
-        let (light, source, target) = if let Some(&light) = scene.lights.get(index) {
+        let (light, target) = if let Some(&light) = scene.lights.get(index) {
             let sample = light.sample(position, u)?;
             let target = match light {
                 Light::Point(point) => Some(point.position),
@@ -632,7 +637,7 @@ impl<'a> Surface<'a> {
                     ))
                 }
             };
-            (sample, LightSource::Light(index), target)
+            (sample, target)
         } else {
             let sample = scene.environment.sample(u);
             (
@@ -642,7 +647,6 @@ impl<'a> Surface<'a> {
                     radiance: sample.radiance,
                     pdf: LightPdf::SolidAngle(sample.pdf),
                 },
-                LightSource::Environment,
                 None,
             )
         };
@@ -681,19 +685,26 @@ impl<'a> Surface<'a> {
         } else {
             Rgb::ZERO
         };
-        Some(Nee {
-            source,
-            direction: light.direction,
-            distance: light.distance.is_finite().then_some(light.distance),
-            radiance: light.radiance,
-            visible,
-            bsdf,
-            pdf,
-            bsdf_pdf,
-            is_delta,
-            mis_weight: weight,
-            contribution: Vec3::from_array(contribution.to_array()),
-        })
+        if RECORD && R::RECORDS {
+            recorder.on_nee(Nee {
+                source: if index < scene.lights.len() {
+                    LightSource::Light(index)
+                } else {
+                    LightSource::Environment
+                },
+                direction: light.direction,
+                distance: light.distance.is_finite().then_some(light.distance),
+                radiance: light.radiance,
+                visible,
+                bsdf,
+                pdf,
+                bsdf_pdf,
+                is_delta,
+                mis_weight: weight,
+                contribution: Vec3::from_array(contribution.to_array()),
+            });
+        }
+        Some(contribution)
     }
 }
 
