@@ -2269,11 +2269,13 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "physalis-bsdf",
+ "physalis-gui",
  "physalis-math",
  "physalis-render",
  "physalis-scene",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

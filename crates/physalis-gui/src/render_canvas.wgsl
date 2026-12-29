@@ -3,6 +3,7 @@ struct Display {
     image_rect: vec4<f32>,
     // Exposure in stops and whether the target performs the sRGB transfer.
     settings: vec4<f32>,
+    marker: vec4<f32>,
 }
 
 @group(0) @binding(0) var hdr: texture_2d<f32>;
@@ -27,6 +28,17 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = (position.xy - display.image_rect.xy) / display.image_rect.zw;
     if any(uv < vec2(0.0)) || any(uv >= vec2(1.0)) {
         discard;
+    }
+
+    if display.marker.w != 0.0 {
+        let d = abs(position.xy - display.marker.xy) / display.marker.z;
+        let arm = max(d.x, d.y);
+        let cross = min(d.x, d.y);
+        if cross < 2.0 && arm < 10.0 {
+            let bright = cross < 0.9 && arm < 9.0;
+            let marker_rgb = select(vec3(0.02), vec3(0.97, 0.91, 0.48), bright);
+            return vec4(palette_rgb(marker_rgb, display.settings.y != 0.0), 1.0);
+        }
     }
     let size = textureDimensions(hdr);
     let texel = min(vec2<u32>(uv * vec2<f32>(size)), size - vec2(1u));

@@ -4,13 +4,16 @@ use std::sync::Arc;
 use iced::{Subscription, Task, widget::canvas};
 use physalis_bsdf::{OpenPbrBsdf, OpenPbrParams};
 use physalis_gui::render_worker::{FrameSnapshot, RenderUpdate, RenderWorker};
-use physalis_render::{RenderConfig, SamplerKind};
+use physalis_gui::trace_worker::{INSPECT_SPP, TraceRequest, TraceUpdate, TraceWorker};
+use physalis_render::{PixelTrace, RenderConfig, SamplerKind};
 use physalis_scene::{Camera, Scene, presets};
 
 use crate::camera_controller::CameraController;
 use crate::diagnostics_plots::{Curve, PolarOptions};
 use crate::diagnostics_worker::{DiagnosticsUpdate, DiagnosticsWorker, FurnaceData, PolarData};
 use crate::file_io::{FileAction, FileDialog, FileJob, FileOutcome};
+use crate::glass_geometry::{SceneLines, Vertex, path_lines};
+use crate::glass_viewport::GlassView;
 use crate::material::{Compiler, Parameter, Prepared, QuickPreset};
 use crate::render_canvas::{EXPOSURE_RANGE, Gesture, InteractionMode};
 use crate::settings::{Number, NumberInputs, Settings};
@@ -32,14 +35,6 @@ impl ViewportMode {
             Self::Render => "Render",
             Self::GlassBox3D => "3D Glass-Box",
             Self::Overlay => "Overlay",
-        }
-    }
-
-    pub(crate) const fn placeholder(self) -> &'static str {
-        match self {
-            Self::Render => "CPU render preview",
-            Self::GlassBox3D => "Scene and path visualization",
-            Self::Overlay => "Render and path overlay",
         }
     }
 }
@@ -127,6 +122,50 @@ pub(crate) enum Message {
     OneToOne,
     ResetCamera,
     CanvasGesture(Gesture),
+    GlassGesture(Gesture),
+    MatchRenderCamera,
+    InspectPixel { pixel: [u32; 2], generation: u64 },
+    InspectSpp(u32),
+    TraceUpdate(TraceUpdate),
+    SelectSample(usize),
+    SelectBounce(Option<usize>),
+    AllPaths(bool),
+}
+
+pub(crate) struct PixelInspector {
+    pub(crate) pixel: Option<[u32; 2]>,
+    pub(crate) spp: u32,
+    pub(crate) trace: Option<Arc<PixelTrace>>,
+    pub(crate) sample: usize,
+    pub(crate) bounce: Option<usize>,
+    pub(crate) all_paths: bool,
+    pub(crate) status: Option<String>,
+    lines: Arc<Vec<Vertex>>,
+    revision: u64,
+    worker: Result<TraceWorker, String>,
+}
+
+impl PixelInspector {
+    fn new() -> Self {
+        Self {
+            pixel: None,
+            spp: 8,
+            trace: None,
+            sample: 0,
+            bounce: None,
+            all_paths: true,
+            status: None,
+            lines: Arc::default(),
+            revision: 0,
+            worker: Err("Pixel inspector is unavailable.".into()),
+        }
+    }
+
+    fn rebuild(&mut self, scale: f32) {
+        self.lines = Arc::new(self.trace.as_ref().map_or_else(Vec::new, |trace| {
+            path_lines(trace, self.sample, self.bounce, self.all_paths, scale)
+        }));
+    }
 }
 
 pub(crate) struct AppState {
@@ -150,6 +189,10 @@ pub(crate) struct AppState {
     pub(crate) polar_cache: canvas::Cache,
     pub(crate) furnace_cache: canvas::Cache,
     pub(crate) diagnostics_error: Option<String>,
+    pub(crate) pixel_inspector: PixelInspector,
+    glass_scene: Arc<SceneLines>,
+    glass_camera: CameraController,
+    glass_matched: bool,
     source: Arc<Scene>,
     document_revision: u64,
     camera: CameraController,
@@ -174,6 +217,7 @@ impl AppState {
             Ok(worker) => app.diagnostics_worker = Some(worker),
             Err(error) => app.diagnostics_error = Some(error.to_string()),
         }
+        app.pixel_inspector.worker = TraceWorker::spawn().map_err(|error| error.to_string());
         app.select_preset(ScenePreset::ALL[0]);
         let task = app.compile_task();
         (app, task)
@@ -204,6 +248,10 @@ impl AppState {
             polar_cache: canvas::Cache::new(),
             furnace_cache: canvas::Cache::new(),
             diagnostics_error: None,
+            pixel_inspector: PixelInspector::new(),
+            glass_scene: Arc::new(SceneLines::build(&Scene::default())),
+            glass_camera: CameraController::new(camera.camera()),
+            glass_matched: false,
             source: Arc::new(Scene::default()),
             document_revision: 0,
             camera,
@@ -231,7 +279,16 @@ impl AppState {
             .map_or_else(Subscription::none, |worker| {
                 worker.subscription().map(Message::DiagnosticsUpdate)
             });
-        Subscription::batch([render, diagnostics])
+        let trace = self.pixel_inspector.worker.as_ref().map_or_else(
+            |_| Subscription::none(),
+            |worker| worker.subscription().map(Message::TraceUpdate),
+        );
+        Subscription::batch([render, diagnostics, trace])
+    }
+
+    pub(crate) fn pixel_marker(&self) -> Option<[u32; 2]> {
+        self.current_frame()?;
+        self.pixel_inspector.pixel
     }
 
     fn current_frame(&self) -> Option<&Arc<FrameSnapshot>> {
@@ -356,7 +413,10 @@ impl AppState {
                     self.request_render();
                     self.refresh_diagnostics(false);
                 }
-                Some(Err(error)) => self.error = Some(error),
+                Some(Err(error)) => {
+                    self.error = Some(error);
+                    self.request_trace();
+                }
                 None => {}
             },
             Message::Nee(enable_nee) => self.set_config(RenderConfig {
@@ -409,6 +469,49 @@ impl AppState {
                 }
             }
             Message::CanvasGesture(gesture) => self.apply_gesture(gesture),
+            Message::GlassGesture(gesture) => {
+                if move_camera(&mut self.glass_camera, gesture) {
+                    self.glass_matched = false;
+                }
+            }
+            Message::MatchRenderCamera => {
+                self.glass_camera = CameraController::new(self.camera.camera());
+                self.glass_matched = true;
+            }
+            Message::InspectPixel { pixel, generation } => {
+                if let Some(frame) = self.current_frame()
+                    && frame.generation == generation
+                    && pixel[0] < frame.width
+                    && pixel[1] < frame.height
+                {
+                    self.pixel_inspector.pixel = Some(pixel);
+                    self.pixel_inspector.sample = 0;
+                    self.pixel_inspector.bounce = None;
+                    self.inspector_tab = InspectorTab::PathInspector;
+                    self.request_trace();
+                }
+            }
+            Message::InspectSpp(spp) => {
+                let spp = spp.clamp(*INSPECT_SPP.start(), *INSPECT_SPP.end());
+                if spp != self.pixel_inspector.spp {
+                    self.pixel_inspector.spp = spp;
+                    self.request_trace();
+                }
+            }
+            Message::TraceUpdate(update) => self.apply_trace(update),
+            Message::SelectSample(sample) => {
+                self.pixel_inspector.sample = sample;
+                self.pixel_inspector.bounce = None;
+                self.pixel_inspector.rebuild(self.glass_scene.scale);
+            }
+            Message::SelectBounce(bounce) => {
+                self.pixel_inspector.bounce = bounce;
+                self.pixel_inspector.rebuild(self.glass_scene.scale);
+            }
+            Message::AllPaths(all) => {
+                self.pixel_inspector.all_paths = all;
+                self.pixel_inspector.rebuild(self.glass_scene.scale);
+            }
         }
         None
     }
@@ -433,6 +536,9 @@ impl AppState {
         self.camera = CameraController::new(source.camera);
         self.camera
             .sync_resolution(self.settings.config.width, self.settings.config.height);
+        self.glass_scene = Arc::new(SceneLines::build(&source));
+        self.glass_camera = CameraController::new(self.camera.camera());
+        self.glass_matched = false;
         self.source = source;
         self.transform.fit();
         self.compiler.replace_scene(prepared);
@@ -455,6 +561,7 @@ impl AppState {
     fn invalidate_materials(&mut self) {
         self.document_revision += 1;
         self.compiler.invalidate();
+        self.request_trace();
         self.sync_worker_pause();
         self.refresh_diagnostics(false);
     }
@@ -563,7 +670,96 @@ impl AppState {
         }
     }
 
+    pub(crate) fn light_label(&self, index: usize) -> &'static str {
+        match self.source.lights.get(index) {
+            Some(physalis_scene::Light::TriangleArea(_)) => "Area light",
+            Some(physalis_scene::Light::Point(_)) => "Point light",
+            Some(physalis_scene::Light::Directional(_)) => "Directional light",
+            None => "Light",
+        }
+    }
+
+    pub(crate) fn glass_view(&self, overlay: bool) -> Option<GlassView> {
+        if overlay && self.current_frame().is_none() {
+            return None;
+        }
+        Some(GlassView {
+            camera: if overlay {
+                self.camera.camera()
+            } else {
+                self.glass_camera.camera()
+            },
+            scene: Arc::clone(&self.glass_scene),
+            paths: Arc::clone(&self.pixel_inspector.lines),
+            match_aspect: overlay || self.glass_matched,
+        })
+    }
+
+    fn request_trace(&mut self) {
+        let inspector = &mut self.pixel_inspector;
+        let config = self.settings.config;
+        inspector.revision += 1;
+        inspector.trace = None;
+        inspector.status = None;
+        inspector.rebuild(self.glass_scene.scale);
+        inspector.pixel = inspector
+            .pixel
+            .filter(|&[x, y]| x < config.width && y < config.height);
+        let request = inspector.pixel.and_then(|pixel| {
+            inspector.status = Some("Preparing scene…".into());
+            if self.compiler.pending {
+                return None;
+            }
+            let Some(prepared) = &self.compiler.prepared else {
+                inspector.status = Some(
+                    self.error
+                        .clone()
+                        .unwrap_or_else(|| "Scene unavailable.".into()),
+                );
+                return None;
+            };
+            inspector.status = Some(match &inspector.worker {
+                Ok(_) => "Tracing pixel…".into(),
+                Err(error) => error.clone(),
+            });
+            Some(TraceRequest {
+                id: inspector.revision,
+                scene: Arc::clone(&prepared.scene),
+                camera: self.camera.camera(),
+                config,
+                pixel,
+                spp: inspector.spp,
+            })
+        });
+        if let Ok(worker) = &inspector.worker {
+            worker.request(request);
+        }
+    }
+
+    fn apply_trace(&mut self, update: TraceUpdate) {
+        let inspector = &mut self.pixel_inspector;
+        if update.id != inspector.revision {
+            return;
+        }
+        match update.result {
+            Ok(trace) => {
+                inspector.sample = inspector.sample.min(trace.samples.len().saturating_sub(1));
+                inspector.bounce = inspector.bounce.filter(|&bounce| {
+                    trace
+                        .samples
+                        .get(inspector.sample)
+                        .is_some_and(|sample| bounce < sample.hits.len())
+                });
+                inspector.trace = Some(trace);
+                inspector.status = None;
+                inspector.rebuild(self.glass_scene.scale);
+            }
+            Err(error) => inspector.status = Some(error.to_string()),
+        }
+    }
+
     fn request_render(&mut self) {
+        self.request_trace();
         if !self.compiler.pending
             && let Some(worker) = &self.worker
             && let Some(prepared) = &self.compiler.prepared
@@ -642,9 +838,7 @@ impl AppState {
                 self.transform.zoom_at(stops, at, size);
                 false
             }
-            Gesture::Orbit(delta) => self.camera.orbit(-delta.x * 0.008, delta.y * 0.008),
-            Gesture::CameraPan(delta) => self.camera.pan(delta.x, delta.y),
-            Gesture::Dolly(stops) => self.camera.dolly(stops),
+            gesture => move_camera(&mut self.camera, gesture),
         };
         if camera_changed {
             self.document_revision += 1;
@@ -652,6 +846,15 @@ impl AppState {
         }
     }
 }
+fn move_camera(camera: &mut CameraController, gesture: Gesture) -> bool {
+    match gesture {
+        Gesture::Orbit(delta) => camera.orbit(-delta.x * 0.008, delta.y * 0.008),
+        Gesture::CameraPan(delta) => camera.pan(delta.x, delta.y),
+        Gesture::Dolly(stops) => camera.dolly(stops),
+        Gesture::ImagePan(_) | Gesture::ImageZoom { .. } => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,6 +924,192 @@ mod tests {
 
         assert!(Arc::ptr_eq(state.frame.as_ref().unwrap(), &current));
         assert_eq!(state.status(), current_status);
+    }
+
+    #[test]
+    fn paused_orbit_retraces_selection_and_rejects_stale_preview_input() {
+        assert_stale_preview_is_inert(|state| {
+            state.reduce(Message::CanvasGesture(Gesture::Orbit(iced::Vector::new(
+                32.0, 8.0,
+            ))));
+        });
+    }
+
+    #[test]
+    fn scene_switch_retraces_selection_and_rejects_stale_preview_input() {
+        assert_stale_preview_is_inert(|state| {
+            install_preset(state, presets::Preset::FurnaceDiffuse);
+        });
+    }
+
+    fn install_preset(state: &mut AppState, preset: presets::Preset) {
+        let scene = presets::scene(preset, state.camera.camera().aspect_ratio).unwrap();
+        let prepared = Prepared::compile(&scene, scene.materials.clone(), true, None).unwrap();
+        state.install_scene(Arc::new(scene), None, Some(prepared));
+    }
+
+    fn assert_stale_preview_is_inert(change: impl FnOnce(&mut AppState)) {
+        let mut state = AppState::initial();
+        state.worker = Some(RenderWorker::spawn_empty().unwrap());
+        state.set_paused(true);
+        install_preset(&mut state, presets::Preset::MaterialBall);
+        let trace_worker = TraceWorker::spawn().unwrap();
+        let mut updates = trace_worker.updates();
+        state.pixel_inspector.worker = Ok(trace_worker);
+        let config = state.settings.config;
+        let preview = Arc::new(FrameSnapshot {
+            generation: state.generation,
+            version: 1,
+            width: config.width,
+            height: config.height,
+            spp: 1,
+            samples_per_second: 0.0,
+            rgba: Vec::new(),
+        });
+        state.reduce(Message::FrameUpdate(RenderUpdate::Frame(Arc::clone(
+            &preview,
+        ))));
+        let pixel = [config.width / 2, config.height / 2];
+        state.reduce(Message::InspectPixel {
+            pixel,
+            generation: preview.generation,
+        });
+        assert_eq!(state.pixel_marker(), Some(pixel));
+        let first_trace = state.pixel_inspector.revision;
+
+        change(&mut state);
+        assert!(Arc::ptr_eq(state.frame.as_ref().unwrap(), &preview));
+        assert!(state.current_frame().is_none());
+        assert!(state.pixel_marker().is_none());
+        let retrace = state.pixel_inspector.revision;
+        assert!(retrace > first_trace);
+        state.reduce(Message::InspectPixel {
+            pixel: [0, 0],
+            generation: preview.generation,
+        });
+        assert_eq!(state.pixel_inspector.pixel, Some(pixel));
+        assert_eq!(state.pixel_inspector.revision, retrace);
+
+        let update = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    updates.wait_for(|update| update.as_ref().is_some_and(|u| u.id == retrace)),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .clone()
+                .unwrap()
+            });
+        state.reduce(Message::TraceUpdate(update));
+        let trace = state.pixel_inspector.trace.as_ref().unwrap();
+        assert_eq!([trace.x, trace.y], pixel);
+        assert!(state.pixel_marker().is_none());
+
+        let current = FrameSnapshot {
+            generation: state.generation,
+            version: 2,
+            width: preview.width,
+            height: preview.height,
+            spp: preview.spp,
+            samples_per_second: preview.samples_per_second,
+            rgba: Vec::new(),
+        };
+        state.reduce(Message::FrameUpdate(RenderUpdate::Frame(Arc::new(current))));
+        assert_eq!(state.pixel_marker(), Some(pixel));
+        state.reduce(Message::InspectPixel {
+            pixel: [0, 0],
+            generation: preview.generation,
+        });
+        assert_eq!(state.pixel_marker(), Some(pixel));
+        state.reduce(Message::InspectPixel {
+            pixel: [0, 0],
+            generation: state.generation,
+        });
+        assert_eq!(state.pixel_marker(), Some([0, 0]));
+    }
+
+    #[test]
+    fn pixel_inspector_rejects_stale_results_and_retraces_after_edits() {
+        let mut state = AppState::initial();
+        let scene = presets::scene(presets::Preset::MaterialBall, 1.5).unwrap();
+        let prepared = Prepared::compile(&scene, scene.materials.clone(), true, None).unwrap();
+        state.install_scene(Arc::new(scene), None, Some(prepared));
+        let config = state.settings.config;
+        state.frame = Some(Arc::new(FrameSnapshot {
+            generation: state.generation,
+            version: 1,
+            width: config.width,
+            height: config.height,
+            spp: 1,
+            samples_per_second: 0.0,
+            rgba: Vec::new(),
+        }));
+        state.reduce(Message::InspectPixel {
+            pixel: [42, 43],
+            generation: state.generation,
+        });
+        let first = state.pixel_inspector.revision;
+        let update = |id, [x, y]: [u32; 2]| {
+            Message::TraceUpdate(TraceUpdate {
+                id,
+                result: Ok(Arc::new(PixelTrace {
+                    x,
+                    y,
+                    radiance: physalis_math::Rgb::ZERO,
+                    samples: Vec::new(),
+                })),
+            })
+        };
+        state.reduce(Message::InspectPixel {
+            pixel: [12, 13],
+            generation: state.generation,
+        });
+        state.reduce(update(first, [42, 43]));
+        assert!(state.pixel_inspector.trace.is_none());
+        let second = state.pixel_inspector.revision;
+        state.reduce(update(second, [12, 13]));
+        assert_eq!(state.pixel_inspector.trace.as_ref().unwrap().x, 12);
+        assert_eq!(state.inspector_tab, InspectorTab::PathInspector);
+
+        state.reduce(Message::Nee(!config.enable_nee));
+        assert!(state.pixel_inspector.revision > second);
+        assert!(state.pixel_inspector.trace.is_none());
+        assert_eq!(state.pixel_inspector.pixel, Some([12, 13]));
+        let third = state.pixel_inspector.revision;
+        state.invalidate_materials();
+        state.reduce(update(third, [12, 13]));
+        assert!(state.pixel_inspector.trace.is_none());
+        assert_eq!(
+            state.pixel_inspector.status.as_deref(),
+            Some("Preparing scene…")
+        );
+        state.reduce(Message::InspectSpp(200));
+        assert_eq!(state.pixel_inspector.spp, 64);
+        state.set_config(RenderConfig {
+            width: 10,
+            ..config
+        });
+        assert!(state.pixel_inspector.pixel.is_none());
+    }
+
+    #[test]
+    fn glass_camera_is_independent_and_can_match_the_render_camera() {
+        let mut state = AppState::initial();
+        let camera = state.camera.camera();
+        let revision = state.pixel_inspector.revision;
+        state.reduce(Message::GlassGesture(Gesture::Dolly(1.0)));
+        assert_ne!(state.glass_view(false).unwrap().camera, camera);
+        assert_eq!(state.camera.camera(), camera);
+        assert_eq!(state.pixel_inspector.revision, revision);
+        state.reduce(Message::MatchRenderCamera);
+        let glass = state.glass_view(false).unwrap();
+        assert_eq!(glass.camera, camera);
+        assert!(glass.match_aspect);
     }
 
     #[test]

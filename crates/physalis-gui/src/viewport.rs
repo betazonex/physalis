@@ -41,6 +41,28 @@ impl ViewportTransform {
         self.zoom = zoom;
     }
 
+    pub(crate) fn pixel_at(
+        self,
+        bounds: Rectangle,
+        scale: f32,
+        at: Point,
+        raster: [u32; 2],
+    ) -> Option<[u32; 2]> {
+        let [width, height] = raster;
+        if width == 0 || height == 0 || !Rectangle::with_size(bounds.size()).contains(at) {
+            return None;
+        }
+        let rect = self.image_rect(bounds, scale, Size::new(width as f32, height as f32));
+        let x = (at.x * scale - rect.x) / rect.width;
+        let y = (at.y * scale - rect.y) / rect.height;
+        ((0.0..1.0).contains(&x) && (0.0..1.0).contains(&y)).then(|| {
+            [
+                ((x * width as f32) as u32).min(width - 1),
+                ((y * height as f32) as u32).min(height - 1),
+            ]
+        })
+    }
+
     /// Returns image placement relative to the shader's physical-pixel viewport.
     pub(crate) fn image_rect(self, bounds: Rectangle, scale_factor: f32, image: Size) -> Rectangle {
         let viewport = bounds.size() * scale_factor;
@@ -92,6 +114,37 @@ mod tests {
         }
         transform.fit();
         assert_eq!(transform.image_rect(BOUNDS, 2.0, IMAGE), fit);
+    }
+
+    #[test]
+    fn pixel_hit_testing_matches_fit_letterboxes_and_hidpi() {
+        for scale in [1.0, 1.25, 2.0] {
+            let t = ViewportTransform::default();
+            let at = |x, y| t.pixel_at(BOUNDS, scale, Point::new(x, y), [200, 100]);
+            assert_eq!(at(0.0, 50.0), Some([0, 0]));
+            assert_eq!(at(13.0, 65.0), Some([6, 7]));
+            assert_eq!(at(399.9, 249.9), Some([199, 99]));
+            assert_eq!(at(0.0, 49.9), None);
+            assert_eq!(at(0.0, 250.0), None);
+            assert_eq!(at(400.0, 70.0), None);
+        }
+    }
+
+    #[test]
+    fn pixel_hit_testing_respects_zoom_pan_and_one_to_one_snapping() {
+        let mut t = ViewportTransform::default();
+        t.one_to_one();
+        let scale = 1.25;
+        let rect = t.image_rect(BOUNDS, scale, IMAGE);
+        let at = Point::new((rect.x + 2.5) / scale, (rect.y + 3.5) / scale);
+        assert_eq!(t.pixel_at(BOUNDS, scale, at, [200, 100]), Some([2, 3]));
+        t.zoom_at(2.0, at, BOUNDS.size());
+        t.pan(Vector::new(5.0, 4.0));
+        assert_eq!(
+            t.pixel_at(BOUNDS, scale, at + Vector::new(5.0, 4.0), [200, 100]),
+            Some([2, 3])
+        );
+        assert_eq!(t.pixel_at(BOUNDS, scale, at, [0, 100]), None);
     }
 
     #[test]
