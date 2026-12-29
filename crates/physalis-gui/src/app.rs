@@ -271,7 +271,7 @@ fn comparison_controls(state: &AppState, overlay: bool) -> Element<'_, Message> 
             panel = panel.push(
                 row![
                     shortcut_hint("A"),
-                    slider(WIPE_RANGE, comparison.wipe(), Message::WipePosition).step(0.01),
+                    slider(WIPE_RANGE, comparison.wipe(), Message::WipePosition).step(0.01_f32),
                     shortcut_hint("B"),
                     shortcut_hint("Drag divider"),
                     text(format!("{:.0}%", comparison.wipe() * 100.0))
@@ -287,7 +287,7 @@ fn comparison_controls(state: &AppState, overlay: bool) -> Element<'_, Message> 
             panel = panel.push(
                 row![
                     shortcut_hint("|A − B| gain"),
-                    slider(GAIN_RANGE, comparison.gain(), Message::DifferenceGain).step(0.25),
+                    slider(GAIN_RANGE, comparison.gain(), Message::DifferenceGain).step(0.25_f32),
                     text(format!("{:.2}×", comparison.gain()))
                         .font(fonts::MONO)
                         .size(12)
