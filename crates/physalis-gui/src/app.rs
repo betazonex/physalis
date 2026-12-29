@@ -1,12 +1,17 @@
 use iced::widget::{
-    Row, button, column, container, pick_list, row, scrollable, shader, slider, space, text,
-    text_input, toggler,
+    Row, button, canvas, checkbox, column, container, pick_list, row, scrollable, shader, slider,
+    space, text, text_input, toggler,
 };
 use iced::{Border, Color, Element, Fill, Theme, alignment};
 
 use physalis_bsdf::OpenPbrParams;
 use physalis_render::SamplerKind;
 
+use crate::diagnostics_plots::{
+    Curve, FURNACE_LEGEND, FurnacePlot, INCIDENT, PolarPlot, furnace_verdict, tick_text,
+    visible_events,
+};
+use crate::diagnostics_worker::{PREVIEW_SPP, Stage, TOLERANCE};
 use crate::file_io::FileAction;
 use crate::fonts;
 use crate::material::{Parameter, QuickPreset};
@@ -84,6 +89,11 @@ fn view(state: &AppState) -> Element<'_, Message> {
         .spacing(8)
         .padding(8)
         .height(Fill);
+    let workspace = if state.inspector_tab == InspectorTab::Diagnostics {
+        workspace.push(diagnostics_panel(state))
+    } else {
+        workspace
+    };
     let status = container(
         row![
             text(state.status())
@@ -230,10 +240,14 @@ fn inspector(state: &AppState) -> Element<'_, Message> {
     let panel = match state.inspector_tab {
         InspectorTab::Material => material_panel(state),
         InspectorTab::Render => settings_panel(state),
-        InspectorTab::Diagnostics => text("Lobe plots and White Furnace results will appear here.")
-            .size(14)
-            .color(MUTED)
-            .into(),
+        InspectorTab::Diagnostics => column![
+            toggler(state.settings.multiscatter)
+                .label("Multiscatter")
+                .on_toggle(Message::Multiscatter),
+            material_panel(state),
+        ]
+        .spacing(10)
+        .into(),
         InspectorTab::PathInspector => text("Recorded pixel paths will appear here.")
             .size(14)
             .color(MUTED)
@@ -245,6 +259,157 @@ fn inspector(state: &AppState) -> Element<'_, Message> {
         .height(Fill)
         .style(|_| surface(CHROME))
         .into()
+}
+
+fn diagnostics_panel(state: &AppState) -> Element<'_, Message> {
+    let options = state.polar_options;
+    let filter = |curve: Curve| {
+        checkbox(options.visible(curve))
+            .label(curve.label())
+            .text_size(12)
+            .size(15)
+            .style(move |theme, status| {
+                let mut style = checkbox::primary(theme, status);
+                style.text_color = Some(curve.color());
+                style
+            })
+            .on_toggle(move |visible| Message::LobeVisible(curve, visible))
+    };
+    let mut polar = column![
+        text("Polar BRDF cross-section")
+            .size(16)
+            .font(fonts::UI_MEDIUM),
+        row![
+            slider(0.0..=180.0, options.theta_degrees, Message::IncidentAngle).step(1.0_f32),
+            text(format!("θᵢ {:>3.0}°", options.theta_degrees))
+                .font(fonts::MONO)
+                .size(12)
+                .width(68),
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center),
+        row![
+            checkbox(options.weighted)
+                .label("Cosine weighted")
+                .text_size(12)
+                .on_toggle(Message::CosineWeighted),
+            checkbox(options.logarithmic)
+                .label("Log radius")
+                .text_size(12)
+                .on_toggle(Message::LogRadialScale),
+        ]
+        .spacing(12),
+        canvas(PolarPlot {
+            cache: &state.polar_cache,
+            options,
+            data: state.polar.as_deref(),
+        })
+        .width(Fill)
+        .height(236),
+        row![
+            text("→ Incident ωᵢ").size(11).color(INCIDENT),
+            text(if options.weighted {
+                "Luminance × |cos θₒ| · sr⁻¹"
+            } else {
+                "BSDF luminance · sr⁻¹"
+            })
+            .size(11)
+            .color(MUTED),
+        ]
+        .spacing(12),
+        row![
+            filter(Curve::Total),
+            filter(Curve::ALL[0]),
+            filter(Curve::ALL[2])
+        ]
+        .spacing(8),
+        row![filter(Curve::ALL[1]), filter(Curve::ALL[3])].spacing(8),
+    ]
+    .spacing(6);
+    if let Some(data) = &state.polar {
+        if data.slice.is_none() {
+            polar = polar.push(
+                text("Cross-section undefined at exact grazing.")
+                    .size(12)
+                    .color(MUTED),
+            );
+        }
+        for event in visible_events(data, options) {
+            let [r, g, b] = event
+                .weight
+                .to_array()
+                .map(|weight| tick_text(f64::from(weight)));
+            let curve = Curve::Lobe(event.lobe);
+            polar = polar.push(
+                text(format!("δ {} [{r}, {g}, {b}]", curve.label()))
+                    .font(fonts::MONO)
+                    .size(11)
+                    .color(curve.color()),
+            );
+        }
+    } else {
+        polar = polar.push(text(state.diagnostics_status()).size(12).color(MUTED));
+    }
+
+    let mut legend = Row::new().spacing(12);
+    for (label, color) in FURNACE_LEGEND {
+        legend = legend.push(text(label).size(12).color(color));
+    }
+    let mut furnace = column![
+        text("White Furnace").size(16).font(fonts::UI_MEDIUM),
+        text("Directional albedo ±1σ vs incident angle θᵢ")
+            .size(12)
+            .color(MUTED),
+        canvas(FurnacePlot {
+            cache: &state.furnace_cache,
+            data: state.furnace.as_deref(),
+        })
+        .width(Fill)
+        .height(157),
+        legend,
+    ]
+    .spacing(6);
+    if let Some(data) = &state.furnace {
+        let stage = match data.stage {
+            Stage::Preview => format!("Preview · {PREVIEW_SPP} SPP · Refining…"),
+            Stage::Refined => format!("Refined · {} SPP", physalis_bsdf::diagnostics::FURNACE_SPP),
+        };
+        let passed = furnace_verdict(data);
+        let (verdict, color) = if passed {
+            ("PASS", ACCENT)
+        } else {
+            ("FAIL", Color::from_rgb8(255, 143, 150))
+        };
+        furnace = furnace
+            .push(text(stage).size(12).color(MUTED))
+            .push(
+                row![
+                    container(text(verdict).font(fonts::MONO).size(12).color(color))
+                        .padding([3, 6])
+                        .style(|_| surface(CHROME)),
+                    text(format!("Max excess {:.6}", data.sweep.report.max_excess))
+                        .font(fonts::MONO)
+                        .size(12),
+                ]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+            )
+            .push(
+                text(format!("Both sides · tolerance {TOLERANCE:.2}"))
+                    .size(11)
+                    .color(MUTED),
+            );
+    } else {
+        furnace = furnace.push(text(state.diagnostics_status()).size(12).color(MUTED));
+    }
+
+    container(scrollable(
+        column![polar, furnace].spacing(16).padding([8, 10]),
+    ))
+    .width(332)
+    .height(Fill)
+    .style(|_| surface(VIEWPORT))
+    .into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -102,6 +102,12 @@ impl CompiledScene {
         Self::new(scene.clone())
     }
 
+    /// Returns the compiled BSDF used by the integrator for a material index.
+    #[must_use]
+    pub fn material_bsdf(&self, index: usize) -> Option<&Arc<OpenPbrBsdf>> {
+        self.materials.get(index)
+    }
+
     /// Replaces one material using the default BSDF options.
     ///
     /// # Errors

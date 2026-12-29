@@ -74,6 +74,10 @@ impl Ggx {
         }
     }
 
+    pub fn alpha(self) -> f32 {
+        self.alpha
+    }
+
     pub fn density(self, h: Vec3) -> f32 {
         let alpha_hz = self.alpha * h.z;
         let denominator = h.x * h.x + h.y * h.y + alpha_hz * alpha_hz;

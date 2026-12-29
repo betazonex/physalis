@@ -1,7 +1,7 @@
 use std::f32::consts::PI;
 use std::fmt;
 
-use physalis_math::{Rgb, Vec3};
+use physalis_math::{DVec3, Rgb, Vec3};
 
 use crate::OpenPbrParams;
 use crate::energy::{
@@ -641,6 +641,48 @@ impl OpenPbrBsdf {
             conductor_fresnel(self.metal, self.specular, cosine) * self.metal_weight,
             self.dielectric_tint(side) * (self.reflection_weight * reflectance),
         ]
+    }
+
+    pub(crate) fn polar_specular_directions(&self, incident: Vec3, mut visit: impl FnMut(Vec3)) {
+        if self.smooth {
+            return;
+        }
+        let side = Side::new(incident);
+        let incident = side.orient(incident).as_dvec3().normalize();
+        let eta = side.eta(self.ior);
+        let reflection = self.conductor_energy.is_some() || self.dielectric_energy.is_some();
+        let transmission = self.transmission != Rgb::ZERO && self.dielectric_energy.is_some();
+        // A GGX peak has width proportional to alpha in half-vector space.
+        // Mapping these tilts through Snell's law adapts the outgoing spacing
+        // to the IOR and to the changing width near the critical angle.
+        let offsets = [
+            0.125, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 8.0, 16.0, 32.0, 64.0,
+        ];
+        for offset in std::iter::once(0.0).chain(offsets.into_iter().flat_map(|x| [x, -x])) {
+            let half = DVec3::new(offset * f64::from(self.ggx.alpha()), 0.0, 1.0).normalize();
+            let cosine = incident.dot(half).clamp(0.0, 1.0);
+            if cosine <= 0.0 {
+                continue;
+            }
+            let reflected = 2.0 * cosine * half - incident;
+            if reflection && reflected.z >= 1e-7 {
+                visit(side.orient(reflected.as_vec3()));
+            }
+            if transmission {
+                // Project onto the in-plane tangent directly. Recovering sine
+                // from 1 - cosine² loses small tilts that low IORs amplify.
+                let tangent = DVec3::new(half.z, 0.0, -half.x);
+                let sin_t = -incident.dot(tangent) / eta;
+                let sin_t_squared = sin_t * sin_t;
+                if sin_t_squared < 1.0 {
+                    let cos_t = (1.0 - sin_t_squared).sqrt();
+                    let refracted = sin_t * tangent - cos_t * half;
+                    if refracted.z <= -1e-7 {
+                        visit(side.orient(refracted.as_vec3()));
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn ideal_events(&self, wo: Vec3) -> Vec<crate::diagnostics::DeltaEvent> {

@@ -29,6 +29,132 @@ fn finish_compile(state: &mut AppState) {
     state.reduce(Message::Compiled(job.revision, job.run()));
 }
 
+fn assert_diagnostics_uses_render_material(state: &AppState) -> Arc<OpenPbrBsdf> {
+    let target = state.diagnostics_target.as_ref().unwrap();
+    let scene = &state.compiler.prepared.as_ref().unwrap().scene;
+    assert!(Arc::ptr_eq(
+        target,
+        scene.material_bsdf(state.active_material.unwrap()).unwrap()
+    ));
+    Arc::clone(target)
+}
+
+#[test]
+fn diagnostics_retarget_compiled_materials_and_reject_stale_updates() {
+    let mut state = paused_state();
+    state.diagnostics_worker = Some(DiagnosticsWorker::spawn().unwrap());
+    state.refresh_diagnostics(true);
+    let first = assert_diagnostics_uses_render_material(&state);
+    let startup = state.diagnostics_generation;
+    state.reduce(Message::SelectMaterial(1));
+    let selected = assert_diagnostics_uses_render_material(&state);
+    assert!(!Arc::ptr_eq(&first, &selected));
+    let selected_generation = state.diagnostics_generation;
+    assert!(selected_generation > startup);
+    state.reduce(Message::SelectMaterial(1));
+    state.reduce(Message::SelectMaterial(100));
+    assert_eq!(state.diagnostics_generation, selected_generation);
+
+    let polar = Arc::new(PolarData {
+        theta_degrees: 30.0,
+        slice: None,
+        events: vec![],
+    });
+    let update = DiagnosticsUpdate {
+        generation: selected_generation,
+        polar: Arc::clone(&polar),
+        furnace: None,
+    };
+    state.reduce(Message::DiagnosticsUpdate(update.clone()));
+    assert!(Arc::ptr_eq(state.polar.as_ref().unwrap(), &polar));
+
+    state.reduce(Message::CosineWeighted(true));
+    state.reduce(Message::LogRadialScale(true));
+    state.reduce(Message::LobeVisible(Curve::Total, false));
+    assert!(state.polar_options.weighted && state.polar_options.logarithmic);
+    assert!(!state.polar_options.visible(Curve::Total));
+    assert_eq!(state.diagnostics_generation, selected_generation);
+    state.reduce(Message::IncidentAngle(f32::NAN));
+    assert_eq!(state.polar_options.theta_degrees, 30.0);
+    state.reduce(Message::IncidentAngle(500.0));
+    assert_eq!(state.polar_options.theta_degrees, 180.0);
+    assert!(state.diagnostics_generation > selected_generation);
+    state.reduce(Message::DiagnosticsUpdate(update.clone()));
+    assert!(state.polar.is_none());
+    assert!(Arc::ptr_eq(
+        &selected,
+        &assert_diagnostics_uses_render_material(&state)
+    ));
+
+    state.reduce(Message::EditMaterial(Parameter::SpecularRoughness, 0.73));
+    state.reduce(Message::DiagnosticsUpdate(update.clone()));
+    assert!(state.diagnostics_target.is_none() && state.polar.is_none());
+    finish_compile(&mut state);
+    let edited = assert_diagnostics_uses_render_material(&state);
+    assert!(!Arc::ptr_eq(&selected, &edited));
+    assert!(Arc::ptr_eq(
+        &first,
+        state
+            .compiler
+            .prepared
+            .as_ref()
+            .unwrap()
+            .scene
+            .material_bsdf(0)
+            .unwrap(),
+    ));
+
+    state.reduce(Message::MaterialPreset(QuickPreset::ClearGlass));
+    finish_compile(&mut state);
+    let glass = assert_diagnostics_uses_render_material(&state);
+    assert!(!Arc::ptr_eq(&edited, &glass));
+    state.reduce(Message::ResetMaterial);
+    finish_compile(&mut state);
+    let reset = assert_diagnostics_uses_render_material(&state);
+    assert!(!Arc::ptr_eq(&glass, &reset));
+
+    state.reduce(Message::Multiscatter(false));
+    assert!(state.diagnostics_target.is_none());
+    finish_compile(&mut state);
+    let single = assert_diagnostics_uses_render_material(&state);
+    assert!(!Arc::ptr_eq(&reset, &single));
+
+    state.reduce(Message::SelectPreset(ScenePreset(
+        presets::Preset::FurnaceConductor,
+    )));
+    assert!(state.polar.is_none() && state.furnace.is_none());
+    assert!(state.diagnostics_target.is_none());
+    finish_compile(&mut state);
+    let conductor = assert_diagnostics_uses_render_material(&state);
+    assert_eq!(state.active_material, Some(0));
+    assert!(!Arc::ptr_eq(&single, &conductor));
+    state.reduce(Message::DiagnosticsUpdate(update));
+    assert!(state.polar.is_none());
+
+    let mut updates = state.diagnostics_worker.as_ref().unwrap().updates();
+    let mut refined_at_current_generation = |state: &mut AppState| {
+        let update = crate::diagnostics_worker::tests::next(
+            &mut updates,
+            state.diagnostics_generation,
+            crate::diagnostics_worker::Stage::Refined,
+        );
+        state.reduce(Message::DiagnosticsUpdate(update));
+        state.furnace.as_ref().unwrap().sweep.report.samples[0]
+    };
+    let single_scatter = refined_at_current_generation(&mut state);
+    state.reduce(Message::Multiscatter(true));
+    finish_compile(&mut state);
+    let compensated = refined_at_current_generation(&mut state);
+    assert_eq!(
+        single_scatter.sample_count,
+        physalis_bsdf::diagnostics::FURNACE_SPP
+    );
+    assert_eq!(compensated.sample_count, single_scatter.sample_count);
+    assert!(
+        compensated.directional_albedo.luminance() > single_scatter.directional_albedo.luminance()
+    );
+}
+
 #[test]
 fn all_openpbr_controls_are_validated_and_reset_only_the_active_material() {
     let mut state = paused_state();
@@ -372,8 +498,13 @@ fn edited_scene_and_render_settings_round_trip_and_open_errors_preserve_the_scen
     );
 
     let mut loaded = paused_state();
+    let old_material = assert_diagnostics_uses_render_material(&loaded);
     let generation = loaded.generation;
     assert!(file(&mut loaded, FileAction::Open, Some(path)).starts_with("Opened"));
+    assert!(!Arc::ptr_eq(
+        &old_material,
+        &assert_diagnostics_uses_render_material(&loaded)
+    ));
     assert!(loaded.generation > generation);
     assert_eq!(*loaded.source, native);
     assert_eq!(loaded.camera.camera(), original.camera.camera());
@@ -427,6 +558,7 @@ fn legacy_scene_loads_and_a_late_open_cannot_clobber_a_new_preset() {
     assert!(!state.compiler.pending);
     assert!(state.materials.is_empty());
     assert_eq!(state.active_material, None);
+    assert!(state.diagnostics_target.is_none());
     assert_eq!(state.settings, Settings::default());
 }
 

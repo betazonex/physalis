@@ -70,6 +70,15 @@ advance the desired revision so the next job uses the most recent parameters.
 The progressive render worker receives a prepared scene and keeps its frame
 generations ordered across scene changes.
 
+The Diagnostics tab keeps the material controls beside the render and two
+cached Canvas plots. The diagnostics worker uses the same compiled BSDF as the
+renderer. It coalesces requests by generation and cancels obsolete furnace
+sweeps between trials. The Polar BRDF plot displays continuous lobe luminance
+and ideal scattering events in the plane of incidence. The White Furnace plot
+shows exterior RGB and luminance with measured standard errors. Its badge uses
+the full two-sided CLI sweep at 8192 trials per angle and seed 0 after a 256-trial
+preview. The badge applies the 0.01 tolerance from the documented CLI example.
+
 The Linux backend uses X11 (or XWayland) and loads the desktop libraries at
 runtime. Its Rust `x11-dl` dependency probes for optional library paths through
 the Rust `pkg-config` crate. Ubuntu CI disables the `pkg-config`, C, and C++

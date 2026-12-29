@@ -3,14 +3,16 @@ use std::{fs::File, io::BufReader, path::PathBuf};
 use clap::Args;
 use physalis_bsdf::{
     OpenPbrBsdf, OpenPbrParams,
-    diagnostics::{FurnaceReport, white_furnace},
+    diagnostics::{
+        FURNACE_ANGLES_DEGREES as BOTH_SIDES, FURNACE_SEED, FURNACE_SPP, FurnaceReport,
+        white_furnace,
+    },
 };
 use physalis_scene::presets::Preset;
 use serde_json::{Value, json};
 
 use crate::{CliResult, nonnegative, preset_parser, write_json};
 
-const BOTH_SIDES: [f32; 8] = [0.0, 30.0, 60.0, 80.0, 100.0, 120.0, 150.0, 180.0];
 const EXTERIOR: &[f32] = &[0.0, 30.0, 60.0, 80.0];
 
 #[derive(Args)]
@@ -25,10 +27,10 @@ pub(crate) struct Furnace {
     #[arg(long)]
     sweep: bool,
     /// Monte Carlo trials per angle.
-    #[arg(long, alias = "samples", default_value_t = 8192, value_parser = clap::value_parser!(u32).range(2..))]
+    #[arg(long, alias = "samples", default_value_t = FURNACE_SPP, value_parser = clap::value_parser!(u32).range(2..))]
     spp: u32,
     /// Sampling seed.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = FURNACE_SEED)]
     seed: u64,
     /// Fail if any measured channel exceeds unit albedo by more than this amount.
     #[arg(long, value_parser = nonnegative)]

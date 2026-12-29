@@ -1,13 +1,15 @@
 use std::fmt;
 use std::sync::Arc;
 
-use iced::{Subscription, Task};
-use physalis_bsdf::OpenPbrParams;
+use iced::{Subscription, Task, widget::canvas};
+use physalis_bsdf::{OpenPbrBsdf, OpenPbrParams};
 use physalis_gui::render_worker::{FrameSnapshot, RenderUpdate, RenderWorker};
 use physalis_render::{RenderConfig, SamplerKind};
 use physalis_scene::{Camera, Scene, presets};
 
 use crate::camera_controller::CameraController;
+use crate::diagnostics_plots::{Curve, PolarOptions};
+use crate::diagnostics_worker::{DiagnosticsUpdate, DiagnosticsWorker, FurnaceData, PolarData};
 use crate::file_io::{FileAction, FileDialog, FileJob, FileOutcome};
 use crate::material::{Compiler, Parameter, Prepared, QuickPreset};
 use crate::render_canvas::{EXPOSURE_RANGE, Gesture, InteractionMode};
@@ -98,6 +100,11 @@ pub(crate) enum Message {
     SplitViewToggled(bool),
     InspectorTabSelected(InspectorTab),
     FrameUpdate(RenderUpdate),
+    DiagnosticsUpdate(DiagnosticsUpdate),
+    IncidentAngle(f32),
+    CosineWeighted(bool),
+    LogRadialScale(bool),
+    LobeVisible(Curve, bool),
     Exposure(f32),
     SelectPreset(ScenePreset),
     SelectMaterial(usize),
@@ -137,10 +144,19 @@ pub(crate) struct AppState {
     pub(crate) active_material: Option<usize>,
     pub(crate) file_status: Option<String>,
     pub(crate) settings_error: Option<String>,
+    pub(crate) polar_options: PolarOptions,
+    pub(crate) polar: Option<Arc<PolarData>>,
+    pub(crate) furnace: Option<Arc<FurnaceData>>,
+    pub(crate) polar_cache: canvas::Cache,
+    pub(crate) furnace_cache: canvas::Cache,
+    pub(crate) diagnostics_error: Option<String>,
     source: Arc<Scene>,
     document_revision: u64,
     camera: CameraController,
     worker: Option<RenderWorker>,
+    diagnostics_worker: Option<DiagnosticsWorker>,
+    diagnostics_target: Option<Arc<OpenPbrBsdf>>,
+    diagnostics_generation: u64,
     compiler: Compiler,
     generation: u64,
     error: Option<String>,
@@ -153,6 +169,10 @@ impl AppState {
         match RenderWorker::spawn_empty() {
             Ok(worker) => app.worker = Some(worker),
             Err(error) => app.error = Some(error.to_string()),
+        }
+        match DiagnosticsWorker::spawn() {
+            Ok(worker) => app.diagnostics_worker = Some(worker),
+            Err(error) => app.diagnostics_error = Some(error.to_string()),
         }
         app.select_preset(ScenePreset::ALL[0]);
         let task = app.compile_task();
@@ -178,10 +198,19 @@ impl AppState {
             active_material: None,
             file_status: None,
             settings_error: None,
+            polar_options: PolarOptions::default(),
+            polar: None,
+            furnace: None,
+            polar_cache: canvas::Cache::new(),
+            furnace_cache: canvas::Cache::new(),
+            diagnostics_error: None,
             source: Arc::new(Scene::default()),
             document_revision: 0,
             camera,
             worker: None,
+            diagnostics_worker: None,
+            diagnostics_target: None,
+            diagnostics_generation: 0,
             compiler: Compiler::default(),
             generation: 0,
             error: None,
@@ -190,11 +219,19 @@ impl AppState {
     }
 
     pub(crate) fn subscription(&self) -> Subscription<Message> {
-        self.worker
+        let render = self
+            .worker
             .as_ref()
             .map_or_else(Subscription::none, |worker| {
                 worker.subscription().map(Message::FrameUpdate)
-            })
+            });
+        let diagnostics = self
+            .diagnostics_worker
+            .as_ref()
+            .map_or_else(Subscription::none, |worker| {
+                worker.subscription().map(Message::DiagnosticsUpdate)
+            });
+        Subscription::batch([render, diagnostics])
     }
 
     fn current_frame(&self) -> Option<&Arc<FrameSnapshot>> {
@@ -262,6 +299,33 @@ impl AppState {
                 }
                 _ => {}
             },
+            Message::DiagnosticsUpdate(update) => self.apply_diagnostics(update),
+            Message::IncidentAngle(angle) if angle.is_finite() => {
+                let angle = angle.clamp(0.0, 180.0);
+                if self.polar_options.theta_degrees != angle {
+                    self.polar_options.theta_degrees = angle;
+                    self.refresh_diagnostics(true);
+                }
+            }
+            Message::IncidentAngle(_) => {}
+            Message::CosineWeighted(weighted) => {
+                if self.polar_options.weighted != weighted {
+                    self.polar_options.weighted = weighted;
+                    self.polar_cache.clear();
+                }
+            }
+            Message::LogRadialScale(logarithmic) => {
+                if self.polar_options.logarithmic != logarithmic {
+                    self.polar_options.logarithmic = logarithmic;
+                    self.polar_cache.clear();
+                }
+            }
+            Message::LobeVisible(curve, visible) => {
+                if self.polar_options.visible(curve) != visible {
+                    self.polar_options.set_visible(curve, visible);
+                    self.polar_cache.clear();
+                }
+            }
             Message::Exposure(exposure) => {
                 if exposure.is_finite() {
                     let exposure = exposure.clamp(*EXPOSURE_RANGE.start(), *EXPOSURE_RANGE.end());
@@ -275,6 +339,7 @@ impl AppState {
             Message::SelectMaterial(index) => {
                 if index < self.materials.len() {
                     self.active_material = Some(index);
+                    self.refresh_diagnostics(false);
                 }
             }
             Message::EditMaterial(field, value) => {
@@ -287,7 +352,10 @@ impl AppState {
                 self.edit_material(|params, baseline| params.clone_from(baseline));
             }
             Message::Compiled(revision, result) => match self.compiler.complete(revision, result) {
-                Some(Ok(())) => self.request_render(),
+                Some(Ok(())) => {
+                    self.request_render();
+                    self.refresh_diagnostics(false);
+                }
                 Some(Err(error)) => self.error = Some(error),
                 None => {}
             },
@@ -326,6 +394,7 @@ impl AppState {
             Message::Restart => {
                 if self.compiler.prepared.is_none() && !self.compiler.pending {
                     self.compiler.invalidate();
+                    self.refresh_diagnostics(false);
                 }
                 self.request_render();
                 self.set_paused(false);
@@ -368,6 +437,7 @@ impl AppState {
         self.transform.fit();
         self.compiler.replace_scene(prepared);
         self.request_render();
+        self.refresh_diagnostics(false);
     }
 
     fn edit_material(&mut self, edit: impl FnOnce(&mut OpenPbrParams, &OpenPbrParams)) {
@@ -386,6 +456,71 @@ impl AppState {
         self.document_revision += 1;
         self.compiler.invalidate();
         self.sync_worker_pause();
+        self.refresh_diagnostics(false);
+    }
+
+    fn refresh_diagnostics(&mut self, angle_changed: bool) {
+        let target = if self.compiler.pending {
+            None
+        } else {
+            self.active_material
+                .and_then(|index| self.compiler.prepared.as_ref()?.scene.material_bsdf(index))
+                .cloned()
+        };
+        let target_changed = match (&self.diagnostics_target, &target) {
+            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+            (None, None) => false,
+            _ => true,
+        };
+        if target_changed || angle_changed {
+            self.polar = None;
+            self.polar_cache.clear();
+            if target_changed && self.furnace.take().is_some() {
+                self.furnace_cache.clear();
+            }
+            if let Some(worker) = &self.diagnostics_worker {
+                self.diagnostics_generation =
+                    worker.request(target.clone(), self.polar_options.theta_degrees);
+            }
+            self.diagnostics_target = target;
+        }
+    }
+
+    fn apply_diagnostics(&mut self, update: DiagnosticsUpdate) {
+        if update.generation != self.diagnostics_generation || self.diagnostics_target.is_none() {
+            return;
+        }
+        if self
+            .polar
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &update.polar))
+        {
+            self.polar = Some(update.polar);
+            self.polar_cache.clear();
+        }
+        if let Some(furnace) = update.furnace
+            && self
+                .furnace
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, &furnace))
+        {
+            self.furnace = Some(furnace);
+            self.furnace_cache.clear();
+        }
+    }
+
+    pub(crate) fn diagnostics_status(&self) -> &str {
+        if let Some(error) = &self.diagnostics_error {
+            error
+        } else if self.compiler.pending {
+            "Preparing material…"
+        } else if self.diagnostics_target.is_some() {
+            "Computing…"
+        } else if self.active_material.is_some() {
+            "Material unavailable."
+        } else {
+            "No active material."
+        }
     }
 
     fn compile_task(&mut self) -> Task<Message> {

@@ -98,6 +98,50 @@ fn furnace_accepts_presets_and_material_files() {
 }
 
 #[test]
+fn default_furnace_json_matches_the_shared_sweep_and_tolerance_verdict() {
+    use physalis_bsdf::{OpenPbrBsdf, diagnostics::white_furnace};
+    use physalis_scene::presets::Preset;
+
+    let bsdf = OpenPbrBsdf::new(&Preset::FurnaceGlass.material()).unwrap();
+    let angles = [0.0_f32, 30.0, 60.0, 80.0, 100.0, 120.0, 150.0, 180.0];
+    let expected = white_furnace(&bsdf, &angles.map(f32::to_radians), 8192, 0).unwrap();
+    let result = cli(&[
+        "furnace",
+        "--preset",
+        "glass",
+        "--json",
+        "--tolerance",
+        "0.01",
+    ]);
+    assert_eq!(
+        result.status.success(),
+        f64::from(expected.max_excess) <= 0.01
+    );
+    let actual: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        (actual["max_excess"].as_f64().unwrap() as f32).to_bits(),
+        expected.max_excess.to_bits()
+    );
+    let actual_samples = actual["samples"].as_array().unwrap();
+    assert_eq!(actual_samples.len(), angles.len());
+    for ((point, angle), sample) in actual_samples.iter().zip(angles).zip(expected.samples) {
+        assert_eq!(point["angle_degrees"].as_f64(), Some(f64::from(angle)));
+        assert_eq!(
+            point["sample_count"].as_u64(),
+            Some(u64::from(sample.sample_count))
+        );
+        for (field, rgb) in [
+            ("directional_albedo", sample.directional_albedo),
+            ("standard_error", sample.standard_error),
+            ("radiance", sample.radiance),
+        ] {
+            let actual: [f32; 3] = serde_json::from_value(point[field].clone()).unwrap();
+            assert_eq!(actual.map(f32::to_bits), rgb.to_array().map(f32::to_bits));
+        }
+    }
+}
+
+#[test]
 fn render_and_inspect_share_settings_and_support_native_scenes() {
     let scratch = Scratch::new();
     let scene = scratch.path("white.physalis.json");
