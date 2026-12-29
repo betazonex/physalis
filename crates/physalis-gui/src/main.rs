@@ -8,6 +8,8 @@ mod diagnostics_plots;
 mod diagnostics_worker;
 mod file_io;
 mod fonts;
+mod glass_geometry;
+mod glass_viewport;
 mod material;
 mod render_canvas;
 mod settings;

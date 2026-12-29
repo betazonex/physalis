@@ -5,10 +5,15 @@ use iced::widget::shader::{self, Action, Pipeline, Primitive, Viewport};
 use iced::{Event, Point, Rectangle, Size, Vector, mouse, wgpu, window};
 use physalis_gui::{gpu_bytes::pack_vec4, render_worker::FrameSnapshot};
 
+use crate::glass_viewport::{GlassPipeline, GlassView};
 use crate::state::Message;
 use crate::viewport::ViewportTransform;
 
-const WGSL: &str = include_str!("render_canvas.wgsl");
+const CLICK_SLOP: f32 = 3.0;
+const WGSL: &str = concat!(
+    include_str!("display_color.wgsl"),
+    include_str!("render_canvas.wgsl")
+);
 pub(crate) const EXPOSURE_RANGE: std::ops::RangeInclusive<f32> = -8.0..=8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -32,6 +37,9 @@ pub(crate) struct RenderCanvas {
     pub(crate) exposure: f32,
     pub(crate) transform: ViewportTransform,
     pub(crate) mode: InteractionMode,
+    pub(crate) selected: Option<[u32; 2]>,
+    pub(crate) glass: Option<GlassView>,
+    pub(crate) standalone: bool,
 }
 
 #[derive(Default)]
@@ -44,6 +52,17 @@ struct Drag {
     button: mouse::Button,
     mode: InteractionMode,
     last: Point,
+    moved: bool,
+    standalone: bool,
+}
+
+fn canvas_scale(state: &CanvasState) -> f32 {
+    let value = f32::from_bits(state.scale_factor.load(Ordering::Relaxed));
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        1.0
+    }
 }
 
 fn scroll_stops(delta: mouse::ScrollDelta, scale_factor: f32) -> f32 {
@@ -73,7 +92,7 @@ impl shader::Program<Message> for RenderCanvas {
         if state
             .drag
             .as_ref()
-            .is_some_and(|drag| drag.mode != self.mode)
+            .is_some_and(|drag| drag.mode != self.mode || drag.standalone != self.standalone)
         {
             state.drag = None;
         }
@@ -87,6 +106,8 @@ impl shader::Program<Message> for RenderCanvas {
                     button,
                     mode: self.mode,
                     last,
+                    moved: false,
+                    standalone: self.standalone,
                 });
                 return Some(Action::capture());
             }
@@ -96,7 +117,27 @@ impl shader::Program<Message> for RenderCanvas {
                     .as_ref()
                     .is_some_and(|drag| drag.button == button) =>
             {
-                state.drag = None;
+                let drag = state.drag.take()?;
+                if button == mouse::Button::Left
+                    && !drag.moved
+                    && let Some(frame) = &self.frame
+                    && let Some(at) = cursor.position_in(bounds)
+                    && cursor.position_over(bounds)?.distance(drag.last) <= CLICK_SLOP
+                    && let Some(pixel) = self.transform.pixel_at(
+                        bounds,
+                        canvas_scale(state),
+                        at,
+                        [frame.width, frame.height],
+                    )
+                {
+                    return Some(
+                        Action::publish(Message::InspectPixel {
+                            pixel,
+                            generation: frame.generation,
+                        })
+                        .and_capture(),
+                    );
+                }
                 return Some(Action::capture());
             }
             Event::Window(window::Event::Unfocused) | Event::Mouse(mouse::Event::CursorLeft) => {
@@ -106,6 +147,11 @@ impl shader::Program<Message> for RenderCanvas {
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 let drag = state.drag.as_mut()?;
                 let delta = position - drag.last;
+                if !drag.moved && self.frame.is_some() && position.distance(drag.last) <= CLICK_SLOP
+                {
+                    return Some(Action::capture());
+                }
+                drag.moved = true;
                 drag.last = position;
                 match (drag.mode, drag.button) {
                     (InteractionMode::Image, _) => Gesture::ImagePan(delta),
@@ -132,7 +178,12 @@ impl shader::Program<Message> for RenderCanvas {
             }
             _ => return None,
         };
-        Some(Action::publish(Message::CanvasGesture(gesture)).and_capture())
+        let message = if self.standalone {
+            Message::GlassGesture(gesture)
+        } else {
+            Message::CanvasGesture(gesture)
+        };
+        Some(Action::publish(message).and_capture())
     }
 
     fn draw(
@@ -146,6 +197,9 @@ impl shader::Program<Message> for RenderCanvas {
             exposure: self.exposure,
             transform: self.transform,
             scale_factor: Arc::clone(&state.scale_factor),
+            selected: self.selected,
+            glass: self.glass.clone(),
+            standalone: self.standalone,
         }
     }
 
@@ -171,6 +225,9 @@ pub(crate) struct CanvasPrimitive {
     frame: Option<Arc<FrameSnapshot>>,
     exposure: f32,
     transform: ViewportTransform,
+    selected: Option<[u32; 2]>,
+    glass: Option<GlassView>,
+    standalone: bool,
 }
 
 pub(crate) struct CanvasPipeline {
@@ -180,6 +237,7 @@ pub(crate) struct CanvasPipeline {
     target_is_srgb: bool,
     image: Option<CanvasTexture>,
     upload: Vec<u8>,
+    glass: GlassPipeline,
 }
 
 struct CanvasTexture {
@@ -188,10 +246,16 @@ struct CanvasTexture {
     version: Option<u64>,
 }
 
-fn display_bytes(rect: Rectangle, exposure: f32, target_is_srgb: bool) -> [u8; 32] {
-    let mut bytes = [0; 32];
+fn display_bytes(
+    rect: Rectangle,
+    exposure: f32,
+    target_is_srgb: bool,
+    marker: [f32; 4],
+) -> [u8; 48] {
+    let mut bytes = [0; 48];
     bytes[..16].copy_from_slice(&pack_vec4([rect.x, rect.y, rect.width, rect.height]));
-    bytes[16..].copy_from_slice(&pack_vec4([exposure, f32::from(target_is_srgb), 0.0, 0.0]));
+    bytes[16..32].copy_from_slice(&pack_vec4([exposure, f32::from(target_is_srgb), 0.0, 0.0]));
+    bytes[32..].copy_from_slice(&pack_vec4(marker));
     bytes
 }
 
@@ -220,7 +284,7 @@ impl Pipeline for CanvasPipeline {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(32),
+                        min_binding_size: wgpu::BufferSize::new(48),
                     },
                     count: None,
                 },
@@ -254,7 +318,7 @@ impl Pipeline for CanvasPipeline {
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("HDR preview display uniforms"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -265,6 +329,7 @@ impl Pipeline for CanvasPipeline {
             target_is_srgb: format.is_srgb(),
             image: None,
             upload: Vec::new(),
+            glass: GlassPipeline::new(device, format),
         }
     }
 }
@@ -354,7 +419,19 @@ impl Primitive for CanvasPrimitive {
         let scale = viewport.scale_factor();
         // The shader event interface has no viewport; share the scale from preparation.
         self.scale_factor.store(scale.to_bits(), Ordering::Relaxed);
-        if let Some(frame) = &self.frame {
+        if viewport.physical_width() == 0
+            || viewport.physical_height() == 0
+            || bounds.width <= 0.0
+            || bounds.height <= 0.0
+        {
+            return;
+        }
+        let mut raster = *bounds * scale;
+        let mut marker = [0.0; 4];
+        if let Some(frame) = &self.frame
+            && frame.width > 0
+            && frame.height > 0
+        {
             pipeline.upload_frame(device, queue, frame);
             let mut rect = self.transform.image_rect(
                 *bounds,
@@ -363,24 +440,68 @@ impl Primitive for CanvasPrimitive {
             );
             rect.x += bounds.x * scale;
             rect.y += bounds.y * scale;
+            raster = rect;
+            if let Some([x, y]) = self.selected
+                && x < frame.width
+                && y < frame.height
+            {
+                marker = [
+                    rect.x + (x as f32 + 0.5) * rect.width / frame.width as f32,
+                    rect.y + (y as f32 + 0.5) * rect.height / frame.height as f32,
+                    scale,
+                    1.0,
+                ];
+            }
             queue.write_buffer(
                 &pipeline.uniforms,
                 0,
-                &display_bytes(rect, self.exposure, pipeline.target_is_srgb),
+                &display_bytes(rect, self.exposure, pipeline.target_is_srgb, marker),
+            );
+        }
+        if let Some(glass) = &self.glass {
+            if self.standalone && glass.match_aspect {
+                let width = raster.width.min(raster.height * glass.camera.aspect_ratio);
+                let height = width / glass.camera.aspect_ratio;
+                raster.x += (raster.width - width) * 0.5;
+                raster.y += (raster.height - height) * 0.5;
+                raster.width = width;
+                raster.height = height;
+            }
+            pipeline.glass.prepare(
+                device,
+                queue,
+                glass,
+                viewport.physical_size(),
+                raster,
+                marker,
             );
         }
     }
 
     fn draw(&self, pipeline: &CanvasPipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
         // The render and split layouts show at most one HDR canvas per window.
-        if self.frame.is_some()
+        if self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.width > 0 && frame.height > 0)
             && let Some(image) = &pipeline.image
         {
             pass.set_pipeline(&pipeline.pipeline);
             pass.set_bind_group(0, &image.bindings, &[]);
             pass.draw(0..3, 0..1);
         }
-        true
+        // iced finishes its HDR pass before invoking the depth-backed pass.
+        self.glass.is_none()
+    }
+
+    fn render(
+        &self,
+        pipeline: &CanvasPipeline,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        clip: &Rectangle<u32>,
+    ) {
+        pipeline.glass.render(encoder, target, clip);
     }
 }
 
@@ -410,10 +531,13 @@ mod tests {
     #[test]
     fn display_uniform_has_little_endian_floats_at_wgsl_offsets() {
         let rect = Rectangle::new(Point::new(1.0, -2.0), Size::new(3.0, 4.0));
-        let bytes = display_bytes(rect, -3.5, true);
-        let floats: [f32; 8] =
+        let bytes = display_bytes(rect, -3.5, true, [5.0, 6.0, 2.0, 1.0]);
+        let floats: [f32; 12] =
             std::array::from_fn(|i| f32::from_le_bytes(bytes.as_chunks::<4>().0[i]));
-        assert_eq!(floats, [1.0, -2.0, 3.0, 4.0, -3.5, 1.0, 0.0, 0.0]);
+        assert_eq!(
+            floats,
+            [1.0, -2.0, 3.0, 4.0, -3.5, 1.0, 0.0, 0.0, 5.0, 6.0, 2.0, 1.0]
+        );
     }
 
     #[test]
@@ -533,8 +657,17 @@ mod tests {
                     assert_eq!(bytes[3], 255);
                 }
             }
+            overlay_preserves_the_render_and_depth_tests_lines(
+                &device,
+                &queue,
+                &mut pipeline,
+                format,
+            );
         }
-        eprintln!("HDR readback passed on {:?}", adapter.get_info());
+        eprintln!(
+            "HDR and Glass-Box readback passed on {:?}",
+            adapter.get_info()
+        );
     }
 
     fn render_offscreen(
@@ -562,19 +695,114 @@ mod tests {
                 .flat_map(|[r, g, b]| [r, g, b, 1.0])
                 .collect(),
         };
-        let size = wgpu::Extent3d {
-            width: frame.width,
-            height: frame.height,
-            depth_or_array_layers: 1,
-        };
-        let bounds = Rectangle::with_size(Size::new(frame.width as f32, frame.height as f32));
-        let viewport = Viewport::with_physical_size(Size::new(frame.width, frame.height), 1.0);
+        let size = Size::new(frame.width, frame.height);
         let primitive = CanvasPrimitive {
             frame: Some(Arc::new(frame)),
             exposure,
             transform: ViewportTransform::default(),
             scale_factor: Arc::default(),
+            glass: None,
+            standalone: false,
+            selected: None,
         };
+        readback_canvas(device, queue, pipeline, format, size, &primitive)
+    }
+
+    fn overlay_preserves_the_render_and_depth_tests_lines(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipeline: &mut CanvasPipeline,
+        format: wgpu::TextureFormat,
+    ) {
+        use crate::glass_geometry::{SceneLines, Vertex};
+        use physalis_math::Vec3;
+
+        let camera = physalis_scene::Camera::default();
+        let mut vertices = Vec::new();
+        // Near and far lines project to the same pixels. Draw the near line first
+        // so the far line would win if the depth attachment were missing.
+        for (depth, color) in [(1.0, [0.35, 0.65, 0.20, 1.0]), (2.0, [1.0, 0.0, 0.0, 1.0])] {
+            for x in [-1.0, 1.0] {
+                vertices.push(Vertex {
+                    position: camera.position + Vec3::new(x * depth, depth * 0.09, -depth),
+                    color,
+                });
+            }
+        }
+        let primitive = CanvasPrimitive {
+            frame: Some(Arc::new(FrameSnapshot {
+                generation: 1,
+                version: 1000,
+                width: 16,
+                height: 16,
+                spp: 1,
+                samples_per_second: 0.0,
+                rgba: vec![0.25; 16 * 16 * 4],
+            })),
+            exposure: 0.0,
+            transform: ViewportTransform::default(),
+            scale_factor: Arc::default(),
+            glass: Some(GlassView {
+                camera,
+                match_aspect: true,
+                scene: Arc::new(SceneLines {
+                    vertices,
+                    scale: 2.0,
+                }),
+                paths: Arc::default(),
+            }),
+            standalone: false,
+            selected: Some([8, 8]),
+        };
+        let actual = readback_canvas(
+            device,
+            queue,
+            pipeline,
+            format,
+            Size::new(64, 32),
+            &primitive,
+        );
+        let pixels = actual.as_chunks::<4>().0;
+        let at = |x, y| pixels[(y * 64 + x) as usize];
+        for y in 0..32 {
+            assert_eq!(at(10, y), [0; 4], "Glass-Box left the image rectangle");
+            assert_eq!(at(54, y), [0; 4], "Glass-Box left the image rectangle");
+            assert!(at(20, y)[0] < 255, "Far red line passed the depth test");
+        }
+        let matches_palette = |actual: [u8; 4], palette: [f32; 4]| {
+            actual
+                .into_iter()
+                .zip(palette)
+                .all(|(actual, expected)| actual.abs_diff((expected * 255.0).round() as u8) <= 1)
+        };
+        assert!(
+            (0..32).any(|y| matches_palette(at(20, y), [0.35, 0.65, 0.20, 1.0])),
+            "{format:?}: Glass-Box line did not match its sRGB palette"
+        );
+        let crosshair = at(33, 17);
+        assert!(
+            matches_palette(crosshair, [0.97, 0.91, 0.48, 1.0]),
+            "{format:?}: crosshair color {crosshair:?} did not match its sRGB palette"
+        );
+        let hdr = at(20, 27);
+        assert!(hdr[0] > 0 && hdr[0] == hdr[1] && hdr[0] == hdr[2]);
+    }
+
+    fn readback_canvas(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipeline: &mut CanvasPipeline,
+        format: wgpu::TextureFormat,
+        dimensions: Size<u32>,
+        primitive: &CanvasPrimitive,
+    ) -> Vec<u8> {
+        let size = wgpu::Extent3d {
+            width: dimensions.width,
+            height: dimensions.height,
+            depth_or_array_layers: 1,
+        };
+        let bounds = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
+        let viewport = Viewport::with_physical_size(dimensions, 1.0);
         primitive.prepare(pipeline, device, queue, &bounds, &viewport);
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("HDR preview test output"),
@@ -589,7 +817,7 @@ mod tests {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("HDR preview test readback"),
-            size: u64::from(size.width * 4),
+            size: u64::from(size.width * 4) * u64::from(size.height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -607,13 +835,32 @@ mod tests {
                 })],
                 ..Default::default()
             });
-            assert!(primitive.draw(pipeline, &mut pass));
+            assert_eq!(
+                primitive.draw(pipeline, &mut pass),
+                primitive.glass.is_none()
+            );
+        }
+        if primitive.glass.is_some() {
+            primitive.render(
+                pipeline,
+                &mut encoder,
+                &view,
+                &Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: size.width,
+                    height: size.height,
+                },
+            );
         }
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout::default(),
+                layout: wgpu::TexelCopyBufferLayout {
+                    bytes_per_row: (size.height > 1).then_some(size.width * 4),
+                    ..Default::default()
+                },
             },
             size,
         );

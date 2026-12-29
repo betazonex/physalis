@@ -4,8 +4,11 @@ use iced::widget::{
 };
 use iced::{Border, Color, Element, Fill, Theme, alignment};
 
-use physalis_bsdf::OpenPbrParams;
-use physalis_render::SamplerKind;
+use physalis_bsdf::{LobeKind, OpenPbrParams};
+use physalis_gui::trace_worker::INSPECT_SPP;
+use physalis_render::{BounceTrace, LightSource, SamplerKind, TerminateReason};
+
+use crate::glass_geometry::lobe_color;
 
 use crate::diagnostics_plots::{
     Curve, FURNACE_LEGEND, FurnacePlot, INCIDENT, PolarPlot, furnace_verdict, tick_text,
@@ -71,18 +74,16 @@ fn view(state: &AppState) -> Element<'_, Message> {
     .style(|_| surface(CHROME));
 
     let viewport_host: Element<'_, Message> = if state.split_view {
-        row![
-            render_viewport(state),
-            placeholder_viewport(ViewportMode::GlassBox3D)
-        ]
-        .spacing(8)
-        .width(Fill)
-        .height(Fill)
-        .into()
+        row![render_viewport(state, false), glass_viewport(state)]
+            .spacing(8)
+            .width(Fill)
+            .height(Fill)
+            .into()
     } else {
         match state.viewport_mode {
-            ViewportMode::Render => render_viewport(state),
-            mode => placeholder_viewport(mode),
+            ViewportMode::Render => render_viewport(state, false),
+            ViewportMode::GlassBox3D => glass_viewport(state),
+            ViewportMode::Overlay => render_viewport(state, true),
         }
     };
     let workspace = row![viewport_host, inspector(state)]
@@ -120,7 +121,7 @@ fn view(state: &AppState) -> Element<'_, Message> {
         .into()
 }
 
-fn render_viewport(state: &AppState) -> Element<'_, Message> {
+fn render_viewport(state: &AppState, overlay: bool) -> Element<'_, Message> {
     let pause = if state.paused { "Resume" } else { "Pause" };
     let controls = row![
         selection(pause, state.paused, Message::TogglePause),
@@ -146,8 +147,10 @@ fn render_viewport(state: &AppState) -> Element<'_, Message> {
     ]
     .spacing(4);
     let hint = match state.interaction_mode {
-        InteractionMode::Image => "Drag to pan the image. Scroll to zoom.",
-        InteractionMode::Camera => "Drag to orbit. Right-drag to pan. Scroll to dolly.",
+        InteractionMode::Image => "Click to inspect. Drag to pan. Scroll to zoom.",
+        InteractionMode::Camera => {
+            "Click to inspect. Drag to orbit. Right-drag to pan. Scroll to dolly."
+        }
     };
     let view_options = container(
         column![
@@ -174,6 +177,9 @@ fn render_viewport(state: &AppState) -> Element<'_, Message> {
         exposure: state.settings.exposure,
         transform: state.transform,
         mode: state.interaction_mode,
+        selected: state.pixel_marker(),
+        glass: overlay.then(|| state.glass_view(true)).flatten(),
+        standalone: false,
     })
     .width(Fill)
     .height(Fill);
@@ -184,18 +190,35 @@ fn render_viewport(state: &AppState) -> Element<'_, Message> {
         .into()
 }
 
-fn placeholder_viewport(mode: ViewportMode) -> Element<'static, Message> {
-    container(
+fn glass_viewport(state: &AppState) -> Element<'_, Message> {
+    let controls = container(
         column![
-            text(mode.label()).font(fonts::UI_MEDIUM).size(20),
-            text(mode.placeholder()).size(14).color(MUTED),
+            selection("Match Render Camera", false, Message::MatchRenderCamera),
+            text("Drag to orbit. Right-drag to pan. Scroll to dolly.")
+                .size(12)
+                .color(MUTED),
         ]
-        .spacing(6)
-        .align_x(alignment::Horizontal::Center),
+        .spacing(5),
     )
-    .center(Fill)
-    .style(|_| surface(VIEWPORT))
-    .into()
+    .padding(8)
+    .width(Fill)
+    .style(|_| surface(CHROME));
+    let canvas = shader(RenderCanvas {
+        frame: None,
+        exposure: 0.0,
+        transform: Default::default(),
+        mode: InteractionMode::Camera,
+        selected: None,
+        glass: state.glass_view(false),
+        standalone: true,
+    })
+    .width(Fill)
+    .height(Fill);
+    container(column![controls, canvas].height(Fill))
+        .width(Fill)
+        .height(Fill)
+        .style(|_| surface(VIEWPORT))
+        .into()
 }
 
 fn scene_toolbar(state: &AppState) -> Element<'_, Message> {
@@ -248,10 +271,7 @@ fn inspector(state: &AppState) -> Element<'_, Message> {
         ]
         .spacing(10)
         .into(),
-        InspectorTab::PathInspector => text("Recorded pixel paths will appear here.")
-            .size(14)
-            .color(MUTED)
-            .into(),
+        InspectorTab::PathInspector => path_inspector(state),
     };
     container(column![tabs, scrollable(panel).height(Fill)].spacing(14))
         .padding(12)
@@ -259,6 +279,203 @@ fn inspector(state: &AppState) -> Element<'_, Message> {
         .height(Fill)
         .style(|_| surface(CHROME))
         .into()
+}
+
+fn path_inspector(state: &AppState) -> Element<'_, Message> {
+    let inspector = &state.pixel_inspector;
+    let mut panel = column![
+        text(inspector.pixel.map_or_else(
+            || "Click a pixel in the render.".into(),
+            |[x, y]| { format!("Pixel ({x}, {y})") }
+        ))
+        .font(fonts::UI_MEDIUM)
+        .size(16),
+        row![
+            text(format!("Inspect SPP  {}", inspector.spp))
+                .font(fonts::MONO)
+                .size(13),
+            slider(INSPECT_SPP, inspector.spp, Message::InspectSpp).step(1_u32),
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center),
+        checkbox(inspector.all_paths)
+            .label("Show all traced paths")
+            .on_toggle(Message::AllPaths),
+    ]
+    .spacing(9);
+
+    if let Some(status) = &inspector.status {
+        panel = panel.push(text(status).size(13).color(MUTED));
+    }
+    let Some(trace) = &inspector.trace else {
+        return panel.into();
+    };
+    let mut samples = column![].spacing(2);
+    for sample in &trace.samples {
+        let (scatters, hits) = path_event_counts(sample);
+        let reason = match sample.terminate_reason {
+            TerminateReason::Escaped => "Escaped",
+            TerminateReason::Emitter => "Emitter",
+            TerminateReason::DepthLimit => "Depth limit",
+            TerminateReason::RussianRoulette => "Russian roulette",
+            TerminateReason::NoThroughput => "No throughput",
+        };
+        samples = samples.push(selection(
+            format!(
+                "Sample {} · {scatters} scatters · {hits} hits · {}\n{}",
+                sample.sample_index,
+                reason,
+                components(sample.radiance.to_array())
+            ),
+            inspector.sample == sample.sample_index,
+            Message::SelectSample(sample.sample_index),
+        ));
+    }
+    panel = panel
+        .push(detail("Linear RGB", components(trace.radiance.to_array())))
+        .push(text("Samples").font(fonts::UI_MEDIUM).size(15))
+        .push(scrollable(samples).height(150));
+    if let Some(sample) = trace.samples.get(inspector.sample) {
+        if sample.hits.is_empty() {
+            panel = panel.push(
+                text("No surface hits for this sample.")
+                    .size(13)
+                    .color(MUTED),
+            );
+        } else {
+            let mut hits = column![selection(
+                "Whole path",
+                inspector.bounce.is_none(),
+                Message::SelectBounce(None)
+            )]
+            .spacing(2);
+            for (index, bounce) in sample.hits.iter().enumerate() {
+                let label = bounce
+                    .scatter
+                    .map_or("No scatter", |scatter| lobe_label(scatter.lobe));
+                hits = hits.push(selection(
+                    format!("Hit {} · {label}", index + 1),
+                    inspector.bounce == Some(index),
+                    Message::SelectBounce(Some(index)),
+                ));
+            }
+            panel = panel
+                .push(text("Surface hits").font(fonts::UI_MEDIUM).size(15))
+                .push(scrollable(hits).height(120));
+            if let Some(bounce) = inspector.bounce.and_then(|index| sample.hits.get(index)) {
+                panel = panel.push(bounce_details(state, bounce));
+            }
+        }
+    }
+    panel.into()
+}
+
+fn components([r, g, b]: [f32; 3]) -> String {
+    format!("{r:.3e}, {g:.3e}, {b:.3e}")
+}
+
+fn detail(label: &str, value: impl std::fmt::Display) -> Element<'static, Message> {
+    column![
+        text(label.to_owned()).size(12).color(MUTED),
+        text(value.to_string()).size(13).font(fonts::MONO),
+    ]
+    .spacing(2)
+    .into()
+}
+
+fn lobe_label(lobe: LobeKind) -> &'static str {
+    match lobe {
+        LobeKind::Diffuse => "Diffuse",
+        LobeKind::SpecularReflection => "Specular reflection",
+        LobeKind::Metallic => "Metallic",
+        LobeKind::DielectricTransmission => "Dielectric transmission",
+    }
+}
+
+fn bounce_details(state: &AppState, bounce: &BounceTrace) -> Element<'static, Message> {
+    let hit = bounce.hit;
+    let instance = hit
+        .instance_index
+        .map_or_else(|| "Implicit".into(), |index| index.to_string());
+    let mut details = column![
+        detail("Hit position", components(hit.position.to_array())),
+        detail(
+            "Geometric normal",
+            components(hit.geometric_normal.to_array())
+        ),
+        detail("Shading normal", components(hit.shading_normal.to_array())),
+        detail(
+            "Material / mesh / instance",
+            format!("{} / {} / {}", hit.material_index, hit.mesh_index, instance)
+        ),
+        detail("Triangle", hit.primitive_index),
+    ]
+    .spacing(6);
+    if let Some(scatter) = bounce.scatter {
+        let [r, g, b] = lobe_color(scatter.lobe);
+        details = details
+            .push(
+                text(lobe_label(scatter.lobe))
+                    .font(fonts::UI_MEDIUM)
+                    .size(15)
+                    .color(Color::from_rgb(r, g, b)),
+            )
+            .push(detail("BSDF", components(scatter.bsdf.to_array())))
+            .push(detail(
+                if scatter.is_delta {
+                    "Probability mass"
+                } else {
+                    "PDF"
+                },
+                format!("{:.4e}", scatter.pdf),
+            ))
+            .push(detail("MIS weight", format!("{:.4}", scatter.mis_weight)))
+            .push(detail(
+                "Throughput",
+                components(scatter.throughput.to_array()),
+            ));
+    } else {
+        details = details.push(text("No continuation was sampled.").size(13).color(MUTED));
+    }
+    details = details.push(
+        text("Next-event estimation")
+            .font(fonts::UI_MEDIUM)
+            .size(15),
+    );
+    if let Some(nee) = bounce.nee {
+        let source = match nee.source {
+            LightSource::Environment => "Environment".into(),
+            LightSource::Light(index) => format!("{} {index}", state.light_label(index)),
+        };
+        let visibility = if nee.visible { "Visible" } else { "Occluded" };
+        details = details
+            .push(detail("Light source", format!("{source} · {visibility}")))
+            .push(detail(
+                "Shadow direction",
+                components(nee.direction.to_array()),
+            ))
+            .push(detail(
+                "Distance",
+                nee.distance
+                    .map_or_else(|| "Distant".into(), |v| format!("{v:.4e}")),
+            ))
+            .push(detail(
+                "Incident radiance",
+                components(nee.radiance.to_array()),
+            ))
+            .push(detail("MIS weight", format!("{:.4}", nee.mis_weight)))
+            .push(detail(
+                "Contribution",
+                components(nee.contribution.to_array()),
+            ));
+    } else {
+        details = details.push(
+            text("No light sample at this bounce.")
+                .size(13)
+                .color(MUTED),
+        );
+    }
+    details.into()
 }
 
 fn diagnostics_panel(state: &AppState) -> Element<'_, Message> {
@@ -580,8 +797,12 @@ fn settings_panel(state: &AppState) -> Element<'_, Message> {
     controls.into()
 }
 
-fn selection(label: &'static str, selected: bool, message: Message) -> Element<'static, Message> {
-    button(text(label).size(14))
+fn selection(
+    label: impl Into<String>,
+    selected: bool,
+    message: Message,
+) -> Element<'static, Message> {
+    button(text(label.into()).size(14))
         .padding([6, 8])
         .on_press(message)
         .style(move |_, status| {
@@ -614,5 +835,47 @@ fn surface(background: Color) -> container::Style {
             radius: 4.0_f32.into(),
         },
         ..container::Style::default()
+    }
+}
+
+fn path_event_counts(sample: &physalis_render::SampleTrace) -> (usize, usize) {
+    (
+        sample
+            .hits
+            .iter()
+            .filter(|bounce| bounce.scatter.is_some())
+            .count(),
+        sample.hits.len(),
+    )
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use physalis_render::{CompiledScene, RenderConfig, render_pixel_trace};
+    use physalis_scene::presets::{Preset, scene};
+
+    #[test]
+    fn terminal_depth_limit_hit_does_not_count_as_a_scatter() {
+        let scene = CompiledScene::new(scene(Preset::MaterialBall, 1.0).unwrap()).unwrap();
+        let trace = render_pixel_trace(
+            &scene,
+            0,
+            0,
+            &RenderConfig {
+                width: 1,
+                height: 1,
+                spp: 1,
+                max_bounces: 0,
+                ..RenderConfig::default()
+            },
+        )
+        .unwrap();
+        let sample = &trace.samples[0];
+        assert!(matches!(
+            sample.terminate_reason,
+            TerminateReason::DepthLimit
+        ));
+        assert_eq!(path_event_counts(sample), (0, 1));
     }
 }
