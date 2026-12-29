@@ -1,0 +1,289 @@
+# Release packaging workflow.
+# - Tag pushes matching `v*` build release archives, generate SHA256SUMS.txt,
+#   upload workflow artifacts, and create or update the GitHub Release.
+# - Manual `workflow_dispatch` runs execute the same build, packaging,
+#   verification, and checksum steps without publishing a GitHub Release.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: 'Version label for dry-run package names (defaults to dev-<short-sha>)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Package (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            exe: '.exe'
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            exe: ''
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            exe: ''
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve package version
+        id: meta
+        shell: bash
+        env:
+          VERSION_LABEL: ${{ inputs.version_label }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            version="${GITHUB_REF_NAME}"
+          elif [[ -n "${VERSION_LABEL}" ]]; then
+            version="${VERSION_LABEL}"
+          else
+            version="dev-${GITHUB_SHA:0:7}"
+          fi
+          if [[ ! "${version}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "Invalid version label (must match ^[A-Za-z0-9][A-Za-z0-9._-]*$): ${version}" >&2
+            exit 1
+          fi
+          package_name="physalis-${version}-${TARGET}"
+          archive_name="${package_name}.${ARCHIVE}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "package_name=${package_name}" >> "${GITHUB_OUTPUT}"
+          echo "archive_name=${archive_name}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build release binaries (Linux pure-Rust guard)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          # Guard against native build tools or Linux development libraries becoming required.
+          CC: /bin/false
+          CXX: /bin/false
+          PKG_CONFIG: /bin/false
+        run: cargo build --release --locked --target ${{ matrix.target }} -p physalis-gui -p physalis-cli
+
+      - name: Build release binaries
+        if: matrix.os != 'ubuntu-latest'
+        run: cargo build --release --locked --target ${{ matrix.target }} -p physalis-gui -p physalis-cli
+
+      - name: Stage release files
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EXE: ${{ matrix.exe }}
+          PACKAGE_NAME: ${{ steps.meta.outputs.package_name }}
+        run: |
+          set -euo pipefail
+          stage="dist/${PACKAGE_NAME}"
+          rm -rf dist
+          mkdir -p "${stage}/scenes"
+          cp "target/${TARGET}/release/physalis-gui${EXE}" "${stage}/"
+          cp "target/${TARGET}/release/physalis-cli${EXE}" "${stage}/"
+          cp LICENSE-MIT LICENSE-APACHE "${stage}/"
+          sed 's|(crates/physalis-gui/assets/fonts/OFL\.txt)|(OFL.txt)|g' README.md > "${stage}/README.md"
+          cp crates/physalis-gui/assets/fonts/OFL.txt "${stage}/OFL.txt"
+          cp scenes/*.physalis.json "${stage}/scenes/"
+
+      - name: Create tar.gz archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          PACKAGE_NAME: ${{ steps.meta.outputs.package_name }}
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
+        run: |
+          set -euo pipefail
+          tar -C dist -czf "dist/${ARCHIVE_NAME}" "${PACKAGE_NAME}"
+
+      - name: Create zip archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          PACKAGE_NAME: ${{ steps.meta.outputs.package_name }}
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Compress-Archive -Path "dist/$env:PACKAGE_NAME" -DestinationPath "dist/$env:ARCHIVE_NAME" -CompressionLevel Optimal
+
+      - name: Extract archive for verification (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
+        run: |
+          set -euo pipefail
+          rm -rf verify
+          mkdir -p verify
+          tar -xzf "dist/${ARCHIVE_NAME}" -C verify
+
+      - name: Extract archive for verification (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path verify) { Remove-Item -Recurse -Force verify }
+          Expand-Archive -Path "dist/$env:ARCHIVE_NAME" -DestinationPath verify -Force
+
+      - name: Verify archive contents and packaged CLI
+        shell: bash
+        env:
+          PACKAGE_NAME: ${{ steps.meta.outputs.package_name }}
+          ARCHIVE: ${{ matrix.archive }}
+          EXE: ${{ matrix.exe }}
+        run: |
+          set -euo pipefail
+          root="verify/${PACKAGE_NAME}"
+          required=(
+            "${root}/physalis-gui${EXE}"
+            "${root}/physalis-cli${EXE}"
+            "${root}/README.md"
+            "${root}/LICENSE-MIT"
+            "${root}/LICENSE-APACHE"
+            "${root}/OFL.txt"
+            "${root}/scenes/material-ball.physalis.json"
+            "${root}/scenes/cornell-box.physalis.json"
+          )
+          for path in "${required[@]}"; do
+            if [[ ! -s "${path}" ]]; then
+              echo "Missing or empty packaged file: ${path}" >&2
+              exit 1
+            fi
+          done
+          grep -Fq '(OFL.txt)' "${root}/README.md"
+          if grep -Fq 'crates/physalis-gui/assets/fonts/OFL.txt' "${root}/README.md"; then
+            echo "Packaged README.md still contains repo-only OFL.txt link" >&2
+            exit 1
+          fi
+          if [[ "${ARCHIVE}" == "tar.gz" ]]; then
+            test -x "${root}/physalis-gui"
+            test -x "${root}/physalis-cli"
+          fi
+          "${root}/physalis-cli${EXE}" --version
+          "${root}/physalis-cli${EXE}" render "${root}/scenes/material-ball.physalis.json" \
+            --width 8 --height 8 --spp 1 --output verify/material-ball.png
+          "${root}/physalis-cli${EXE}" render "${root}/scenes/cornell-box.physalis.json" \
+            --width 8 --height 8 --spp 1 --output verify/cornell-box.png
+          test -s verify/material-ball.png
+          test -s verify/cornell-box.png
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-archive-${{ matrix.name }}
+          path: dist/${{ steps.meta.outputs.archive_name }}
+          if-no-files-found: error
+
+  checksums:
+    name: Generate checksums
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-archive-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate and verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          mapfile -t archives < <(LC_ALL=C ls -1 physalis-*.tar.gz physalis-*.zip)
+          if [[ "${#archives[@]}" -ne 3 ]]; then
+            echo "Expected 3 release archives, found ${#archives[@]}" >&2
+            printf '%s\n' "${archives[@]}" >&2
+            exit 1
+          fi
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload checksum artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: checksums
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets and checksums
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          if [[ ! "${TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "Invalid release tag for asset filenames: ${TAG}" >&2
+            exit 1
+          fi
+          cd release-assets
+          sha256sum -c SHA256SUMS.txt
+          assets=(physalis-*.tar.gz physalis-*.zip SHA256SUMS.txt)
+          if [[ "${#assets[@]}" -ne 4 ]]; then
+            echo "Expected 4 release assets (3 archives + SHA256SUMS.txt), found ${#assets[@]}" >&2
+            printf '%s\n' "${assets[@]}" >&2
+            exit 1
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${assets[@]}" --clobber
+          else
+            extra_flags=()
+            if [[ "${TAG}" == *-* ]]; then
+              extra_flags+=(--prerelease)
+            fi
+            gh release create "${TAG}" "${assets[@]}" \
+              --verify-tag \
+              --title "${TAG}" \
+              --generate-notes \
+              "${extra_flags[@]}"
+          fi

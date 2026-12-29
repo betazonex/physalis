@@ -1,15 +1,18 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Weak};
 
 use iced::widget::shader::{self, Action, Pipeline, Primitive, Viewport};
 use iced::{Event, Point, Rectangle, Size, Vector, mouse, wgpu, window};
 use physalis_gui::{gpu_bytes::pack_vec4, render_worker::FrameSnapshot};
 
+use crate::comparison::{Comparison, ComparisonMode};
 use crate::glass_viewport::{GlassPipeline, GlassView};
 use crate::state::Message;
 use crate::viewport::ViewportTransform;
 
 const CLICK_SLOP: f32 = 3.0;
+const WIPE_HIT_SLOP: f32 = 7.0;
+const DISPLAY_SIZE: usize = 64;
 const WGSL: &str = concat!(
     include_str!("display_color.wgsl"),
     include_str!("render_canvas.wgsl")
@@ -34,12 +37,44 @@ pub(crate) enum Gesture {
 
 pub(crate) struct RenderCanvas {
     pub(crate) frame: Option<Arc<FrameSnapshot>>,
+    pub(crate) comparison: CanvasComparison,
     pub(crate) exposure: f32,
     pub(crate) transform: ViewportTransform,
     pub(crate) mode: InteractionMode,
     pub(crate) selected: Option<[u32; 2]>,
     pub(crate) glass: Option<GlassView>,
     pub(crate) standalone: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CanvasComparison {
+    snapshot: Option<Arc<FrameSnapshot>>,
+    mode: ComparisonMode,
+    wipe: f32,
+    gain: f32,
+}
+
+impl From<&Comparison> for CanvasComparison {
+    fn from(comparison: &Comparison) -> Self {
+        Self {
+            snapshot: comparison.snapshot().map(|a| Arc::clone(&a.frame)),
+            mode: comparison.mode(),
+            wipe: comparison.wipe(),
+            gain: comparison.gain(),
+        }
+    }
+}
+
+impl CanvasComparison {
+    fn mode(&self, live: Option<&FrameSnapshot>) -> ComparisonMode {
+        match (self.mode, self.snapshot.is_some(), live.is_some()) {
+            (_, false, _) => ComparisonMode::Live,
+            (ComparisonMode::Wipe | ComparisonMode::Difference, true, false) => {
+                ComparisonMode::Snapshot
+            }
+            (mode, true, _) => mode,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -54,6 +89,7 @@ struct Drag {
     last: Point,
     moved: bool,
     standalone: bool,
+    wipe_offset: Option<f32>,
 }
 
 fn canvas_scale(state: &CanvasState) -> f32 {
@@ -78,6 +114,31 @@ fn scroll_stops(delta: mouse::ScrollDelta, scale_factor: f32) -> f32 {
     .clamp(-4.0, 4.0)
 }
 
+impl RenderCanvas {
+    fn wipe_rect(&self, bounds: Rectangle, scale: f32) -> Option<Rectangle> {
+        let frame = self.frame.as_deref()?;
+        (self.comparison.mode(Some(frame)) == ComparisonMode::Wipe
+            && frame.width > 0
+            && frame.height > 0)
+            .then(|| {
+                self.transform.image_rect(
+                    bounds,
+                    scale,
+                    Size::new(frame.width as f32, frame.height as f32),
+                )
+            })
+            .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
+    }
+
+    fn wipe_hit(&self, bounds: Rectangle, scale: f32, at: Point) -> Option<f32> {
+        let rect = self.wipe_rect(bounds, scale)?;
+        let y = at.y * scale;
+        let distance = at.x * scale - (rect.x + self.comparison.wipe * rect.width);
+        (y >= rect.y && y < rect.y + rect.height && distance.abs() <= WIPE_HIT_SLOP * scale)
+            .then_some(distance / rect.width)
+    }
+}
+
 impl shader::Program<Message> for RenderCanvas {
     type State = CanvasState;
     type Primitive = CanvasPrimitive;
@@ -89,11 +150,12 @@ impl shader::Program<Message> for RenderCanvas {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
-        if state
-            .drag
-            .as_ref()
-            .is_some_and(|drag| drag.mode != self.mode || drag.standalone != self.standalone)
-        {
+        if state.drag.as_ref().is_some_and(|drag| {
+            drag.mode != self.mode
+                || drag.standalone != self.standalone
+                || (drag.wipe_offset.is_some()
+                    && self.comparison.mode(self.frame.as_deref()) != ComparisonMode::Wipe)
+        }) {
             state.drag = None;
         }
         let gesture = match *event {
@@ -102,12 +164,18 @@ impl shader::Program<Message> for RenderCanvas {
                     || (self.mode == InteractionMode::Camera && button == mouse::Button::Right) =>
             {
                 let last = cursor.position_over(bounds)?;
+                let wipe_offset = if button == mouse::Button::Left {
+                    self.wipe_hit(bounds, canvas_scale(state), cursor.position_in(bounds)?)
+                } else {
+                    None
+                };
                 state.drag = Some(Drag {
                     button,
                     mode: self.mode,
                     last,
                     moved: false,
                     standalone: self.standalone,
+                    wipe_offset,
                 });
                 return Some(Action::capture());
             }
@@ -119,7 +187,9 @@ impl shader::Program<Message> for RenderCanvas {
             {
                 let drag = state.drag.take()?;
                 if button == mouse::Button::Left
+                    && drag.wipe_offset.is_none()
                     && !drag.moved
+                    && self.comparison.mode(self.frame.as_deref()) != ComparisonMode::Snapshot
                     && let Some(frame) = &self.frame
                     && let Some(at) = cursor.position_in(bounds)
                     && cursor.position_over(bounds)?.distance(drag.last) <= CLICK_SLOP
@@ -145,6 +215,13 @@ impl shader::Program<Message> for RenderCanvas {
                 return None;
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if let Some(offset) = state.drag.as_ref()?.wipe_offset {
+                    let scale = canvas_scale(state);
+                    let rect = self.wipe_rect(bounds, scale)?;
+                    let x = (position.x - bounds.x) * scale;
+                    let wipe = ((x - rect.x) / rect.width - offset).clamp(0.0, 1.0);
+                    return Some(Action::publish(Message::WipePosition(wipe)).and_capture());
+                }
                 let drag = state.drag.as_mut()?;
                 let delta = position - drag.last;
                 if !drag.moved && self.frame.is_some() && position.distance(drag.last) <= CLICK_SLOP
@@ -194,6 +271,7 @@ impl shader::Program<Message> for RenderCanvas {
     ) -> CanvasPrimitive {
         CanvasPrimitive {
             frame: self.frame.clone(),
+            comparison: self.comparison.clone(),
             exposure: self.exposure,
             transform: self.transform,
             scale_factor: Arc::clone(&state.scale_factor),
@@ -209,7 +287,17 @@ impl shader::Program<Message> for RenderCanvas {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if state.drag.is_some() {
+        if state
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.wipe_offset.is_some())
+            || (state.drag.is_none()
+                && cursor
+                    .position_in(bounds)
+                    .is_some_and(|at| self.wipe_hit(bounds, canvas_scale(state), at).is_some()))
+        {
+            mouse::Interaction::ResizingHorizontally
+        } else if state.drag.is_some() {
             mouse::Interaction::Grabbing
         } else if cursor.is_over(bounds) {
             mouse::Interaction::Grab
@@ -223,6 +311,7 @@ impl shader::Program<Message> for RenderCanvas {
 pub(crate) struct CanvasPrimitive {
     scale_factor: Arc<AtomicU32>,
     frame: Option<Arc<FrameSnapshot>>,
+    comparison: CanvasComparison,
     exposure: f32,
     transform: ViewportTransform,
     selected: Option<[u32; 2]>,
@@ -232,18 +321,27 @@ pub(crate) struct CanvasPrimitive {
 
 pub(crate) struct CanvasPipeline {
     pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
+    texture_layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
+    uniform_bindings: wgpu::BindGroup,
     target_is_srgb: bool,
     image: Option<CanvasTexture>,
+    snapshot: Option<CanvasTexture>,
+    texture_bindings: Option<CanvasBindings>,
     upload: Vec<u8>,
     glass: GlassPipeline,
 }
 
 struct CanvasTexture {
     texture: wgpu::Texture,
-    bindings: wgpu::BindGroup,
-    version: Option<u64>,
+    view: wgpu::TextureView,
+    frame: Weak<FrameSnapshot>,
+}
+
+struct CanvasBindings {
+    live: wgpu::TextureView,
+    snapshot: wgpu::TextureView,
+    group: wgpu::BindGroup,
 }
 
 fn display_bytes(
@@ -251,11 +349,13 @@ fn display_bytes(
     exposure: f32,
     target_is_srgb: bool,
     marker: [f32; 4],
-) -> [u8; 48] {
-    let mut bytes = [0; 48];
+    comparison: [f32; 4],
+) -> [u8; DISPLAY_SIZE] {
+    let mut bytes = [0; DISPLAY_SIZE];
     bytes[..16].copy_from_slice(&pack_vec4([rect.x, rect.y, rect.width, rect.height]));
     bytes[16..32].copy_from_slice(&pack_vec4([exposure, f32::from(target_is_srgb), 0.0, 0.0]));
-    bytes[32..].copy_from_slice(&pack_vec4(marker));
+    bytes[32..48].copy_from_slice(&pack_vec4(marker));
+    bytes[48..].copy_from_slice(&pack_vec4(comparison));
     bytes
 }
 
@@ -265,34 +365,35 @@ impl Pipeline for CanvasPipeline {
             label: Some("HDR preview"),
             source: wgpu::ShaderSource::Wgsl(WGSL.into()),
         });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("HDR preview bindings"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("HDR preview texture layout"),
+            entries: &[0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(48),
-                    },
-                    count: None,
+                count: None,
+            }),
+        });
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("HDR preview uniform layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(DISPLAY_SIZE as u64),
                 },
-            ],
+                count: None,
+            }],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("HDR preview pipeline layout"),
-            bind_group_layouts: &[&layout],
+            bind_group_layouts: &[&uniform_layout, &texture_layout],
             push_constant_ranges: &[],
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -318,16 +419,27 @@ impl Pipeline for CanvasPipeline {
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("HDR preview display uniforms"),
-            size: 48,
+            size: DISPLAY_SIZE as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let uniform_bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("HDR preview uniforms"),
+            layout: &uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            }],
+        });
         Self {
             pipeline,
-            layout,
+            texture_layout,
             uniforms,
+            uniform_bindings,
             target_is_srgb: format.is_srgb(),
             image: None,
+            snapshot: None,
+            texture_bindings: None,
             upload: Vec::new(),
             glass: GlassPipeline::new(device, format),
         }
@@ -335,14 +447,61 @@ impl Pipeline for CanvasPipeline {
 }
 
 impl CanvasPipeline {
-    fn upload_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &FrameSnapshot) {
+    fn bind_textures(&mut self, device: &wgpu::Device, mode: ComparisonMode) {
+        let live = if mode == ComparisonMode::Snapshot {
+            &self.snapshot
+        } else {
+            &self.image
+        };
+        let snapshot = if mode == ComparisonMode::Live {
+            live
+        } else {
+            &self.snapshot
+        };
+        let (Some(live), Some(snapshot)) = (live, snapshot) else {
+            self.texture_bindings = None;
+            return;
+        };
+        if self.texture_bindings.as_ref().is_some_and(|bindings| {
+            bindings.live == live.view && bindings.snapshot == snapshot.view
+        }) {
+            return;
+        }
+        self.texture_bindings = Some(CanvasBindings {
+            live: live.view.clone(),
+            snapshot: snapshot.view.clone(),
+            group: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("HDR preview textures"),
+                layout: &self.texture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&live.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&snapshot.view),
+                    },
+                ],
+            }),
+        });
+    }
+}
+
+impl CanvasTexture {
+    fn upload(
+        slot: &mut Option<Self>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        upload: &mut Vec<u8>,
+        frame: &Arc<FrameSnapshot>,
+    ) {
         let size = wgpu::Extent3d {
             width: frame.width,
             height: frame.height,
             depth_or_array_layers: 1,
         };
-        if self
-            .image
+        if slot
             .as_ref()
             .is_none_or(|image| image.texture.size() != size)
         {
@@ -357,42 +516,22 @@ impl CanvasPipeline {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("HDR preview texture and uniforms"),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.uniforms.as_entire_binding(),
-                    },
-                ],
-            });
-            self.image = Some(CanvasTexture {
+            *slot = Some(Self {
                 texture,
-                bindings,
-                version: None,
+                view,
+                frame: Weak::new(),
             });
-            self.upload.resize(frame.rgba.len() * 4, 0);
         }
 
-        let image = self.image.as_mut().expect("HDR texture initialized");
-        if image.version != Some(frame.version) {
-            for (bytes, &channel) in self
-                .upload
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(&frame.rgba)
-            {
+        let image = slot.as_mut().expect("HDR texture initialized");
+        if !std::ptr::eq(image.frame.as_ptr(), Arc::as_ptr(frame)) {
+            upload.resize(frame.rgba.len() * 4, 0);
+            for (bytes, &channel) in upload.as_chunks_mut::<4>().0.iter_mut().zip(&frame.rgba) {
                 *bytes = channel.to_le_bytes();
             }
             queue.write_texture(
                 image.texture.as_image_copy(),
-                &self.upload,
+                upload,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(frame.width * 16),
@@ -400,8 +539,23 @@ impl CanvasPipeline {
                 },
                 size,
             );
-            image.version = Some(frame.version);
+            image.frame = Arc::downgrade(frame);
         }
+    }
+}
+
+impl CanvasPrimitive {
+    fn mode(&self) -> ComparisonMode {
+        self.comparison.mode(self.frame.as_deref())
+    }
+
+    fn raster_frame(&self) -> Option<&Arc<FrameSnapshot>> {
+        let frame = if self.mode() == ComparisonMode::Snapshot {
+            &self.comparison.snapshot
+        } else {
+            &self.frame
+        };
+        frame.as_ref().filter(|f| f.width > 0 && f.height > 0)
     }
 }
 
@@ -428,11 +582,35 @@ impl Primitive for CanvasPrimitive {
         }
         let mut raster = *bounds * scale;
         let mut marker = [0.0; 4];
-        if let Some(frame) = &self.frame
-            && frame.width > 0
-            && frame.height > 0
+        let mode = self.mode();
+        if !self.standalone
+            && self.comparison.snapshot.is_none()
+            && pipeline.snapshot.take().is_some()
         {
-            pipeline.upload_frame(device, queue, frame);
+            pipeline.texture_bindings = None;
+        }
+        if let Some(frame) = self.raster_frame() {
+            if mode != ComparisonMode::Snapshot {
+                CanvasTexture::upload(
+                    &mut pipeline.image,
+                    device,
+                    queue,
+                    &mut pipeline.upload,
+                    frame,
+                );
+            }
+            if mode != ComparisonMode::Live
+                && let Some(snapshot) = &self.comparison.snapshot
+            {
+                CanvasTexture::upload(
+                    &mut pipeline.snapshot,
+                    device,
+                    queue,
+                    &mut pipeline.upload,
+                    snapshot,
+                );
+            }
+            pipeline.bind_textures(device, mode);
             let mut rect = self.transform.image_rect(
                 *bounds,
                 scale,
@@ -442,6 +620,7 @@ impl Primitive for CanvasPrimitive {
             rect.y += bounds.y * scale;
             raster = rect;
             if let Some([x, y]) = self.selected
+                && mode != ComparisonMode::Snapshot
                 && x < frame.width
                 && y < frame.height
             {
@@ -455,7 +634,18 @@ impl Primitive for CanvasPrimitive {
             queue.write_buffer(
                 &pipeline.uniforms,
                 0,
-                &display_bytes(rect, self.exposure, pipeline.target_is_srgb, marker),
+                &display_bytes(
+                    rect,
+                    self.exposure,
+                    pipeline.target_is_srgb,
+                    marker,
+                    [
+                        mode.shader_id(),
+                        self.comparison.wipe,
+                        self.comparison.gain,
+                        scale,
+                    ],
+                ),
             );
         }
         if let Some(glass) = &self.glass {
@@ -480,14 +670,12 @@ impl Primitive for CanvasPrimitive {
 
     fn draw(&self, pipeline: &CanvasPipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
         // The render and split layouts show at most one HDR canvas per window.
-        if self
-            .frame
-            .as_ref()
-            .is_some_and(|frame| frame.width > 0 && frame.height > 0)
-            && let Some(image) = &pipeline.image
+        if self.raster_frame().is_some()
+            && let Some(bindings) = &pipeline.texture_bindings
         {
             pass.set_pipeline(&pipeline.pipeline);
-            pass.set_bind_group(0, &image.bindings, &[]);
+            pass.set_bind_group(0, &pipeline.uniform_bindings, &[]);
+            pass.set_bind_group(1, &bindings.group, &[]);
             pass.draw(0..3, 0..1);
         }
         // iced finishes its HDR pass before invoking the depth-backed pass.
@@ -529,14 +717,104 @@ mod tests {
     }
 
     #[test]
+    fn split_divider_drags_at_hidpi_without_picking_a_pixel() {
+        let bounds = Rectangle::new(Point::new(10.5, 5.5), Size::new(200.0, 180.0));
+        for scale in [1.0_f32, 1.25, 2.0] {
+            let canvas = RenderCanvas {
+                frame: Some(test_frame(4, 1, [[0.0; 3]; 4])),
+                comparison: CanvasComparison {
+                    snapshot: Some(test_frame(2, 1, [[0.0; 3]; 2])),
+                    mode: ComparisonMode::Wipe,
+                    wipe: 0.5,
+                    gain: 1.0,
+                },
+                exposure: 0.0,
+                transform: ViewportTransform::default(),
+                mode: InteractionMode::Camera,
+                selected: None,
+                glass: None,
+                standalone: false,
+            };
+            let mut state = CanvasState {
+                scale_factor: Arc::new(AtomicU32::new(scale.to_bits())),
+                ..Default::default()
+            };
+            let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+            let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+            let divider = Point::new(bounds.x + 102.0, bounds.y + 90.0);
+            let mut send = |event, position| {
+                let (message, _, status) = shader::Program::update(
+                    &canvas,
+                    &mut state,
+                    &event,
+                    bounds,
+                    mouse::Cursor::Available(position),
+                )
+                .unwrap()
+                .into_inner();
+                assert_eq!(status, iced::event::Status::Captured);
+                message
+            };
+            assert!(send(press.clone(), divider).is_none());
+            assert!(send(release.clone(), divider).is_none());
+            assert!(send(press.clone(), divider).is_none());
+            for (dx, expected) in [(50.0, 0.75), (220.0, 1.0), (-220.0, 0.0)] {
+                let position = divider + Vector::new(dx, 0.0);
+                let message = send(
+                    Event::Mouse(mouse::Event::CursorMoved { position }),
+                    position,
+                );
+                assert!(
+                    matches!(message, Some(Message::WipePosition(value)) if (value - expected).abs() < 1e-6)
+                );
+            }
+            assert!(send(release.clone(), divider).is_none());
+            let pixel = Point::new(bounds.x + 20.0, bounds.y + 90.0);
+            assert!(send(press.clone(), pixel).is_none());
+            assert!(matches!(
+                send(release.clone(), pixel),
+                Some(Message::InspectPixel {
+                    pixel: [0, 0],
+                    generation: 1
+                })
+            ));
+        }
+    }
+
+    #[test]
     fn display_uniform_has_little_endian_floats_at_wgsl_offsets() {
         let rect = Rectangle::new(Point::new(1.0, -2.0), Size::new(3.0, 4.0));
-        let bytes = display_bytes(rect, -3.5, true, [5.0, 6.0, 2.0, 1.0]);
-        let floats: [f32; 12] =
+        let bytes = display_bytes(
+            rect,
+            -3.5,
+            true,
+            [5.0, 6.0, 2.0, 1.0],
+            [3.0, 0.25, 16.0, 2.0],
+        );
+        let floats: [f32; 16] =
             std::array::from_fn(|i| f32::from_le_bytes(bytes.as_chunks::<4>().0[i]));
         assert_eq!(
             floats,
-            [1.0, -2.0, 3.0, 4.0, -3.5, 1.0, 0.0, 0.0, 5.0, 6.0, 2.0, 1.0]
+            [
+                1.0, -2.0, 3.0, 4.0, -3.5, 1.0, 0.0, 0.0, 5.0, 6.0, 2.0, 1.0, 3.0, 0.25, 16.0, 2.0
+            ]
+        );
+        let module = wgpu::naga::front::wgsl::parse_str(WGSL).unwrap();
+        let display = module
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("Display"))
+            .unwrap()
+            .1;
+        let wgpu::naga::TypeInner::Struct { members, span } = &display.inner else {
+            panic!("Display must be a struct");
+        };
+        assert_eq!(*span as usize, DISPLAY_SIZE);
+        assert!(
+            members
+                .iter()
+                .map(|member| member.offset)
+                .eq([0, 16, 32, 48])
         );
     }
 
@@ -615,6 +893,10 @@ mod tests {
         let adapter = match adapter {
             Ok(adapter) => adapter,
             Err(wgpu::RequestAdapterError::NotFound { .. }) => {
+                assert!(
+                    std::env::var_os("PHYSALIS_REQUIRE_GPU").is_none(),
+                    "PHYSALIS_REQUIRE_GPU is set but no wgpu adapter is available"
+                );
                 eprintln!("Skipping HDR readback: no wgpu adapter available");
                 return;
             }
@@ -623,8 +905,10 @@ mod tests {
 
         let (device, queue) = runtime
             .block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                required_limits:
-                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+                required_limits: wgpu::Limits {
+                    max_bind_groups: 2,
+                    ..wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
+                },
                 ..Default::default()
             }))
             .expect("create offscreen render device");
@@ -663,11 +947,10 @@ mod tests {
                 &mut pipeline,
                 format,
             );
+            comparison_modes_match_hdr_reference(&device, &queue, &mut pipeline, format);
+            eprintln!("HDR, Glass-Box and all A/B modes passed on {format:?}");
         }
-        eprintln!(
-            "HDR and Glass-Box readback passed on {:?}",
-            adapter.get_info()
-        );
+        eprintln!("Offscreen adapter: {:?}", adapter.get_info());
     }
 
     fn render_offscreen(
@@ -678,26 +961,11 @@ mod tests {
         pixels: [[f32; 3]; 4],
         exposure: f32,
     ) -> Vec<u8> {
-        let frame = FrameSnapshot {
-            generation: 1,
-            version: pipeline
-                .image
-                .as_ref()
-                .and_then(|image| image.version)
-                .unwrap_or(0)
-                + 1,
-            width: pixels.len() as u32,
-            height: 1,
-            spp: 1,
-            samples_per_second: 0.0,
-            rgba: pixels
-                .into_iter()
-                .flat_map(|[r, g, b]| [r, g, b, 1.0])
-                .collect(),
-        };
+        let frame = test_frame(pixels.len() as u32, 1, pixels);
         let size = Size::new(frame.width, frame.height);
         let primitive = CanvasPrimitive {
-            frame: Some(Arc::new(frame)),
+            frame: Some(frame),
+            comparison: CanvasComparison::default(),
             exposure,
             transform: ViewportTransform::default(),
             scale_factor: Arc::default(),
@@ -706,6 +974,110 @@ mod tests {
             selected: None,
         };
         readback_canvas(device, queue, pipeline, format, size, &primitive)
+    }
+
+    fn test_frame(
+        width: u32,
+        height: u32,
+        pixels: impl IntoIterator<Item = [f32; 3]>,
+    ) -> Arc<FrameSnapshot> {
+        Arc::new(FrameSnapshot {
+            generation: 1,
+            version: 1,
+            width,
+            height,
+            spp: 1,
+            samples_per_second: 0.0,
+            rgba: pixels
+                .into_iter()
+                .flat_map(|[r, g, b]| [r, g, b, 1.0])
+                .collect(),
+        })
+    }
+
+    fn comparison_modes_match_hdr_reference(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipeline: &mut CanvasPipeline,
+        format: wgpu::TextureFormat,
+    ) {
+        let a = [[0.25, 0.5, 2.0], [3.0, 0.25, 0.0]];
+        let b = [
+            [0.25, 0.5, 2.0],
+            [1.0, 0.25, 0.5],
+            [0.5, 1.0, 0.0],
+            [1.0, 4.0, 0.25],
+        ];
+        let mut primitive = CanvasPrimitive {
+            frame: Some(test_frame(4, 1, b)),
+            comparison: CanvasComparison {
+                snapshot: Some(test_frame(2, 1, a)),
+                mode: ComparisonMode::Live,
+                wipe: 0.5,
+                gain: 4.0,
+            },
+            exposure: -0.75,
+            transform: ViewportTransform::default(),
+            scale_factor: Arc::default(),
+            glass: None,
+            standalone: false,
+            selected: None,
+        };
+        let dimensions = Size::new(64, 16);
+        let read = |pipeline: &mut CanvasPipeline, primitive: &CanvasPrimitive| {
+            readback_canvas(device, queue, pipeline, format, dimensions, primitive)
+        };
+        let check = |bytes: &[u8], x: usize, expected: [f32; 3]| {
+            let offset = (8 * 64 + x) * 4;
+            let pixel = &bytes[offset..offset + 4];
+            for (&actual, expected) in pixel.iter().zip(expected) {
+                assert!(
+                    actual.abs_diff((expected * 255.0).round() as u8) <= 1,
+                    "{format:?}, x={x}, {pixel:?} differs from the reference"
+                );
+            }
+            assert_eq!(pixel[3], 255);
+        };
+        let preview = |rgb| preview_srgb(Rgb::from_array(rgb), -0.75);
+        let difference = |a: [f32; 3], b: [f32; 3]| {
+            preview(std::array::from_fn(|channel| {
+                (a[channel] - b[channel]).abs() * 4.0
+            }))
+        };
+        let live = read(pipeline, &primitive);
+        check(&live, 8, preview(b[0]));
+        check(&live, 56, preview(b[3]));
+
+        primitive.comparison.mode = ComparisonMode::Snapshot;
+        let snapshot = read(pipeline, &primitive);
+        check(&snapshot, 24, preview(a[0]));
+        check(&snapshot, 40, preview(a[1]));
+        assert_eq!(&snapshot[..4], &[0; 4], "A preserves its own aspect ratio");
+
+        primitive.comparison.mode = ComparisonMode::Wipe;
+        let wipe = read(pipeline, &primitive);
+        check(&wipe, 24, preview(a[0]));
+        check(&wipe, 32, [0.85, 0.96, 0.93]);
+        check(&wipe, 34, preview(b[2]));
+        check(&wipe, 63, preview(b[3]));
+        primitive.comparison.wipe = 0.0;
+        check(&read(pipeline, &primitive), 8, preview(b[0]));
+        primitive.comparison.wipe = 1.0;
+        check(&read(pipeline, &primitive), 56, preview(a[1]));
+
+        primitive.comparison.mode = ComparisonMode::Difference;
+        let diff = read(pipeline, &primitive);
+        for (i, rgb) in b.into_iter().enumerate() {
+            check(&diff, i * 16 + 8, difference(a[i / 2], rgb));
+        }
+        primitive.comparison.snapshot = Some(test_frame(2, 1, [[0.0; 3]; 2]));
+        check(&read(pipeline, &primitive), 8, difference([0.0; 3], b[0]));
+        primitive.comparison.snapshot = None;
+        assert_eq!(
+            read(pipeline, &primitive),
+            live,
+            "missing A falls back to B"
+        );
     }
 
     fn overlay_preserves_the_render_and_depth_tests_lines(
@@ -739,6 +1111,7 @@ mod tests {
                 samples_per_second: 0.0,
                 rgba: vec![0.25; 16 * 16 * 4],
             })),
+            comparison: CanvasComparison::default(),
             exposure: 0.0,
             transform: ViewportTransform::default(),
             scale_factor: Arc::default(),
