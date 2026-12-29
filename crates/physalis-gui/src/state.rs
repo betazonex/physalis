@@ -9,6 +9,7 @@ use physalis_render::{PixelTrace, RenderConfig, SamplerKind};
 use physalis_scene::{Camera, Scene, presets};
 
 use crate::camera_controller::CameraController;
+use crate::comparison::{Comparison, ComparisonMode, SnapshotMetadata};
 use crate::diagnostics_plots::{Curve, PolarOptions};
 use crate::diagnostics_worker::{DiagnosticsUpdate, DiagnosticsWorker, FurnaceData, PolarData};
 use crate::file_io::{FileAction, FileDialog, FileJob, FileOutcome};
@@ -17,6 +18,7 @@ use crate::glass_viewport::GlassView;
 use crate::material::{Compiler, Parameter, Prepared, QuickPreset};
 use crate::render_canvas::{EXPOSURE_RANGE, Gesture, InteractionMode};
 use crate::settings::{Number, NumberInputs, Settings};
+use crate::shortcuts::{self, Shortcut};
 use crate::viewport::ViewportTransform;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -91,6 +93,13 @@ impl fmt::Display for ScenePreset {
 
 #[derive(Clone)]
 pub(crate) enum Message {
+    Shortcut(Shortcut),
+    CaptureSnapshot,
+    ClearSnapshot,
+    ComparisonSelected(ComparisonMode),
+    ToggleComparison,
+    WipePosition(f32),
+    DifferenceGain(f32),
     ViewportSelected(ViewportMode),
     SplitViewToggled(bool),
     InspectorTabSelected(InspectorTab),
@@ -125,6 +134,7 @@ pub(crate) enum Message {
     GlassGesture(Gesture),
     MatchRenderCamera,
     InspectPixel { pixel: [u32; 2], generation: u64 },
+    ClearPixel,
     InspectSpp(u32),
     TraceUpdate(TraceUpdate),
     SelectSample(usize),
@@ -169,6 +179,7 @@ impl PixelInspector {
 }
 
 pub(crate) struct AppState {
+    pub(crate) comparison: Comparison,
     pub(crate) viewport_mode: ViewportMode,
     pub(crate) split_view: bool,
     pub(crate) inspector_tab: InspectorTab,
@@ -228,6 +239,7 @@ impl AppState {
         let mut camera = CameraController::new(Camera::default());
         camera.sync_resolution(settings.config.width, settings.config.height);
         Self {
+            comparison: Comparison::default(),
             viewport_mode: ViewportMode::default(),
             split_view: false,
             inspector_tab: InspectorTab::default(),
@@ -283,7 +295,7 @@ impl AppState {
             |_| Subscription::none(),
             |worker| worker.subscription().map(Message::TraceUpdate),
         );
-        Subscription::batch([render, diagnostics, trace])
+        Subscription::batch([render, diagnostics, trace, shortcuts::subscription()])
     }
 
     pub(crate) fn pixel_marker(&self) -> Option<[u32; 2]> {
@@ -291,7 +303,7 @@ impl AppState {
         self.pixel_inspector.pixel
     }
 
-    fn current_frame(&self) -> Option<&Arc<FrameSnapshot>> {
+    pub(crate) fn current_frame(&self) -> Option<&Arc<FrameSnapshot>> {
         self.frame.as_ref().filter(|frame| {
             !self.compiler.pending
                 && self.compiler.prepared.is_some()
@@ -332,6 +344,9 @@ impl AppState {
     }
 
     pub(crate) fn update(&mut self, message: Message, dialog: &impl FileDialog) -> Task<Message> {
+        if let Message::Shortcut(shortcut) = message {
+            return shortcuts::dispatch(shortcut);
+        }
         let file = self.reduce(message).map_or_else(Task::none, |job| {
             let selection = dialog.choose(job.action());
             Task::perform(job.run(selection), Message::FileCompleted)
@@ -341,6 +356,31 @@ impl AppState {
 
     fn reduce(&mut self, message: Message) -> Option<FileJob> {
         match message {
+            Message::Shortcut(_) => {
+                unreachable!("shortcuts are dispatched through the widget tree")
+            }
+            Message::CaptureSnapshot => {
+                if let Some(frame) = self.current_frame() {
+                    self.comparison.capture(
+                        Arc::clone(frame),
+                        SnapshotMetadata {
+                            scene: self.preset.map_or_else(
+                                || "Imported scene".into(),
+                                |preset| preset.to_string(),
+                            ),
+                            exposure: self.settings.exposure,
+                            mis: self.settings.config.enable_mis,
+                            nee: self.settings.config.enable_nee,
+                            multiscatter: self.settings.multiscatter,
+                        },
+                    );
+                }
+            }
+            Message::ClearSnapshot => self.comparison.clear(),
+            Message::ComparisonSelected(mode) => self.comparison.select(mode),
+            Message::ToggleComparison => self.comparison.toggle(),
+            Message::WipePosition(value) => self.comparison.set_wipe(value),
+            Message::DifferenceGain(value) => self.comparison.set_gain(value),
             Message::ViewportSelected(mode) => {
                 self.viewport_mode = mode;
                 self.split_view = false;
@@ -497,6 +537,12 @@ impl AppState {
                     self.pixel_inspector.spp = spp;
                     self.request_trace();
                 }
+            }
+            Message::ClearPixel => {
+                self.pixel_inspector.pixel = None;
+                self.pixel_inspector.sample = 0;
+                self.pixel_inspector.bounce = None;
+                self.request_trace();
             }
             Message::TraceUpdate(update) => self.apply_trace(update),
             Message::SelectSample(sample) => {

@@ -8,6 +8,7 @@ use physalis_bsdf::{LobeKind, OpenPbrParams};
 use physalis_gui::trace_worker::INSPECT_SPP;
 use physalis_render::{BounceTrace, LightSource, SamplerKind, TerminateReason};
 
+use crate::comparison::{ComparisonMode, GAIN_RANGE, WIPE_RANGE};
 use crate::glass_geometry::lobe_color;
 
 use crate::diagnostics_plots::{
@@ -90,28 +91,22 @@ fn view(state: &AppState) -> Element<'_, Message> {
         .spacing(8)
         .padding(8)
         .height(Fill);
-    let workspace = if state.inspector_tab == InspectorTab::Diagnostics {
-        workspace.push(diagnostics_panel(state))
-    } else {
-        workspace
-    };
     let status = container(
-        row![
+        column![
             text(state.status())
                 .font(fonts::MONO)
                 .size(12)
                 .color(ACCENT),
-            space::horizontal(),
-            text(if state.split_view {
-                "Split view"
-            } else {
-                state.viewport_mode.label()
-            })
-            .font(fonts::MONO)
-            .size(12)
-            .color(MUTED),
+            row![
+                shortcut_hint("Space Pause/Resume · R Reset camera"),
+                shortcut_hint("A Toggle A/B · C Capture A"),
+                shortcut_hint("1 Render · 2 3D Glass-Box · 3 Overlay · 4 Split"),
+                shortcut_hint("Esc Clear pixel"),
+            ]
+            .spacing(12)
+            .wrap(),
         ]
-        .spacing(12),
+        .spacing(3),
     )
     .padding([7, 16])
     .width(Fill)
@@ -121,7 +116,12 @@ fn view(state: &AppState) -> Element<'_, Message> {
         .into()
 }
 
+fn shortcut_hint(label: &'static str) -> Element<'static, Message> {
+    text(label).font(fonts::MONO).size(11).color(MUTED).into()
+}
+
 fn render_viewport(state: &AppState, overlay: bool) -> Element<'_, Message> {
+    let comparison_mode = state.comparison.mode();
     let pause = if state.paused { "Resume" } else { "Pause" };
     let controls = row![
         selection(pause, state.paused, Message::TogglePause),
@@ -140,16 +140,20 @@ fn render_viewport(state: &AppState, overlay: bool) -> Element<'_, Message> {
             state.interaction_mode == InteractionMode::Camera,
             Message::InteractionMode(InteractionMode::Camera)
         ),
-        space::horizontal(),
         selection("Fit", false, Message::Fit),
         selection("1:1", false, Message::OneToOne),
         selection("Reset camera", false, Message::ResetCamera),
     ]
-    .spacing(4);
-    let hint = match state.interaction_mode {
-        InteractionMode::Image => "Click to inspect. Drag to pan. Scroll to zoom.",
-        InteractionMode::Camera => {
-            "Click to inspect. Drag to orbit. Right-drag to pan. Scroll to dolly."
+    .spacing(4)
+    .wrap();
+    let hint = match (comparison_mode, state.interaction_mode) {
+        (ComparisonMode::Snapshot, InteractionMode::Image) => "Drag to pan. Scroll to zoom.",
+        (ComparisonMode::Snapshot, InteractionMode::Camera) => {
+            "Drag to orbit the live camera. Right-drag to pan. Scroll to dolly."
+        }
+        (_, InteractionMode::Image) => "Click to inspect B. Drag to pan. Scroll to zoom.",
+        (_, InteractionMode::Camera) => {
+            "Click to inspect B. Drag to orbit. Right-drag to pan. Scroll to dolly."
         }
     };
     let view_options = container(
@@ -166,28 +170,136 @@ fn render_viewport(state: &AppState, overlay: bool) -> Element<'_, Message> {
             .align_y(alignment::Vertical::Center),
             interactions,
             text(hint).size(12).color(MUTED),
+            comparison_controls(state, overlay),
         ]
         .spacing(5),
     )
     .padding(8)
     .width(Fill)
     .style(|_| surface(CHROME));
-    let canvas = shader(RenderCanvas {
-        frame: state.frame.clone(),
-        exposure: state.settings.exposure,
-        transform: state.transform,
-        mode: state.interaction_mode,
-        selected: state.pixel_marker(),
-        glass: overlay.then(|| state.glass_view(true)).flatten(),
-        standalone: false,
-    })
-    .width(Fill)
-    .height(Fill);
+    let canvas: Element<'_, Message> =
+        if state.frame.is_some() || comparison_mode == ComparisonMode::Snapshot {
+            shader(RenderCanvas {
+                frame: state.frame.clone(),
+                comparison: (&state.comparison).into(),
+                exposure: state.settings.exposure,
+                transform: state.transform,
+                mode: state.interaction_mode,
+                selected: state.pixel_marker(),
+                glass: (overlay && comparison_mode == ComparisonMode::Live)
+                    .then(|| state.glass_view(true))
+                    .flatten(),
+                standalone: false,
+            })
+            .width(Fill)
+            .height(Fill)
+            .into()
+        } else {
+            container(text(state.status()).color(MUTED).size(14))
+                .center(Fill)
+                .padding(16)
+                .into()
+        };
     container(column![view_options, canvas].height(Fill))
         .width(Fill)
         .height(Fill)
         .style(|_| surface(VIEWPORT))
         .into()
+}
+
+fn comparison_controls(state: &AppState, overlay: bool) -> Element<'_, Message> {
+    let comparison = &state.comparison;
+    let snapshot = comparison.snapshot();
+    let modes = if snapshot.is_some() {
+        &ComparisonMode::ALL[..]
+    } else {
+        &ComparisonMode::ALL[..1]
+    };
+    let controls = row![
+        pick_list(modes, Some(comparison.mode()), Message::ComparisonSelected).text_size(14),
+        button(
+            text(if snapshot.is_some() {
+                "Recapture A"
+            } else {
+                "Capture A"
+            })
+            .size(14)
+        )
+        .on_press_maybe(state.current_frame().map(|_| Message::CaptureSnapshot)),
+        button(text("Clear A").size(14)).on_press_maybe(snapshot.map(|_| Message::ClearSnapshot)),
+    ]
+    .spacing(5)
+    .wrap();
+    let mut panel = column![controls].spacing(5);
+    if let Some(snapshot) = snapshot {
+        let frame = &snapshot.frame;
+        let metadata = &snapshot.metadata;
+        let on_off = |value| if value { "on" } else { "off" };
+        panel = panel.push(
+            text(format!(
+                "A · {} · {}×{} · {} SPP · {:+.1} EV at capture\nMIS {} · NEE {} · Multiscatter {}",
+                metadata.scene,
+                frame.width,
+                frame.height,
+                frame.spp,
+                metadata.exposure,
+                on_off(metadata.mis),
+                on_off(metadata.nee),
+                on_off(metadata.multiscatter)
+            ))
+            .font(fonts::MONO)
+            .size(11)
+            .color(ACCENT),
+        );
+        if comparison.dimensions_differ(state.frame.as_deref()) {
+            panel = panel.push(shortcut_hint(
+                "A and B differ in size. Split and difference align by image position.",
+            ));
+        }
+        if overlay && comparison.mode() != ComparisonMode::Live {
+            panel = panel.push(shortcut_hint("Glass-Box overlay is available in Live (B)."));
+        }
+    } else {
+        panel = panel.push(shortcut_hint(if state.current_frame().is_some() {
+            "No snapshot. Capture a frame to compare."
+        } else {
+            "Snapshot capture will be available after the first frame."
+        }));
+    }
+    match comparison.mode() {
+        ComparisonMode::Wipe => {
+            panel = panel.push(
+                row![
+                    shortcut_hint("A"),
+                    slider(WIPE_RANGE, comparison.wipe(), Message::WipePosition).step(0.01_f32),
+                    shortcut_hint("B"),
+                    shortcut_hint("Drag divider"),
+                    text(format!("{:.0}%", comparison.wipe() * 100.0))
+                        .font(fonts::MONO)
+                        .size(12)
+                        .width(32),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            );
+        }
+        ComparisonMode::Difference => {
+            panel = panel.push(
+                row![
+                    shortcut_hint("|A − B| gain"),
+                    slider(GAIN_RANGE, comparison.gain(), Message::DifferenceGain).step(0.25_f32),
+                    text(format!("{:.2}×", comparison.gain()))
+                        .font(fonts::MONO)
+                        .size(12)
+                        .width(48),
+                ]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+            );
+        }
+        _ => {}
+    }
+    panel.into()
 }
 
 fn glass_viewport(state: &AppState) -> Element<'_, Message> {
@@ -205,6 +317,7 @@ fn glass_viewport(state: &AppState) -> Element<'_, Message> {
     .style(|_| surface(CHROME));
     let canvas = shader(RenderCanvas {
         frame: None,
+        comparison: Default::default(),
         exposure: 0.0,
         transform: Default::default(),
         mode: InteractionMode::Camera,
@@ -240,7 +353,7 @@ fn scene_toolbar(state: &AppState) -> Element<'_, Message> {
                 .on_press_maybe((!state.file_busy()).then_some(Message::File(action))),
         );
     }
-    let mut contents = column![actions].spacing(5);
+    let mut contents = column![actions.wrap()].spacing(5);
     if let Some(status) = &state.file_status {
         contents = contents.push(text(status).size(13).color(MUTED));
     }
@@ -267,13 +380,14 @@ fn inspector(state: &AppState) -> Element<'_, Message> {
             toggler(state.settings.multiscatter)
                 .label("Multiscatter")
                 .on_toggle(Message::Multiscatter),
+            diagnostics_panel(state),
             material_panel(state),
         ]
         .spacing(10)
         .into(),
         InspectorTab::PathInspector => path_inspector(state),
     };
-    container(column![tabs, scrollable(panel).height(Fill)].spacing(14))
+    container(column![tabs.wrap(), scrollable(panel).height(Fill)].spacing(10))
         .padding(12)
         .width(335)
         .height(Fill)
@@ -620,13 +734,7 @@ fn diagnostics_panel(state: &AppState) -> Element<'_, Message> {
         furnace = furnace.push(text(state.diagnostics_status()).size(12).color(MUTED));
     }
 
-    container(scrollable(
-        column![polar, furnace].spacing(16).padding([8, 10]),
-    ))
-    .width(332)
-    .height(Fill)
-    .style(|_| surface(VIEWPORT))
-    .into()
+    column![polar, furnace].spacing(16).width(Fill).into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

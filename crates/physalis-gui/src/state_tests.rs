@@ -29,6 +29,97 @@ fn finish_compile(state: &mut AppState) {
     state.reduce(Message::Compiled(job.revision, job.run()));
 }
 
+#[test]
+fn comparison_captures_only_the_current_frame_and_keeps_hdr_and_metadata_frozen() {
+    let mut state = paused_state();
+    let make_frame = |generation, version, width, height| {
+        Arc::new(FrameSnapshot {
+            generation,
+            version,
+            width,
+            height,
+            spp: version as u32,
+            samples_per_second: 0.0,
+            rgba: [3.5, 0.25, 0.5, 1.0].repeat((width * height) as usize),
+        })
+    };
+    state.reduce(Message::ComparisonSelected(ComparisonMode::Wipe));
+    state.reduce(Message::ToggleComparison);
+    state.reduce(Message::CaptureSnapshot);
+    assert!(state.comparison.snapshot().is_none());
+    assert_eq!(state.comparison.mode(), ComparisonMode::Live);
+
+    let first = make_frame(state.generation, 1, 2, 3);
+    state.reduce(Message::Exposure(2.0));
+    state.reduce(Message::FrameUpdate(RenderUpdate::Frame(Arc::clone(
+        &first,
+    ))));
+    state.reduce(Message::CaptureSnapshot);
+    let snapshot = state.comparison.snapshot().unwrap();
+    assert!(Arc::ptr_eq(&snapshot.frame, &first));
+    assert_eq!(snapshot.frame.rgba[0..4], [3.5, 0.25, 0.5, 1.0]);
+    assert_eq!(snapshot.metadata.scene, "Material Ball");
+    assert_eq!(snapshot.metadata.exposure, 2.0);
+    assert_eq!(snapshot.metadata.nee, state.settings.config.enable_nee);
+    assert_eq!(snapshot.metadata.mis, state.settings.config.enable_mis);
+    assert_eq!(snapshot.metadata.multiscatter, state.settings.multiscatter);
+    assert!(!state.comparison.dimensions_differ(state.frame.as_deref()));
+
+    for mode in ComparisonMode::ALL {
+        state.reduce(Message::ComparisonSelected(mode));
+        assert_eq!(state.comparison.mode(), mode);
+    }
+    state.reduce(Message::ToggleComparison);
+    assert_eq!(state.comparison.mode(), ComparisonMode::Snapshot);
+    state.reduce(Message::ToggleComparison);
+    assert_eq!(state.comparison.mode(), ComparisonMode::Live);
+    state.reduce(Message::ComparisonSelected(ComparisonMode::Wipe));
+    state.reduce(Message::Exposure(-1.0));
+    state.reduce(Message::Nee(!state.settings.config.enable_nee));
+    state.reduce(Message::CaptureSnapshot);
+    assert!(Arc::ptr_eq(
+        &state.comparison.snapshot().unwrap().frame,
+        &first
+    ));
+    let next = make_frame(state.generation, 2, 3, 2);
+    state.reduce(Message::FrameUpdate(RenderUpdate::Frame(Arc::clone(&next))));
+    assert!(state.comparison.dimensions_differ(state.frame.as_deref()));
+    assert_eq!(state.comparison.snapshot().unwrap().metadata.exposure, 2.0);
+    state.reduce(Message::CaptureSnapshot);
+    assert_eq!(state.comparison.mode(), ComparisonMode::Wipe);
+    let snapshot = state.comparison.snapshot().unwrap();
+    assert!(Arc::ptr_eq(&snapshot.frame, &next));
+    assert_eq!(snapshot.frame.spp, 2);
+    assert_eq!(snapshot.metadata.exposure, -1.0);
+    assert_eq!(snapshot.metadata.nee, state.settings.config.enable_nee);
+    assert!(!state.comparison.dimensions_differ(state.frame.as_deref()));
+    state.reduce(Message::ClearSnapshot);
+    assert!(state.comparison.snapshot().is_none());
+    assert_eq!(state.comparison.mode(), ComparisonMode::Live);
+}
+
+#[test]
+fn clear_pixel_invalidates_the_pending_trace_and_overlay() {
+    let mut state = paused_state();
+    state.pixel_inspector.pixel = Some([4, 8]);
+    state.request_trace();
+    let id = state.pixel_inspector.revision;
+    state.reduce(Message::ClearPixel);
+    state.reduce(Message::TraceUpdate(TraceUpdate {
+        id,
+        result: Ok(Arc::new(PixelTrace {
+            x: 4,
+            y: 8,
+            radiance: Rgb::ZERO,
+            samples: vec![],
+        })),
+    }));
+    assert!(state.pixel_inspector.pixel.is_none());
+    assert!(state.pixel_inspector.trace.is_none());
+    assert!(state.pixel_inspector.lines.is_empty());
+    assert!(state.pixel_inspector.status.is_none());
+}
+
 fn assert_diagnostics_uses_render_material(state: &AppState) -> Arc<OpenPbrBsdf> {
     let target = state.diagnostics_target.as_ref().unwrap();
     let scene = &state.compiler.prepared.as_ref().unwrap().scene;

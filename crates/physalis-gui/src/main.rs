@@ -4,6 +4,7 @@
 
 mod app;
 mod camera_controller;
+mod comparison;
 mod diagnostics_plots;
 mod diagnostics_worker;
 mod file_io;
@@ -13,6 +14,7 @@ mod glass_viewport;
 mod material;
 mod render_canvas;
 mod settings;
+mod shortcuts;
 mod state;
 mod viewport;
 
