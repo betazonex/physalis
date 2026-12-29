@@ -4,6 +4,8 @@
 
 mod app;
 mod camera_controller;
+mod diagnostics_plots;
+mod diagnostics_worker;
 mod file_io;
 mod fonts;
 mod material;

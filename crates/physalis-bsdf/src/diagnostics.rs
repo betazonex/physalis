@@ -6,6 +6,15 @@ use physalis_math::{IndependentSampler, Rgb, Sampler, Vec3};
 
 use crate::{BsdfEval, LobeKind, OpenPbrBsdf, TransportMode};
 
+/// Default White Furnace angles in degrees, excluding exact grazing.
+pub const FURNACE_ANGLES_DEGREES: [f32; 8] = [0.0, 30.0, 60.0, 80.0, 100.0, 120.0, 150.0, 180.0];
+
+/// Default Monte Carlo trials per angle for a refined White Furnace sweep.
+pub const FURNACE_SPP: u32 = 8192;
+
+/// Default White Furnace sampling seed.
+pub const FURNACE_SEED: u64 = 0;
+
 /// An angular cross-section in the local XZ plane.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LobeSlice {
@@ -47,25 +56,67 @@ pub fn lobe_cross_section(
     if sample_count == 0 {
         return None;
     }
-    let cosine = incident.z.abs();
     let samples = (0..sample_count)
         .map(|i| {
-            let angle = -PI + TAU * ((i as f32 + 0.5) / sample_count as f32);
-            let outgoing = plane_direction(angle);
-            let breakdown = bsdf.eval_lobes(outgoing, incident);
-            LobeSample {
-                angle,
-                outgoing,
-                value: breakdown.total,
-                breakdown,
-                cosine_weighted: BsdfEval {
-                    total: breakdown.total * cosine,
-                    lobes: breakdown.lobes.map(|lobes| lobes.scaled(cosine)),
-                },
-            }
+            let angle = midpoint_angle(i, sample_count);
+            lobe_sample(bsdf, incident, angle, plane_direction(angle))
         })
         .collect();
     Some(LobeSlice { incident, samples })
+}
+
+/// Samples a cross-section with a uniform baseline plus extra points around
+/// continuous GGX reflection and transmission peaks.
+///
+/// Uses the same incident angles and validity rules as [lobe_cross_section].
+/// Samples are sorted by signed outgoing angle in [-π, π), with exact mirror
+/// and Snell directions taking precedence over coincident baseline samples.
+#[must_use]
+pub fn adaptive_lobe_cross_section(
+    bsdf: &OpenPbrBsdf,
+    theta_i: f32,
+    baseline_samples: u32,
+) -> Option<LobeSlice> {
+    let incident = reference_direction(theta_i)?;
+    if baseline_samples == 0 {
+        return None;
+    }
+    let mut directions = Vec::with_capacity(baseline_samples as usize);
+    bsdf.polar_specular_directions(incident, |outgoing| {
+        let angle = outgoing.x.atan2(outgoing.z);
+        directions.push((if angle == PI { -PI } else { angle + 0.0 }, outgoing));
+    });
+    directions.extend((0..baseline_samples).map(|i| {
+        let angle = midpoint_angle(i, baseline_samples);
+        (angle, plane_direction(angle))
+    }));
+    // Stable sorting retains the exact peak before refinements and midpoints.
+    directions.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+    directions.dedup_by(|(a, _), (b, _)| *a == *b);
+    let samples = directions
+        .into_iter()
+        .map(|(angle, outgoing)| lobe_sample(bsdf, incident, angle, outgoing))
+        .collect();
+    Some(LobeSlice { incident, samples })
+}
+
+fn midpoint_angle(index: u32, count: u32) -> f32 {
+    -PI + TAU * ((index as f32 + 0.5) / count as f32)
+}
+
+fn lobe_sample(bsdf: &OpenPbrBsdf, incident: Vec3, angle: f32, outgoing: Vec3) -> LobeSample {
+    let cosine = incident.z.abs();
+    let breakdown = bsdf.eval_lobes(outgoing, incident);
+    LobeSample {
+        angle,
+        outgoing,
+        value: breakdown.total,
+        breakdown,
+        cosine_weighted: BsdfEval {
+            total: breakdown.total * cosine,
+            lobes: breakdown.lobes.map(|lobes| lobes.scaled(cosine)),
+        },
+    }
 }
 
 /// A discrete scattering event in a smooth material.
@@ -136,32 +187,85 @@ pub fn white_furnace(
     sample_count: u32,
     seed: u64,
 ) -> Option<FurnaceReport> {
+    furnace_sweep::<false>(bsdf, angles, sample_count, seed, || false).map(|sweep| sweep.report)
+}
+
+/// White Furnace results with standard error measured directly on luminance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FurnaceSweep {
+    /// RGB estimates and energy-conservation statistics.
+    pub report: FurnaceReport,
+    /// Per-angle standard error of luminance, accounting for RGB covariance.
+    pub luminance_standard_error: Vec<f32>,
+}
+
+/// Evaluates the same sweep as [white_furnace], checking for cancellation before
+/// each Monte Carlo trial. Returns None on cancellation or invalid inputs.
+#[must_use]
+pub fn white_furnace_with_cancel_check(
+    bsdf: &OpenPbrBsdf,
+    angles: &[f32],
+    sample_count: u32,
+    seed: u64,
+    cancelled: impl FnMut() -> bool,
+) -> Option<FurnaceSweep> {
+    furnace_sweep::<true>(bsdf, angles, sample_count, seed, cancelled)
+}
+
+fn furnace_sweep<const LUMINANCE: bool>(
+    bsdf: &OpenPbrBsdf,
+    angles: &[f32],
+    sample_count: u32,
+    seed: u64,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<FurnaceSweep> {
     if sample_count < 2 || angles.is_empty() {
         return None;
     }
-    let samples: Vec<_> = angles
-        .iter()
-        .map(|&angle| {
-            let outgoing = reference_direction(angle)?;
-            Some(furnace_at(bsdf, outgoing, sample_count, seed))
-        })
-        .collect::<Option<_>>()?;
+    let mut samples = Vec::with_capacity(angles.len());
+    let mut luminance_standard_error = Vec::new();
+    if LUMINANCE {
+        luminance_standard_error.reserve_exact(angles.len());
+    }
+    for &angle in angles {
+        let outgoing = reference_direction(angle)?;
+        let (sample, luminance_error) =
+            furnace_at::<LUMINANCE>(bsdf, outgoing, sample_count, seed, &mut cancelled)?;
+        samples.push(sample);
+        if LUMINANCE {
+            luminance_standard_error.push(luminance_error);
+        }
+    }
     let max_excess = samples
         .iter()
         .flat_map(|point| point.directional_albedo.to_array())
         .map(|channel| channel - 1.0)
         .fold(0.0, f32::max);
-    Some(FurnaceReport {
-        samples,
-        max_excess,
+    Some(FurnaceSweep {
+        report: FurnaceReport {
+            samples,
+            max_excess,
+        },
+        luminance_standard_error,
     })
 }
 
-fn furnace_at(bsdf: &OpenPbrBsdf, outgoing: Vec3, sample_count: u32, seed: u64) -> FurnaceSample {
+fn furnace_at<const LUMINANCE: bool>(
+    bsdf: &OpenPbrBsdf,
+    outgoing: Vec3,
+    sample_count: u32,
+    seed: u64,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Option<(FurnaceSample, f32)> {
     let mut mean = [0.0; 3];
     let mut m2 = [0.0; 3];
     let mut radiance = [0.0; 3];
+    let mut luminance_mean = 0.0;
+    let mut luminance_m2 = 0.0;
     for i in 0..sample_count {
+        if cancelled() {
+            return None;
+        }
         let n = f64::from(i) + 1.0;
         let mut sampler =
             IndependentSampler::new([outgoing.x.to_bits(), outgoing.z.to_bits()], i, seed);
@@ -190,16 +294,31 @@ fn furnace_at(bsdf: &OpenPbrBsdf, outgoing: Vec3, sample_count: u32, seed: u64) 
             m2[channel] += delta * (power[channel] - mean[channel]);
             radiance[channel] += (power[channel] * scale - radiance[channel]) / n;
         }
+        if LUMINANCE {
+            let luminance = power[0] * f64::from(0.2126_f32)
+                + power[1] * f64::from(0.7152_f32)
+                + power[2] * f64::from(0.0722_f32);
+            let delta = luminance - luminance_mean;
+            luminance_mean += delta / n;
+            luminance_m2 += delta * (luminance - luminance_mean);
+        }
     }
     let n = f64::from(sample_count);
     let rgb = |v: [f64; 3]| Rgb::from_array(v.map(|x| x as f32));
-    FurnaceSample {
+    let standard_error = |v: f64| (v / ((n - 1.0) * n)).max(0.0).sqrt();
+    let sample = FurnaceSample {
         outgoing,
         radiance: rgb(radiance),
         directional_albedo: rgb(mean),
-        standard_error: rgb(m2.map(|v| (v / ((n - 1.0) * n)).max(0.0).sqrt())),
+        standard_error: rgb(m2.map(standard_error)),
         sample_count,
-    }
+    };
+    let luminance_error = if LUMINANCE {
+        standard_error(luminance_m2) as f32
+    } else {
+        0.0
+    };
+    Some((sample, luminance_error))
 }
 
 fn plane_direction(angle: f32) -> Vec3 {
@@ -216,6 +335,176 @@ fn reference_direction(angle: f32) -> Option<Vec3> {
 mod tests {
     use super::*;
     use crate::{BsdfOptions, OpenPbrParams};
+
+    #[test]
+    fn adaptive_slice_resolves_a_narrow_conductor_peak() {
+        let bsdf = OpenPbrBsdf::new_with_options(
+            &OpenPbrParams {
+                base_color: [1.0; 3],
+                base_metalness: 1.0,
+                specular_roughness: 0.01,
+                ..OpenPbrParams::default()
+            },
+            BsdfOptions {
+                multiscatter: false,
+            },
+        )
+        .unwrap();
+        let uniform = lobe_cross_section(&bsdf, 0.0, 720).unwrap();
+        let adaptive = adaptive_lobe_cross_section(&bsdf, 0.0, 720).unwrap();
+        let peak = adaptive
+            .samples
+            .iter()
+            .find(|point| point.angle == 0.0)
+            .unwrap();
+        let direct = bsdf.eval_lobes(Vec3::Z, Vec3::Z);
+        let analytic = 1.0 / (4.0 * PI * 1e-8);
+        assert_eq!(peak.breakdown, direct);
+        assert!((peak.value.luminance() / analytic - 1.0).abs() < 1e-5);
+        assert!(
+            uniform
+                .samples
+                .iter()
+                .all(|point| point.value.luminance() < analytic / 1000.0)
+        );
+        assert!(
+            adaptive
+                .samples
+                .iter()
+                .filter(|point| point.angle.abs() < 2e-4)
+                .count()
+                >= 5
+        );
+    }
+
+    #[test]
+    fn adaptive_slice_resolves_dielectric_peaks_on_both_sides_and_at_the_seam() {
+        let bsdf = OpenPbrBsdf::new_with_options(
+            &OpenPbrParams {
+                base_weight: 0.0,
+                specular_ior: 1.5,
+                specular_roughness: 0.01,
+                transmission_weight: 1.0,
+                ..OpenPbrParams::default()
+            },
+            BsdfOptions {
+                multiscatter: false,
+            },
+        )
+        .unwrap();
+        for angle in [0.0_f32, 37.0, 153.0].map(f32::to_radians) {
+            let slice = adaptive_lobe_cross_section(&bsdf, angle, 720).unwrap();
+            let incident = slice.incident;
+            let ratio = if incident.z > 0.0 { 1.0 / 1.5 } else { 1.5 };
+            let x = -incident.x * ratio;
+            let snell = Vec3::new(x, 0.0, -(1.0 - x * x).sqrt().copysign(incident.z));
+            let mirror = Vec3::new(-incident.x, 0.0, incident.z);
+            for (expected, lobe) in [
+                (mirror, LobeKind::SpecularReflection),
+                (snell, LobeKind::DielectricTransmission),
+            ] {
+                let point = slice
+                    .samples
+                    .iter()
+                    .min_by(|a, b| {
+                        a.outgoing
+                            .distance_squared(expected)
+                            .total_cmp(&b.outgoing.distance_squared(expected))
+                    })
+                    .unwrap();
+                assert!(point.outgoing.distance(expected) < 1e-6);
+                let actual = point.breakdown.lobes.unwrap().get(lobe).luminance();
+                let direct = bsdf
+                    .eval_lobes(expected, incident)
+                    .lobes
+                    .unwrap()
+                    .get(lobe)
+                    .luminance();
+                assert!(direct > 1e4 && (actual / direct - 1.0).abs() < 1e-4);
+            }
+            assert!(
+                slice
+                    .samples
+                    .windows(2)
+                    .all(|pair| pair[0].angle < pair[1].angle)
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_low_ior_transmission_stays_unit_length_across_the_seam() {
+        let bsdf = OpenPbrBsdf::new_with_options(
+            &OpenPbrParams {
+                base_weight: 0.0,
+                specular_ior: 0.01,
+                specular_roughness: 0.01,
+                transmission_weight: 1.0,
+                ..OpenPbrParams::default()
+            },
+            BsdfOptions {
+                multiscatter: false,
+            },
+        )
+        .unwrap();
+        let slice = adaptive_lobe_cross_section(&bsdf, 0.0, 720).unwrap();
+        for point in &slice.samples {
+            assert!(
+                (point.outgoing.length_squared() - 1.0).abs() <= 4.0 * f32::EPSILON,
+                "non-unit direction at {}: {:?}",
+                point.angle,
+                point.outgoing,
+            );
+            if point.angle.abs() > PI - 0.03 {
+                assert!(
+                    point.breakdown.lobes.unwrap().transmission.luminance() > 0.0,
+                    "missing transmission at {}",
+                    point.angle,
+                );
+            }
+        }
+        for sign in [-1.0, 1.0] {
+            assert!(slice.samples.iter().any(|point| {
+                // The 2-alpha tilt refracts to approximately 0.0198 radians
+                // from the seam, between two uniform midpoints.
+                (point.outgoing.x * sign - 0.0198).abs() < 1e-5 && point.outgoing.z < 0.0
+            }));
+        }
+    }
+
+    #[test]
+    fn cancellable_furnace_stops_inside_an_angle_and_preserves_the_sample_stream() {
+        let bsdf = OpenPbrBsdf::new(&OpenPbrParams {
+            base_color: [1.0; 3],
+            base_metalness: 1.0,
+            specular_roughness: 0.7,
+            ..OpenPbrParams::default()
+        })
+        .unwrap();
+        let angles = [0.0, 0.5];
+        let mut checks = 0;
+        assert!(
+            white_furnace_with_cancel_check(&bsdf, &angles, 64, 12, || {
+                checks += 1;
+                checks == 71
+            })
+            .is_none()
+        );
+        assert_eq!(checks, 71);
+        let sweep = white_furnace_with_cancel_check(&bsdf, &angles, 64, 12, || false).unwrap();
+        assert_eq!(sweep.report, white_furnace(&bsdf, &angles, 64, 12).unwrap());
+        for (sample, luminance_error) in sweep
+            .report
+            .samples
+            .iter()
+            .zip(sweep.luminance_standard_error)
+        {
+            let [r, g, b] = sample.standard_error.to_array();
+            assert!(r > 0.0);
+            assert_eq!(r.to_bits(), g.to_bits());
+            assert_eq!(r.to_bits(), b.to_bits());
+            assert!((r - luminance_error).abs() < 1e-7);
+        }
+    }
 
     #[test]
     fn rough_single_scatter_loses_energy_without_excess() {
