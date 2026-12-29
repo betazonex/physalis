@@ -1,13 +1,17 @@
 use std::fmt;
 use std::sync::Arc;
 
-use iced::Subscription;
+use iced::{Subscription, Task};
+use physalis_bsdf::OpenPbrParams;
 use physalis_gui::render_worker::{FrameSnapshot, RenderUpdate, RenderWorker};
-use physalis_render::RenderConfig;
-use physalis_scene::{Camera, presets};
+use physalis_render::{RenderConfig, SamplerKind};
+use physalis_scene::{Camera, Scene, presets};
 
 use crate::camera_controller::CameraController;
-use crate::render_canvas::{Gesture, InteractionMode};
+use crate::file_io::{FileAction, FileDialog, FileJob, FileOutcome};
+use crate::material::{Compiler, Parameter, Prepared, QuickPreset};
+use crate::render_canvas::{EXPOSURE_RANGE, Gesture, InteractionMode};
+use crate::settings::{Number, NumberInputs, Settings};
 use crate::viewport::ViewportTransform;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -42,65 +46,73 @@ impl ViewportMode {
 pub(crate) enum InspectorTab {
     #[default]
     Material,
+    Render,
     Diagnostics,
     PathInspector,
 }
 
 impl InspectorTab {
-    pub(crate) const ALL: [Self; 3] = [Self::Material, Self::Diagnostics, Self::PathInspector];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Material,
+        Self::Render,
+        Self::Diagnostics,
+        Self::PathInspector,
+    ];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Material => "Material",
+            Self::Render => "Render",
             Self::Diagnostics => "Diagnostics",
-            Self::PathInspector => "Path Inspector",
-        }
-    }
-
-    pub(crate) const fn placeholder(self) -> &'static str {
-        match self {
-            Self::Material => "OpenPBR material controls will appear here.",
-            Self::Diagnostics => "Lobe plots and White Furnace results will appear here.",
-            Self::PathInspector => "Recorded pixel paths will appear here.",
+            Self::PathInspector => "Paths",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Resolution {
-    Draft,
-    #[default]
-    Preview,
-    Wide,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScenePreset(pub(crate) presets::Preset);
+
+impl ScenePreset {
+    pub(crate) const ALL: [Self; 4] = [
+        Self(presets::Preset::MaterialBall),
+        Self(presets::Preset::FurnaceDiffuse),
+        Self(presets::Preset::FurnaceConductor),
+        Self(presets::Preset::FurnaceGlass),
+    ];
 }
 
-impl Resolution {
-    pub(crate) const ALL: [Self; 3] = [Self::Draft, Self::Preview, Self::Wide];
-
-    fn size(self) -> (u32, u32) {
-        match self {
-            Self::Draft => (320, 240),
-            Self::Preview => (480, 320),
-            Self::Wide => (640, 360),
-        }
-    }
-}
-
-impl fmt::Display for Resolution {
+impl fmt::Display for ScenePreset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (width, height) = self.size();
-        write!(f, "{width} × {height}")
+        f.write_str(match self.0 {
+            presets::Preset::MaterialBall => "Material Ball",
+            presets::Preset::FurnaceDiffuse => "Furnace Diffuse",
+            presets::Preset::FurnaceConductor => "Furnace Conductor",
+            presets::Preset::FurnaceGlass => "Furnace Glass",
+        })
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) enum Message {
     ViewportSelected(ViewportMode),
     SplitViewToggled(bool),
     InspectorTabSelected(InspectorTab),
     FrameUpdate(RenderUpdate),
     Exposure(f32),
-    Resolution(Resolution),
+    SelectPreset(ScenePreset),
+    SelectMaterial(usize),
+    EditMaterial(Parameter, f32),
+    MaterialPreset(QuickPreset),
+    ResetMaterial,
+    Compiled(u64, Result<Prepared, String>),
+    Nee(bool),
+    Mis(bool),
+    Multiscatter(bool),
+    Sampler(SamplerKind),
+    NumberInput(Number, String),
+    ApplyNumbers,
+    File(FileAction),
+    FileCompleted(FileOutcome),
     TogglePause,
     Restart,
     InteractionMode(InteractionMode),
@@ -114,66 +126,66 @@ pub(crate) struct AppState {
     pub(crate) viewport_mode: ViewportMode,
     pub(crate) split_view: bool,
     pub(crate) inspector_tab: InspectorTab,
-    pub(crate) resolution: Resolution,
-    pub(crate) exposure: f32,
     pub(crate) interaction_mode: InteractionMode,
     pub(crate) transform: ViewportTransform,
     pub(crate) frame: Option<Arc<FrameSnapshot>>,
     pub(crate) paused: bool,
+    pub(crate) settings: Settings,
+    pub(crate) numbers: NumberInputs,
+    pub(crate) preset: Option<ScenePreset>,
+    pub(crate) materials: Vec<OpenPbrParams>,
+    pub(crate) active_material: Option<usize>,
+    pub(crate) file_status: Option<String>,
+    pub(crate) settings_error: Option<String>,
+    source: Arc<Scene>,
+    document_revision: u64,
     camera: CameraController,
     worker: Option<RenderWorker>,
-    config: RenderConfig,
+    compiler: Compiler,
     generation: u64,
     error: Option<String>,
+    file_active: Option<(FileAction, u64)>,
 }
 
 impl AppState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new() -> (Self, Task<Message>) {
         let mut app = Self::initial();
-        let scene = presets::scene(
-            presets::Preset::MaterialBall,
-            app.camera.camera().aspect_ratio,
-        );
-        match scene {
-            Ok(scene) => {
-                app.camera = CameraController::new(scene.camera);
-                match RenderWorker::spawn(scene) {
-                    Ok(worker) => {
-                        app.worker = Some(worker);
-                        app.request_render();
-                    }
-                    Err(error) => app.error = Some(error.to_string()),
-                }
-            }
+        match RenderWorker::spawn_empty() {
+            Ok(worker) => app.worker = Some(worker),
             Err(error) => app.error = Some(error.to_string()),
         }
-        app
+        app.select_preset(ScenePreset::ALL[0]);
+        let task = app.compile_task();
+        (app, task)
     }
 
     fn initial() -> Self {
-        let resolution = Resolution::default();
-        let (width, height) = resolution.size();
+        let settings = Settings::default();
         let mut camera = CameraController::new(Camera::default());
-        camera.sync_resolution(width, height);
+        camera.sync_resolution(settings.config.width, settings.config.height);
         Self {
             viewport_mode: ViewportMode::default(),
             split_view: false,
             inspector_tab: InspectorTab::default(),
-            resolution,
-            exposure: 0.0,
             interaction_mode: InteractionMode::default(),
             transform: ViewportTransform::default(),
             frame: None,
             paused: false,
+            settings,
+            numbers: NumberInputs::default(),
+            preset: None,
+            materials: Vec::new(),
+            active_material: None,
+            file_status: None,
+            settings_error: None,
+            source: Arc::new(Scene::default()),
+            document_revision: 0,
             camera,
             worker: None,
-            config: RenderConfig {
-                width,
-                height,
-                ..RenderConfig::default()
-            },
+            compiler: Compiler::default(),
             generation: 0,
             error: None,
+            file_active: None,
         }
     }
 
@@ -185,23 +197,31 @@ impl AppState {
             })
     }
 
+    fn current_frame(&self) -> Option<&Arc<FrameSnapshot>> {
+        self.frame.as_ref().filter(|frame| {
+            !self.compiler.pending
+                && self.compiler.prepared.is_some()
+                && frame.generation == self.generation
+        })
+    }
+
     pub(crate) fn status(&self) -> String {
-        let current_frame = self
-            .frame
-            .as_ref()
-            .filter(|frame| frame.generation == self.generation);
+        let current_frame = self.current_frame();
         let stale_preview = if self.frame.is_some() && current_frame.is_none() {
             " · Showing previous render"
         } else {
             ""
         };
+        if self.compiler.pending {
+            return format!("Preparing materials…{stale_preview}");
+        }
         if let Some(error) = &self.error {
             return format!("Render error · {error}{stale_preview}");
         }
         let spp = current_frame.map_or(0, |frame| frame.spp);
         let status = if self.paused {
             "Paused"
-        } else if spp == self.config.spp {
+        } else if spp == self.settings.config.spp {
             "Complete"
         } else {
             "Rendering"
@@ -209,11 +229,23 @@ impl AppState {
         let rate = current_frame.map_or(0.0, |frame| frame.samples_per_second);
         format!(
             "{status} · {spp}/{} SPP · {rate:.0} samples/s{stale_preview}",
-            self.config.spp
+            self.settings.config.spp
         )
     }
 
-    pub(crate) fn update(&mut self, message: Message) {
+    pub(crate) fn file_busy(&self) -> bool {
+        self.file_active.is_some()
+    }
+
+    pub(crate) fn update(&mut self, message: Message, dialog: &impl FileDialog) -> Task<Message> {
+        let file = self.reduce(message).map_or_else(Task::none, |job| {
+            let selection = dialog.choose(job.action());
+            Task::perform(job.run(selection), Message::FileCompleted)
+        });
+        Task::batch([file, self.compile_task()])
+    }
+
+    fn reduce(&mut self, message: Message) -> Option<FileJob> {
         match message {
             Message::ViewportSelected(mode) => {
                 self.viewport_mode = mode;
@@ -230,17 +262,71 @@ impl AppState {
                 }
                 _ => {}
             },
-            Message::Exposure(exposure) => self.exposure = exposure,
-            Message::Resolution(resolution) if resolution != self.resolution => {
-                self.resolution = resolution;
-                (self.config.width, self.config.height) = resolution.size();
-                self.camera
-                    .sync_resolution(self.config.width, self.config.height);
-                self.request_render();
+            Message::Exposure(exposure) => {
+                if exposure.is_finite() {
+                    let exposure = exposure.clamp(*EXPOSURE_RANGE.start(), *EXPOSURE_RANGE.end());
+                    if self.settings.exposure != exposure {
+                        self.settings.exposure = exposure;
+                        self.document_revision += 1;
+                    }
+                }
             }
-            Message::Resolution(_) => {}
+            Message::SelectPreset(preset) => self.select_preset(preset),
+            Message::SelectMaterial(index) => {
+                if index < self.materials.len() {
+                    self.active_material = Some(index);
+                }
+            }
+            Message::EditMaterial(field, value) => {
+                self.edit_material(|params, _| field.set(params, value));
+            }
+            Message::MaterialPreset(preset) => {
+                self.edit_material(|params, _| *params = preset.params());
+            }
+            Message::ResetMaterial => {
+                self.edit_material(|params, baseline| params.clone_from(baseline));
+            }
+            Message::Compiled(revision, result) => match self.compiler.complete(revision, result) {
+                Some(Ok(())) => self.request_render(),
+                Some(Err(error)) => self.error = Some(error),
+                None => {}
+            },
+            Message::Nee(enable_nee) => self.set_config(RenderConfig {
+                enable_nee,
+                ..self.settings.config
+            }),
+            Message::Mis(enable_mis) => self.set_config(RenderConfig {
+                enable_mis,
+                ..self.settings.config
+            }),
+            Message::Sampler(sampler_kind) => self.set_config(RenderConfig {
+                sampler_kind,
+                ..self.settings.config
+            }),
+            Message::Multiscatter(enabled) => {
+                if self.settings.multiscatter != enabled {
+                    self.settings.multiscatter = enabled;
+                    self.invalidate_materials();
+                }
+            }
+            Message::NumberInput(number, input) => {
+                self.numbers.edit(number, input);
+                self.document_revision += 1;
+            }
+            Message::ApplyNumbers => match self.numbers.apply(self.settings.config) {
+                Ok(config) => {
+                    self.settings_error = None;
+                    self.set_config(config);
+                }
+                Err(error) => self.settings_error = Some(error),
+            },
+            Message::File(action) => return self.begin_file(action),
+            Message::FileCompleted(outcome) => self.complete_file(outcome),
             Message::TogglePause => self.set_paused(!self.paused),
             Message::Restart => {
+                if self.compiler.prepared.is_none() && !self.compiler.pending {
+                    self.compiler.invalidate();
+                }
                 self.request_render();
                 self.set_paused(false);
             }
@@ -249,25 +335,166 @@ impl AppState {
             Message::OneToOne => self.transform.one_to_one(),
             Message::ResetCamera => {
                 if self.camera.reset() {
+                    self.document_revision += 1;
                     self.request_render();
                 }
             }
             Message::CanvasGesture(gesture) => self.apply_gesture(gesture),
         }
+        None
+    }
+
+    fn select_preset(&mut self, preset: ScenePreset) {
+        match presets::scene(preset.0, self.camera.camera().aspect_ratio) {
+            Ok(scene) => self.install_scene(Arc::new(scene), Some(preset), None),
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn install_scene(
+        &mut self,
+        source: Arc<Scene>,
+        preset: Option<ScenePreset>,
+        prepared: Option<Prepared>,
+    ) {
+        self.document_revision += 1;
+        self.preset = preset;
+        self.materials.clone_from(&source.materials);
+        self.active_material = (!self.materials.is_empty()).then_some(0);
+        self.camera = CameraController::new(source.camera);
+        self.camera
+            .sync_resolution(self.settings.config.width, self.settings.config.height);
+        self.source = source;
+        self.transform.fit();
+        self.compiler.replace_scene(prepared);
+        self.request_render();
+    }
+
+    fn edit_material(&mut self, edit: impl FnOnce(&mut OpenPbrParams, &OpenPbrParams)) {
+        if let Some(index) = self.active_material
+            && let Some(params) = self.materials.get_mut(index)
+        {
+            let original = params.clone();
+            edit(params, &self.source.materials[index]);
+            if *params != original {
+                self.invalidate_materials();
+            }
+        }
+    }
+
+    fn invalidate_materials(&mut self) {
+        self.document_revision += 1;
+        self.compiler.invalidate();
+        self.sync_worker_pause();
+    }
+
+    fn compile_task(&mut self) -> Task<Message> {
+        let Some(job) =
+            self.compiler
+                .next(&self.source, &self.materials, self.settings.multiscatter)
+        else {
+            return Task::none();
+        };
+        let revision = job.revision;
+        Task::perform(
+            async {
+                tokio::task::spawn_blocking(move || job.run())
+                    .await
+                    .map_err(|error| error.to_string())?
+            },
+            move |result| Message::Compiled(revision, result),
+        )
+    }
+
+    fn set_config(&mut self, config: RenderConfig) {
+        if config != self.settings.config {
+            self.document_revision += 1;
+            self.settings.config = config;
+            self.camera.sync_resolution(config.width, config.height);
+            self.request_render();
+        }
     }
 
     fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        self.sync_worker_pause();
+    }
+
+    fn sync_worker_pause(&self) {
         if let Some(worker) = &self.worker {
-            worker.set_paused(paused);
+            worker.set_paused(
+                self.paused || self.compiler.pending || self.compiler.prepared.is_none(),
+            );
         }
     }
 
     fn request_render(&mut self) {
-        if let Some(worker) = &self.worker {
-            self.generation = worker.request(self.camera.camera(), self.config);
+        if !self.compiler.pending
+            && let Some(worker) = &self.worker
+            && let Some(prepared) = &self.compiler.prepared
+        {
+            self.generation = worker.request_scene(
+                Arc::clone(&prepared.scene),
+                self.camera.camera(),
+                self.settings.config,
+            );
             self.error = None;
         }
+        self.sync_worker_pause();
+    }
+
+    fn begin_file(&mut self, action: FileAction) -> Option<FileJob> {
+        if self.file_busy() {
+            return None;
+        }
+        let job = match action {
+            FileAction::Open => FileJob::Open(self.settings),
+            FileAction::Save => FileJob::Save {
+                source: Arc::clone(&self.source),
+                materials: self.materials.clone(),
+                camera: self.camera.camera(),
+                settings: self.settings,
+            },
+            FileAction::Exr | FileAction::Png => {
+                let Some(frame) = self.current_frame().cloned() else {
+                    self.file_status = Some("No frame is available for the current render.".into());
+                    return None;
+                };
+                FileJob::Export {
+                    frame,
+                    exposure: self.settings.exposure,
+                    action,
+                }
+            }
+        };
+        self.file_status = Some(format!("{}…", action.label()));
+        self.file_active = Some((action, self.document_revision));
+        Some(job)
+    }
+
+    fn complete_file(&mut self, outcome: FileOutcome) {
+        let Some((action, revision)) = self.file_active.take() else {
+            return;
+        };
+        self.file_status = Some(match outcome {
+            FileOutcome::Cancelled => format!("{} cancelled", action.label()),
+            FileOutcome::Failed(error) => format!("{} failed · {error}", action.label()),
+            FileOutcome::Written(status) => status,
+            FileOutcome::Opened(_) if revision != self.document_revision => {
+                "Open scene superseded by document edits".into()
+            }
+            FileOutcome::Opened(opened) => {
+                self.settings = opened.settings;
+                self.numbers = NumberInputs::default();
+                self.settings_error = None;
+                self.install_scene(
+                    Arc::clone(&opened.scene),
+                    None,
+                    Some(opened.prepared.clone()),
+                );
+                format!("Opened {}", opened.filename)
+            }
+        });
     }
 
     fn apply_gesture(&mut self, gesture: Gesture) {
@@ -285,11 +512,11 @@ impl AppState {
             Gesture::Dolly(stops) => self.camera.dolly(stops),
         };
         if camera_changed {
+            self.document_revision += 1;
             self.request_render();
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,23 +529,24 @@ mod tests {
             state.camera.camera().aspect_ratio,
         )
         .unwrap();
-        state.camera = CameraController::new(scene.camera);
-        state.worker = Some(RenderWorker::spawn(scene).unwrap());
-        state.update(Message::TogglePause);
+        let prepared = Prepared::compile(&scene, scene.materials.clone(), true, None).unwrap();
+        state.worker = Some(RenderWorker::spawn_empty().unwrap());
+        state.install_scene(Arc::new(scene), None, Some(prepared));
+        state.reduce(Message::TogglePause);
         state.request_render();
         let previous = Arc::new(FrameSnapshot {
             generation: state.generation,
             version: 1,
             width: 1,
             height: 1,
-            spp: state.config.spp,
+            spp: state.settings.config.spp,
             samples_per_second: 400.0,
             rgba: vec![0.0, 0.0, 0.0, 1.0],
         });
-        state.update(Message::FrameUpdate(RenderUpdate::Frame(previous.clone())));
+        state.reduce(Message::FrameUpdate(RenderUpdate::Frame(previous.clone())));
         let position = state.camera.camera().position;
 
-        state.update(Message::CanvasGesture(Gesture::Dolly(1.0)));
+        state.reduce(Message::CanvasGesture(Gesture::Dolly(1.0)));
 
         assert_ne!(state.camera.camera().position, position);
         assert!(state.generation > previous.generation);
@@ -327,13 +555,13 @@ mod tests {
             state.status(),
             format!(
                 "Paused · 0/{} SPP · 0 samples/s · Showing previous render",
-                state.config.spp
+                state.settings.config.spp
             )
         );
-        state.update(Message::FrameUpdate(RenderUpdate::Frame(previous.clone())));
+        state.reduce(Message::FrameUpdate(RenderUpdate::Frame(previous.clone())));
         assert!(state.status().ends_with("Showing previous render"));
 
-        state.update(Message::TogglePause);
+        state.reduce(Message::TogglePause);
         let current = Arc::new(FrameSnapshot {
             generation: state.generation,
             version: 2,
@@ -343,15 +571,18 @@ mod tests {
             samples_per_second: 20.0,
             rgba: vec![1.0; 4],
         });
-        state.update(Message::FrameUpdate(RenderUpdate::Frame(current.clone())));
+        state.reduce(Message::FrameUpdate(RenderUpdate::Frame(current.clone())));
         assert!(Arc::ptr_eq(state.frame.as_ref().unwrap(), &current));
         let current_status = state.status();
         assert_eq!(
             current_status,
-            format!("Rendering · 1/{} SPP · 20 samples/s", state.config.spp)
+            format!(
+                "Rendering · 1/{} SPP · 20 samples/s",
+                state.settings.config.spp
+            )
         );
 
-        state.update(Message::FrameUpdate(RenderUpdate::Frame(previous)));
+        state.reduce(Message::FrameUpdate(RenderUpdate::Frame(previous)));
 
         assert!(Arc::ptr_eq(state.frame.as_ref().unwrap(), &current));
         assert_eq!(state.status(), current_status);
@@ -367,16 +598,16 @@ mod tests {
             ViewportMode::Overlay,
             ViewportMode::Render,
         ] {
-            state.update(Message::ViewportSelected(mode));
+            state.reduce(Message::ViewportSelected(mode));
             assert_eq!(state.viewport_mode, mode);
-            state.update(Message::SplitViewToggled(true));
+            state.reduce(Message::SplitViewToggled(true));
             assert!(state.split_view);
-            state.update(Message::SplitViewToggled(false));
+            state.reduce(Message::SplitViewToggled(false));
             assert!(!state.split_view);
             assert_eq!(state.viewport_mode, mode);
         }
-        state.update(Message::SplitViewToggled(true));
-        state.update(Message::ViewportSelected(ViewportMode::Overlay));
+        state.reduce(Message::SplitViewToggled(true));
+        state.reduce(Message::ViewportSelected(ViewportMode::Overlay));
         assert!(!state.split_view);
         assert_eq!(state.viewport_mode, ViewportMode::Overlay);
     }
@@ -385,11 +616,15 @@ mod tests {
     fn inspector_tabs_switch_independently_of_the_viewport() {
         let mut state = AppState::initial();
         assert_eq!(state.inspector_tab, InspectorTab::Material);
-        state.update(Message::SplitViewToggled(true));
+        state.reduce(Message::SplitViewToggled(true));
         for tab in InspectorTab::ALL {
-            state.update(Message::InspectorTabSelected(tab));
+            state.reduce(Message::InspectorTabSelected(tab));
             assert_eq!(state.inspector_tab, tab);
             assert!(state.split_view);
         }
     }
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod milestone_tests;

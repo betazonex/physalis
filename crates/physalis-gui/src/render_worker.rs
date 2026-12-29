@@ -50,16 +50,18 @@ pub enum RenderUpdate {
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 struct Request {
     generation: u64,
     camera: Camera,
     config: RenderConfig,
+    scene: Option<Arc<CompiledScene>>,
 }
 
 #[derive(Default)]
 struct Commands {
     latest: Option<Request>,
+    scene: Option<Arc<CompiledScene>>,
     cancel: Arc<AtomicBool>,
     paused: bool,
     shutdown: bool,
@@ -88,13 +90,29 @@ impl RenderWorker {
     /// Returns a system error if the thread cannot be started.
     pub fn spawn(scene: Scene) -> std::io::Result<Self> {
         Self::start(
-            scene,
+            Some(scene),
             #[cfg(test)]
             None,
         )
     }
 
-    fn start(scene: Scene, #[cfg(test)] probe: Option<tests::PassProbe>) -> std::io::Result<Self> {
+    /// Starts a worker that waits for a prepared scene.
+    ///
+    /// # Errors
+    ///
+    /// Returns a system error if the thread cannot be started.
+    pub fn spawn_empty() -> std::io::Result<Self> {
+        Self::start(
+            None,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn start(
+        scene: Option<Scene>,
+        #[cfg(test)] probe: Option<tests::PassProbe>,
+    ) -> std::io::Result<Self> {
         let (updates, _) = watch::channel(None);
         let mailbox = Arc::new(Mailbox {
             commands: Mutex::default(),
@@ -120,6 +138,25 @@ impl RenderWorker {
     /// delivered before this call. New requests preserve the pause setting.
     pub fn request(&self, camera: Camera, config: RenderConfig) -> u64 {
         let mut commands = self.mailbox.commands.lock().unwrap();
+        self.enqueue(&mut commands, camera, config)
+    }
+
+    /// Installs a prepared scene and starts a new generation without rebuilding its BSDFs.
+    ///
+    /// Later camera or configuration requests retain this scene even if they supersede
+    /// this request before the worker receives it.
+    pub fn request_scene(
+        &self,
+        scene: Arc<CompiledScene>,
+        camera: Camera,
+        config: RenderConfig,
+    ) -> u64 {
+        let mut commands = self.mailbox.commands.lock().unwrap();
+        commands.scene = Some(scene);
+        self.enqueue(&mut commands, camera, config)
+    }
+
+    fn enqueue(&self, commands: &mut Commands, camera: Camera, config: RenderConfig) -> u64 {
         let generation = self.mailbox.generation.fetch_add(1, Ordering::Relaxed) + 1;
         commands.cancel.store(true, Ordering::Relaxed);
         commands.cancel = Arc::default();
@@ -127,6 +164,7 @@ impl RenderWorker {
             generation,
             camera,
             config,
+            scene: commands.scene.clone(),
         });
         self.mailbox.updates.send_replace(None);
         self.mailbox.ready.notify_one();
@@ -216,10 +254,10 @@ impl Mailbox {
                 return None;
             }
             if !commands.paused
-                && let Some(request) = commands.latest
+                && let Some(request) = &commands.latest
                 && (request.generation != generation || !finished)
             {
-                return Some((request, Arc::clone(&commands.cancel)));
+                return Some((request.clone(), Arc::clone(&commands.cancel)));
             }
             commands = self.ready.wait(commands).unwrap();
         }
@@ -242,7 +280,7 @@ struct Buffers {
 fn prepare(
     scene: &mut CompiledScene,
     buffers: &mut Option<Buffers>,
-    request: Request,
+    request: &Request,
 ) -> Result<(), RenderError> {
     let RenderConfig {
         width, height, spp, ..
@@ -271,8 +309,12 @@ fn prepare(
     Ok(())
 }
 
-fn run(scene: Scene, mailbox: &Mailbox) {
-    let mut scene = CompiledScene::new(scene).map_err(Arc::new);
+fn run(scene: Option<Scene>, mailbox: &Mailbox) {
+    let mut scene = scene
+        .map(CompiledScene::new)
+        .unwrap_or(Err(RenderError::Invalid("no scene has been prepared")))
+        .map_err(Arc::new);
+    let mut active_scene = None;
     let mut buffers = None;
     let mut generation = 0;
     let mut version = 0;
@@ -288,10 +330,18 @@ fn run(scene: Scene, mailbox: &Mailbox) {
             batch = 1;
             finished = false;
         }
+        if let Some(replacement) = &request.scene
+            && active_scene
+                .as_ref()
+                .is_none_or(|active| !Arc::ptr_eq(active, replacement))
+        {
+            scene = Ok((**replacement).clone());
+            active_scene = Some(Arc::clone(replacement));
+        }
         let result = (|| {
             let scene = scene.as_mut().map_err(|error| Arc::clone(error))?;
             if new_request {
-                prepare(scene, &mut buffers, request)?;
+                prepare(scene, &mut buffers, &request)?;
                 mailbox.publish(generation, RenderUpdate::Started(generation));
             }
             let Buffers { accum, rgba } = buffers.as_mut().expect("prepared render buffers");
@@ -420,7 +470,7 @@ mod tests {
         let (continue_pass, release_tile) = mpsc::channel();
         let (cancelled, cancelled_pass) = mpsc::channel();
         let worker = RenderWorker::start(
-            scene.clone(),
+            Some(scene.clone()),
             Some(PassProbe {
                 pool: rayon::ThreadPoolBuilder::new()
                     .num_threads(1)

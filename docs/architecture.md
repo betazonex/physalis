@@ -64,8 +64,11 @@ transmission IOR factor so the energy bound applies from either medium.
 
 The Material Lab shell uses Iced 0.14 and wgpu, with bundled IBM Plex fonts.
 It hosts Render, 3D Glass-Box, and Overlay viewports, a split layout, and tabs for
-material controls, diagnostics, and path inspection. Later M2 milestones will
-connect the render preview, Canvas plots, and recorded paths to the shell.
+material and render controls, diagnostics, and path inspection. The Material
+Lab compiles BSDFs in the background. While a compile is in flight, edits
+advance the desired revision so the next job uses the most recent parameters.
+The progressive render worker receives a prepared scene and keeps its frame
+generations ordered across scene changes.
 
 The Linux backend uses X11 (or XWayland) and loads the desktop libraries at
 runtime. Its Rust `x11-dl` dependency probes for optional library paths through
@@ -74,10 +77,12 @@ build tools to verify that the workspace builds without them.
 
 ## Native scenes and MaterialX
 
-`.physalis.json` is the native scene format. M0 supports a JSON document
-containing a material list of OpenPBR parameter records. Geometry, cameras,
-lights, and asset references can extend the native schema as their types are
-implemented.
+`.physalis.json` is the native scene format. It stores OpenPBR materials,
+camera, environment, lights, meshes, and instances. Desktop saves include an
+optional `render` object with `config`, `multiscatter`, and `exposure` fields.
+The desktop uses its current render settings when opening a document without
+that object. The renderer's EXR and PNG writers export linear HDR pixels and
+exposure-adjusted Reinhard sRGB pixels, respectively.
 
 `.mtlx` is the interchange format for a planned subset of OpenPBR Surface
 materials. `physalis-mtlx` translates between that subset and `OpenPbrParams`,

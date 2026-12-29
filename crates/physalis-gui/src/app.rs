@@ -1,11 +1,18 @@
 use iced::widget::{
-    Row, button, column, container, pick_list, row, shader, slider, space, text, toggler,
+    Row, button, column, container, pick_list, row, scrollable, shader, slider, space, text,
+    text_input, toggler,
 };
 use iced::{Border, Color, Element, Fill, Theme, alignment};
 
+use physalis_bsdf::OpenPbrParams;
+use physalis_render::SamplerKind;
+
+use crate::file_io::FileAction;
 use crate::fonts;
+use crate::material::{Parameter, QuickPreset};
 use crate::render_canvas::{EXPOSURE_RANGE, InteractionMode, RenderCanvas};
-use crate::state::{AppState, InspectorTab, Message, Resolution, ViewportMode};
+use crate::settings::Number;
+use crate::state::{AppState, InspectorTab, Message, ScenePreset, ViewportMode};
 
 const INK: Color = Color::from_rgb8(230, 234, 239);
 const MUTED: Color = Color::from_rgb8(159, 171, 186);
@@ -15,12 +22,16 @@ const VIEWPORT: Color = Color::from_rgb8(14, 18, 24);
 const OUTLINE: Color = Color::from_rgb8(47, 56, 68);
 
 pub(crate) fn run() -> iced::Result {
-    let mut app = iced::application(AppState::new, AppState::update, view)
-        .title("Physalis Material Lab")
-        .subscription(AppState::subscription)
-        .theme(Theme::Dark)
-        .window_size((1200.0_f32, 760.0_f32))
-        .default_font(fonts::UI);
+    let mut app = iced::application(
+        AppState::new,
+        |state: &mut AppState, message| state.update(message, &crate::file_io::NativeDialog),
+        view,
+    )
+    .title("Physalis Material Lab")
+    .subscription(AppState::subscription)
+    .theme(Theme::Dark)
+    .window_size((1200.0_f32, 760.0_f32))
+    .default_font(fonts::UI);
     for face in fonts::FACES {
         app = app.font(face);
     }
@@ -69,7 +80,7 @@ fn view(state: &AppState) -> Element<'_, Message> {
             mode => placeholder_viewport(mode),
         }
     };
-    let workspace = row![viewport_host, inspector(state.inspector_tab)]
+    let workspace = row![viewport_host, inspector(state)]
         .spacing(8)
         .padding(8)
         .height(Fill);
@@ -94,7 +105,9 @@ fn view(state: &AppState) -> Element<'_, Message> {
     .padding([7, 16])
     .width(Fill)
     .style(|_| surface(CHROME));
-    column![toolbar, workspace, status].height(Fill).into()
+    column![toolbar, scene_toolbar(state), workspace, status]
+        .height(Fill)
+        .into()
 }
 
 fn render_viewport(state: &AppState) -> Element<'_, Message> {
@@ -102,10 +115,6 @@ fn render_viewport(state: &AppState) -> Element<'_, Message> {
     let controls = row![
         selection(pause, state.paused, Message::TogglePause),
         selection("Restart", false, Message::Restart),
-        space::horizontal(),
-        pick_list(Resolution::ALL, Some(state.resolution), Message::Resolution)
-            .text_size(14)
-            .padding([4, 8]),
     ]
     .spacing(4)
     .align_y(alignment::Vertical::Center);
@@ -134,11 +143,11 @@ fn render_viewport(state: &AppState) -> Element<'_, Message> {
         column![
             controls,
             row![
-                text(format!("{:+.1} EV", state.exposure))
+                text(format!("{:+.1} EV", state.settings.exposure))
                     .font(fonts::MONO)
                     .size(13)
                     .width(68),
-                slider(EXPOSURE_RANGE, state.exposure, Message::Exposure).step(0.1_f32),
+                slider(EXPOSURE_RANGE, state.settings.exposure, Message::Exposure).step(0.1_f32),
             ]
             .spacing(8)
             .align_y(alignment::Vertical::Center),
@@ -152,7 +161,7 @@ fn render_viewport(state: &AppState) -> Element<'_, Message> {
     .style(|_| surface(CHROME));
     let canvas = shader(RenderCanvas {
         frame: state.frame.clone(),
-        exposure: state.exposure,
+        exposure: state.settings.exposure,
         transform: state.transform,
         mode: state.interaction_mode,
     })
@@ -179,21 +188,231 @@ fn placeholder_viewport(mode: ViewportMode) -> Element<'static, Message> {
     .into()
 }
 
-fn inspector(active: InspectorTab) -> Element<'static, Message> {
+fn scene_toolbar(state: &AppState) -> Element<'_, Message> {
+    let mut actions = row![
+        pick_list(ScenePreset::ALL, state.preset, Message::SelectPreset)
+            .placeholder("Built-in scenes")
+            .text_size(14)
+    ]
+    .spacing(8)
+    .align_y(alignment::Vertical::Center);
+    for action in [
+        FileAction::Open,
+        FileAction::Save,
+        FileAction::Exr,
+        FileAction::Png,
+    ] {
+        actions = actions.push(
+            button(text(action.label()).size(14))
+                .on_press_maybe((!state.file_busy()).then_some(Message::File(action))),
+        );
+    }
+    let mut contents = column![actions].spacing(5);
+    if let Some(status) = &state.file_status {
+        contents = contents.push(text(status).size(13).color(MUTED));
+    }
+    container(contents)
+        .padding([8, 16])
+        .width(Fill)
+        .style(|_| surface(CHROME))
+        .into()
+}
+
+fn inspector(state: &AppState) -> Element<'_, Message> {
     let mut tabs = Row::new().spacing(2);
     for tab in InspectorTab::ALL {
         tabs = tabs.push(selection(
             tab.label(),
-            tab == active,
+            tab == state.inspector_tab,
             Message::InspectorTabSelected(tab),
         ));
     }
-    container(column![tabs, text(active.placeholder()).size(14).color(MUTED)].spacing(18))
+    let panel = match state.inspector_tab {
+        InspectorTab::Material => material_panel(state),
+        InspectorTab::Render => settings_panel(state),
+        InspectorTab::Diagnostics => text("Lobe plots and White Furnace results will appear here.")
+            .size(14)
+            .color(MUTED)
+            .into(),
+        InspectorTab::PathInspector => text("Recorded pixel paths will appear here.")
+            .size(14)
+            .color(MUTED)
+            .into(),
+    };
+    container(column![tabs, scrollable(panel).height(Fill)].spacing(14))
         .padding(12)
-        .width(315)
+        .width(335)
         .height(Fill)
         .style(|_| surface(CHROME))
         .into()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MaterialChoice(usize);
+
+impl std::fmt::Display for MaterialChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Material {}", self.0 + 1)
+    }
+}
+
+fn material_panel(state: &AppState) -> Element<'_, Message> {
+    let Some((active, params)) = state
+        .active_material
+        .and_then(|index| state.materials.get(index).map(|params| (index, params)))
+    else {
+        return text("No materials in this scene.")
+            .size(14)
+            .color(MUTED)
+            .into();
+    };
+
+    let materials: Vec<_> = (0..state.materials.len()).map(MaterialChoice).collect();
+    column![
+        pick_list(materials, Some(MaterialChoice(active)), |choice| {
+            Message::SelectMaterial(choice.0)
+        })
+        .width(Fill)
+        .text_size(14),
+        row![
+            pick_list(
+                QuickPreset::ALL,
+                None::<QuickPreset>,
+                Message::MaterialPreset
+            )
+            .placeholder("Material presets")
+            .width(Fill)
+            .text_size(14),
+            button(text("Reset").size(14)).on_press(Message::ResetMaterial),
+        ]
+        .spacing(8),
+        parameter("Base weight", Parameter::BaseWeight, params),
+        rgb_controls("Base color · linear RGB", Parameter::BaseColor, params),
+        parameter("Diffuse roughness", Parameter::DiffuseRoughness, params),
+        parameter("Metalness", Parameter::Metalness, params),
+        parameter("Specular weight", Parameter::SpecularWeight, params),
+        rgb_controls(
+            "Specular color · linear RGB",
+            Parameter::SpecularColor,
+            params
+        ),
+        parameter("Specular roughness", Parameter::SpecularRoughness, params),
+        parameter("Specular IOR", Parameter::Ior, params),
+        parameter("Specular IOR level", Parameter::IorLevel, params),
+        parameter("Transmission weight", Parameter::TransmissionWeight, params),
+        rgb_controls(
+            "Transmission color · linear RGB",
+            Parameter::TransmissionColor,
+            params
+        ),
+    ]
+    .spacing(10)
+    .padding([0, 8])
+    .into()
+}
+
+fn rgb_controls(
+    title: &'static str,
+    fields: fn(usize) -> Parameter,
+    params: &OpenPbrParams,
+) -> Element<'static, Message> {
+    column![
+        text(title).size(14),
+        parameter("R", fields(0), params),
+        parameter("G", fields(1), params),
+        parameter("B", fields(2), params),
+    ]
+    .spacing(4)
+    .into()
+}
+
+fn parameter(
+    label: &'static str,
+    field: Parameter,
+    params: &OpenPbrParams,
+) -> Element<'static, Message> {
+    let value = field.value(params);
+    let range = field.range();
+    let slider_value = value.clamp(*range.start(), *range.end());
+    let display = if slider_value == value {
+        format!("{value:.2}")
+    } else {
+        format!("{value:.2e}")
+    };
+    row![
+        text(label).size(13).width(105),
+        slider(range, slider_value, move |value| Message::EditMaterial(
+            field, value
+        ))
+        .step(0.01_f32),
+        text(display).size(12).font(fonts::MONO).width(58),
+    ]
+    .spacing(6)
+    .align_y(alignment::Vertical::Center)
+    .into()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SamplerChoice(SamplerKind);
+
+impl std::fmt::Display for SamplerChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            SamplerKind::Sobol => "Sobol",
+            SamplerKind::Independent => "Independent",
+        })
+    }
+}
+
+fn settings_panel(state: &AppState) -> Element<'_, Message> {
+    let config = state.settings.config;
+    let mut controls = column![
+        toggler(config.enable_nee)
+            .label("Next-event estimation")
+            .on_toggle(Message::Nee),
+        toggler(config.enable_mis)
+            .label("Multiple importance sampling")
+            .on_toggle(Message::Mis),
+        toggler(state.settings.multiscatter)
+            .label("Multiscatter")
+            .on_toggle(Message::Multiscatter),
+        row![
+            text("Sampler").size(14).width(105),
+            pick_list(
+                [
+                    SamplerChoice(SamplerKind::Sobol),
+                    SamplerChoice(SamplerKind::Independent)
+                ],
+                Some(SamplerChoice(config.sampler_kind)),
+                |sampler| Message::Sampler(sampler.0),
+            )
+            .width(Fill)
+            .text_size(14),
+        ]
+        .align_y(alignment::Vertical::Center),
+    ]
+    .spacing(10)
+    .padding([0, 8]);
+
+    for number in Number::ALL {
+        let value = state.numbers.value(number, config);
+        controls = controls.push(
+            row![
+                text(number.label()).size(14).width(105),
+                text_input(number.label(), &value)
+                    .size(14)
+                    .on_input(move |input| Message::NumberInput(number, input))
+                    .on_submit(Message::ApplyNumbers),
+            ]
+            .align_y(alignment::Vertical::Center),
+        );
+    }
+    controls = controls
+        .push(button(text("Apply render settings").size(14)).on_press(Message::ApplyNumbers));
+    if let Some(error) = &state.settings_error {
+        controls = controls.push(text(error).size(13).color(MUTED));
+    }
+    controls.into()
 }
 
 fn selection(label: &'static str, selected: bool, message: Message) -> Element<'static, Message> {

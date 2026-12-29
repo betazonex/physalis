@@ -22,7 +22,9 @@ physalis-bsdf.workspace = true
 physalis-math.workspace = true
 physalis-render.workspace = true
 physalis-scene.workspace = true
-tokio = { version = "1", features = ["sync"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt", "sync"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The XDG portal backend can run without Wayland development libraries.
@@ -32,6 +34,8 @@ rfd = { workspace = true, features = ["xdg-portal", "tokio"] }
 rfd.workspace = true
 
 [dev-dependencies]
+iced_runtime = "0.14"
+image = { version = "=0.25.6", default-features = false, features = ["png"] }
 rayon = "1.10"
 tokio = { version = "1", features = ["rt", "time"] }
 

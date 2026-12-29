@@ -1,6 +1,10 @@
+use std::io::{Seek, Write};
 use std::path::Path;
 
-use exr::prelude::{ReadChannels, ReadLayers, read, write_rgb_file};
+use exr::prelude::{
+    Image, ReadChannels, ReadLayers, SpecificChannels, Vec2, WritableImage, read, write_rgb_file,
+};
+use image::ImageEncoder;
 use physalis_math::{DVec3, Rgb};
 use serde::Serialize;
 
@@ -217,6 +221,29 @@ impl Framebuffer {
         Ok(())
     }
 
+    /// Encodes linear RGB as OpenEXR into a caller-owned seekable writer at position zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid image data or failed encoding or I/O.
+    pub fn write_exr_to(&self, mut writer: impl Write + Seek) -> Result<(), RenderError> {
+        if writer.stream_position().map_err(exr::error::Error::from)? != 0 {
+            return Err(RenderError::Invalid(
+                "EXR writer must start at position zero",
+            ));
+        }
+        self.validate()?;
+        let width = self.width as usize;
+        let channels = SpecificChannels::rgb(|Vec2(x, y): Vec2<usize>| {
+            let [r, g, b] = self.pixels[y * width + x].to_array();
+            (r, g, b)
+        });
+        Image::from_channels((width, self.height as usize), channels)
+            .write()
+            .to_buffered(writer)?;
+        Ok(())
+    }
+
     /// Reads the first flat RGB layer of an OpenEXR file at its largest resolution.
     ///
     /// # Errors
@@ -256,6 +283,17 @@ impl Framebuffer {
     ///
     /// Returns an error for invalid image data, a non-finite exposure, or failed encoding or I/O.
     pub fn write_png(&self, path: impl AsRef<Path>, exposure_ev: f32) -> Result<(), RenderError> {
+        let bytes = self.encode_png(exposure_ev)?;
+        std::fs::write(path, bytes).map_err(image::ImageError::IoError)?;
+        Ok(())
+    }
+
+    /// Encodes an 8-bit sRGB PNG preview with exposure and Reinhard tonemapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid image data, a non-finite exposure, or failed encoding.
+    pub fn encode_png(&self, exposure_ev: f32) -> Result<Vec<u8>, RenderError> {
         self.validate()?;
         if !exposure_ev.is_finite() {
             return Err(RenderError::Invalid("preview exposure must be finite"));
@@ -265,15 +303,14 @@ impl Framebuffer {
             .iter()
             .flat_map(|pixel| preview_rgb8(*pixel, exposure_ev))
             .collect();
-        image::save_buffer_with_format(
-            path,
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes).write_image(
             &preview,
             self.width,
             self.height,
-            image::ColorType::Rgb8,
-            image::ImageFormat::Png,
+            image::ExtendedColorType::Rgb8,
         )?;
-        Ok(())
+        Ok(bytes)
     }
 }
 
@@ -385,6 +422,21 @@ impl ImageDiff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exr_writer_rejects_a_nonzero_position_without_overwriting_the_prefix() {
+        let image = Framebuffer::new(1, 1, vec![Rgb::new(1.0, 2.0, 3.0)]).unwrap();
+        let prefix = b"existing prefix";
+        let mut writer = std::io::Cursor::new(prefix.to_vec());
+        writer.seek(std::io::SeekFrom::End(0)).unwrap();
+        let error = image.write_exr_to(&mut writer).unwrap_err();
+        assert!(matches!(
+            error,
+            RenderError::Invalid("EXR writer must start at position zero")
+        ));
+        assert_eq!(writer.position(), prefix.len() as u64);
+        assert_eq!(writer.into_inner(), prefix);
+    }
 
     #[test]
     fn progressive_rgba_resolve_and_clear_reuse_the_buffers() {
