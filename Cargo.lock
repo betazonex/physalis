@@ -2281,12 +2281,16 @@ name = "physalis-gui"
 version = "0.1.0"
 dependencies = [
  "iced",
+ "iced_runtime",
+ "image",
  "physalis-bsdf",
  "physalis-math",
  "physalis-render",
  "physalis-scene",
  "rayon",
  "rfd",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

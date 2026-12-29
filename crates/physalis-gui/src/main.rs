@@ -4,8 +4,11 @@
 
 mod app;
 mod camera_controller;
+mod file_io;
 mod fonts;
+mod material;
 mod render_canvas;
+mod settings;
 mod state;
 mod viewport;
 
