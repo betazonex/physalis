@@ -4,7 +4,9 @@ use std::{
 };
 
 use physalis_bsdf::OpenPbrBsdf;
-use physalis_math::{DVec3, IndependentSampler, Onb, Ray, Rgb, Sampler, SobolSampler, Vec3};
+use physalis_math::{
+    DVec3, IndependentSampler, Onb, Ray, Rgb, Sampler, SobolSampler, Vec3, next_down, next_up,
+};
 use physalis_scene::{Hit as SurfaceHit, Light, LightPdf};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -409,12 +411,18 @@ impl<R: PathRecorder> PathTracer<R> {
         let mut eta_scale = 1.0;
         let mut bounce = 0;
         let reason = loop {
-            let hit = scene.geometry.closest_hit(&ray);
+            let hit = if scene.has_anisotropic_materials && bounce < config.max_bounces {
+                scene.geometry.closest_hit_with_tangent(&ray, |material| {
+                    scene.materials[material].is_anisotropic()
+                })
+            } else {
+                scene.geometry.closest_hit(&ray).map(|hit| (hit, None))
+            };
             // Give an emitter precedence at a coincident hit, before rounding distances.
             let emitter = scene
                 .emitters
                 .closest_hit(&ray)
-                .filter(|emitter| hit.is_none_or(|hit| emitter.t_exact <= hit.t_exact));
+                .filter(|emitter| hit.is_none_or(|(hit, _)| emitter.t_exact <= hit.t_exact));
             if let Some(emitter) = emitter {
                 let light_index = emitter.material_index;
                 let Light::TriangleArea(light) = scene.lights[light_index] else {
@@ -444,7 +452,7 @@ impl<R: PathRecorder> PathTracer<R> {
                 }
                 break TerminateReason::Emitter;
             }
-            let Some(hit) = hit else {
+            let Some((hit, tangent)) = hit else {
                 let le = scene.environment.eval(ray.direction);
                 let weight = emission_weight(config, scene, previous, |_| {
                     if scene.sample_environment {
@@ -481,7 +489,12 @@ impl<R: PathRecorder> PathTracer<R> {
             if bounce == config.max_bounces {
                 break TerminateReason::DepthLimit;
             }
-            let surface = Surface::new(hit, -ray.direction, &scene.materials[hit.material_index]);
+            let surface = Surface::new(
+                hit,
+                tangent,
+                -ray.direction,
+                &scene.materials[hit.material_index],
+            );
             if surface.bsdf.has_continuous_lobe(surface.wo)
                 && let Some(contribution) = surface.direct::<RECORD, R>(
                     scene,
@@ -613,7 +626,7 @@ struct Surface<'a> {
 }
 
 impl<'a> Surface<'a> {
-    fn new(hit: SurfaceHit, wo: Vec3, bsdf: &'a OpenPbrBsdf) -> Self {
+    fn new(hit: SurfaceHit, tangent: Option<Vec3>, wo: Vec3, bsdf: &'a OpenPbrBsdf) -> Self {
         let mut normal = hit.shading_normal;
         // At a silhouette an interpolated normal can face away from the previous vertex.
         if normal.dot(wo) <= 0.0 {
@@ -623,7 +636,11 @@ impl<'a> Surface<'a> {
         if !hit.front_face {
             normal = -normal;
         }
-        let frame = Onb::from_normal(normal);
+        let frame = if let Some(tangent) = tangent {
+            Onb::from_normal_and_tangent(normal, tangent)
+        } else {
+            Onb::from_normal(normal)
+        };
         Self {
             hit,
             frame,
@@ -778,24 +795,12 @@ fn offset_origin(
     let mut origin = (position.as_dvec3() + distance * normal).as_vec3();
     for axis in 0..3 {
         if normal[axis] > 0.0 {
-            origin[axis] = -next_down(-origin[axis]);
+            origin[axis] = next_up(origin[axis]);
         } else if normal[axis] < 0.0 {
             origin[axis] = next_down(origin[axis]);
         }
     }
     origin
-}
-
-// Keep this operation available on the workspace MSRV.
-fn next_down(value: f32) -> f32 {
-    if value == 0.0 {
-        -f32::from_bits(1)
-    } else if value.is_finite() {
-        let bits = value.to_bits();
-        f32::from_bits(if value > 0.0 { bits - 1 } else { bits + 1 })
-    } else {
-        value
-    }
 }
 
 #[cfg(test)]

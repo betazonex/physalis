@@ -1,4 +1,4 @@
-use physalis_math::{Aabb, DVec3, Normal3, Point3, Ray, RaySlabs, Transform, Vec2};
+use physalis_math::{Aabb, DVec3, Normal3, Point3, Ray, RaySlabs, Transform, Vec2, Vec3};
 
 use crate::{MeshError, TriangleMesh};
 
@@ -7,6 +7,10 @@ const MAX_DEPTH: usize = 48;
 const SMALL_LEAF: usize = 4;
 
 /// A world-space ray-triangle intersection.
+///
+/// [Bvh::closest_hit_with_tangent] can also supply a tangent direction.
+/// Project it into the shading normal plane and normalize it before
+/// reconstructing the right-handed bitangent as normal crossed with tangent.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hit {
     /// Parameter along the input ray, rounded to single precision.
@@ -40,6 +44,7 @@ pub struct Hit {
 pub struct Bvh {
     nodes: Vec<Node>,
     triangles: Vec<Triangle>,
+    tangents: Vec<[DVec3; 3]>,
 }
 
 #[derive(Debug)]
@@ -70,6 +75,7 @@ struct BuildPrimitive {
     bounds: Aabb,
     center: Point3,
     triangle: Triangle,
+    tangents: [DVec3; 3],
 }
 
 impl Bvh {
@@ -93,6 +99,14 @@ impl Bvh {
         let mut primitives = Vec::new();
         for (mesh_index, mesh, instance_index, transform) in meshes {
             mesh.validate()?;
+            let generated;
+            let tangents = if let Some(tangents) = &mesh.tangents {
+                tangents
+            } else {
+                generated = mesh.compute_tangents();
+                &generated
+            };
+            let vector_matrix = transform.matrix().as_dmat4();
             let normal_matrix = transform.inverse().matrix().as_dmat4().transpose();
             for (primitive_index, vertex_indices) in mesh.indices.iter().enumerate() {
                 let indices = vertex_indices.map(|i| i as usize);
@@ -117,6 +131,8 @@ impl Bvh {
                 primitives.push(BuildPrimitive {
                     bounds,
                     center: bounds.centroid(),
+                    tangents: indices
+                        .map(|i| vector_matrix.transform_vector3(tangents[i].as_dvec3())),
                     triangle: Triangle {
                         positions,
                         normals,
@@ -134,12 +150,14 @@ impl Bvh {
         if !primitives.is_empty() {
             build_node(&mut primitives, &mut nodes, 0, 0);
         }
+        let (triangles, tangents) = primitives
+            .into_iter()
+            .map(|primitive| (primitive.triangle, primitive.tangents))
+            .unzip();
         Ok(Self {
             nodes,
-            triangles: primitives
-                .into_iter()
-                .map(|primitive| primitive.triangle)
-                .collect(),
+            triangles,
+            tangents,
         })
     }
 
@@ -148,6 +166,36 @@ impl Bvh {
     pub fn closest_hit(&self, ray: &Ray) -> Option<Hit> {
         let (triangle, intersection) = self.trace::<false>(ray, ray.tmax)?;
         Some(triangle.hit(ray, intersection))
+    }
+
+    /// Returns the nearest hit and resolves its tangent only when requested for its material.
+    ///
+    /// The tangent preserves the interpolated direction, with its magnitude
+    /// rescaled for single precision. Use it with
+    /// [physalis_math::Onb::from_normal_and_tangent] to build a shading frame.
+    #[must_use]
+    pub fn closest_hit_with_tangent(
+        &self,
+        ray: &Ray,
+        needs_tangent: impl FnOnce(usize) -> bool,
+    ) -> Option<(Hit, Option<Vec3>)> {
+        let (triangle, intersection) = self.trace::<false>(ray, ray.tmax)?;
+        let tangent = needs_tangent(triangle.material_index).then(|| {
+            // Trace borrows this triangle from the same array that indexes the
+            // tangent buffer. Compute the index only when that buffer is needed.
+            let index = (std::ptr::from_ref(triangle).addr() - self.triangles.as_ptr().addr())
+                / size_of::<Triangle>();
+            let [a, b, c] = intersection.barycentric;
+            let [p, q, r] = self.tangents[index];
+            let tangent = a * p + b * q + c * r;
+            let scale = tangent.abs().max_element();
+            if scale > 0.0 {
+                (tangent / scale).as_vec3()
+            } else {
+                Vec3::ZERO
+            }
+        });
+        Some((triangle.hit(ray, intersection), tangent))
     }
 
     /// Checks visibility up to the smaller of `max_t` and the ray's upper bound.
@@ -485,6 +533,7 @@ impl Triangle {
         (self.instance_index, self.mesh_index, self.primitive_index)
     }
 
+    #[inline]
     fn hit(&self, ray: &Ray, intersection: Intersection) -> Hit {
         let [a, b, c] = intersection.barycentric;
         let [p, q, r] = self.positions.map(|v| v.as_dvec3());
@@ -538,6 +587,114 @@ mod tests {
     use physalis_math::{IndependentSampler, Sampler, Vec3};
 
     use super::*;
+
+    fn hit_with_frame(bvh: &Bvh, ray: &Ray) -> (Hit, physalis_math::Onb) {
+        let (hit, tangent) = bvh.closest_hit_with_tangent(ray, |_| true).unwrap();
+        let frame =
+            physalis_math::Onb::from_normal_and_tangent(hit.shading_normal, tangent.unwrap());
+        (hit, frame)
+    }
+
+    #[test]
+    fn transformed_tangents_keep_relative_lengths_until_interpolation() {
+        let source_normal = Vec3::new(0.25, -0.125, 1.0).normalize();
+        let mesh = TriangleMesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            indices: vec![[0, 1, 2]],
+            normals: Some(vec![source_normal; 3]),
+            tangents: Some(vec![Vec3::X, Vec3::Y, Vec3::Y]),
+            ..TriangleMesh::default()
+        };
+        for scale in [4.0, -4.0] {
+            let transform = Transform::from_scale(Vec3::new(scale, 1.0, 1.0)).unwrap();
+            let bvh = Bvh::build_placed([(0, &mesh, None, transform)]).unwrap();
+            let ray = Ray::new(Vec3::new(scale * 0.25, 0.25, 1.0), Vec3::NEG_Z);
+            let (hit, frame) = hit_with_frame(&bvh, &ray);
+            let normal =
+                Vec3::new(source_normal.x / scale, source_normal.y, source_normal.z).normalize();
+            let tangent = Vec3::new(scale, 1.0, 0.0);
+            let expected = (tangent - normal * tangent.dot(normal)).normalize();
+            assert!(hit.shading_normal.abs_diff_eq(normal, 1e-6));
+            assert!(frame.to_world(Vec3::X).abs_diff_eq(expected, 1e-6));
+            assert!(
+                frame
+                    .to_world(Vec3::Y)
+                    .abs_diff_eq(normal.cross(expected), 1e-6)
+            );
+            assert!(
+                frame
+                    .to_world(Vec3::X)
+                    .cross(frame.to_world(Vec3::Y))
+                    .dot(normal)
+                    > 1.0 - 1e-6
+            );
+        }
+    }
+
+    #[test]
+    fn isotropic_hit_never_reads_tangents() {
+        let mesh = TriangleMesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            indices: vec![[0, 1, 2]],
+            ..TriangleMesh::default()
+        };
+        let mut bvh = Bvh::build(&[mesh]).unwrap();
+        let ray = Ray::new(Vec3::new(0.2, 0.35, 1.0), Vec3::NEG_Z);
+        let expected = bvh.closest_hit(&ray).unwrap();
+        // The ordinary and tangent-deferred paths must both work with no tangent data.
+        bvh.tangents.clear();
+        assert_eq!(bvh.closest_hit(&ray), Some(expected));
+        assert_eq!(
+            bvh.closest_hit_with_tangent(&ray, |_| false),
+            Some((expected, None))
+        );
+    }
+
+    #[test]
+    fn hit_tangents_follow_uvs_and_instances() {
+        let mesh = TriangleMesh::quad(Vec3::ZERO, Vec3::Y, Vec3::NEG_X, 0);
+        assert!(
+            mesh.vertex_tangents()
+                .unwrap()
+                .iter()
+                .all(|t| *t == Vec3::Y)
+        );
+        let ray = Ray::new(Vec3::new(-0.25, 0.25, 1.0), Vec3::NEG_Z);
+        let bvh = Bvh::build(std::slice::from_ref(&mesh)).unwrap();
+        assert_eq!(hit_with_frame(&bvh, &ray).1.to_world(Vec3::X), Vec3::Y);
+
+        let explicit = TriangleMesh {
+            tangents: Some(vec![Vec3::new(0.0, 1.0, 0.25); mesh.positions.len()]),
+            ..mesh.clone()
+        };
+        let transform = Transform::from_matrix(physalis_math::Mat4::from_rotation_z(
+            std::f32::consts::FRAC_PI_2,
+        ))
+        .unwrap();
+        let placed = Bvh::build_placed([(0, &explicit, Some(0), transform)]).unwrap();
+        let ray = transform.transform_ray(ray);
+        let (hit, frame) = hit_with_frame(&placed, &ray);
+        assert!(frame.to_world(Vec3::X).abs_diff_eq(Vec3::NEG_X, 1e-6));
+        assert!(frame.to_world(Vec3::X).dot(hit.shading_normal).abs() < 1e-6);
+
+        for uvs in [None, Some(vec![Vec2::ZERO; 4])] {
+            let mesh = TriangleMesh {
+                uvs,
+                ..mesh.clone()
+            };
+            assert!(
+                mesh.vertex_tangents()
+                    .unwrap()
+                    .iter()
+                    .all(|t| *t == Vec3::X)
+            );
+            let bvh = Bvh::build(&[mesh]).unwrap();
+            let ray = Ray::new(Vec3::new(-0.25, 0.25, -1.0), Vec3::Z);
+            let (hit, frame) = hit_with_frame(&bvh, &ray);
+            assert_eq!(frame.to_world(Vec3::X), Vec3::X);
+            assert_eq!(hit.shading_normal, Vec3::NEG_Z);
+        }
+    }
 
     #[test]
     fn sah_bvh_agrees_with_a_linear_triangle_scan() {

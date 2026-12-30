@@ -266,7 +266,7 @@ fn all_openpbr_controls_are_validated_and_reset_only_the_active_material() {
         Parameter::SpecularColor(2),
         Parameter::SpecularRoughness,
         Parameter::Ior,
-        Parameter::IorLevel,
+        Parameter::SpecularAnisotropy,
         Parameter::TransmissionWeight,
         Parameter::TransmissionColor(0),
         Parameter::TransmissionColor(1),

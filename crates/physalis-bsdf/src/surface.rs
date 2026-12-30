@@ -142,6 +142,7 @@ pub struct OpenPbrBsdf {
     specular: Rgb,
     reflection_weight: f32,
     transmission: Rgb,
+    tiny_transmission: Option<(Rgb, f64)>,
     ior: f64,
     ggx: Ggx,
     smooth: bool,
@@ -178,27 +179,46 @@ impl OpenPbrBsdf {
             base_weight,
             specular_color,
             specular_ior,
-            specular_ior_level,
             specular_roughness,
+            specular_roughness_anisotropy,
             specular_weight,
             transmission_color,
             transmission_weight,
+            ..
         } = *params;
         let base_color = Rgb::from_array(base_color);
         let specular = Rgb::from_array(specular_color);
         let dielectric = 1.0 - base_metalness;
-        let metal = base_color * base_weight;
-        let diffuse_weight = dielectric * base_weight * (1.0 - transmission_weight);
-        let metal_weight = base_metalness * specular_weight;
-        let transmission = Rgb::from_array(transmission_color) * (dielectric * transmission_weight);
+        let metal = scale_color(base_color, base_weight);
+        let diffuse_weight = positive_product(
+            positive_product(dielectric, base_weight),
+            1.0 - transmission_weight,
+        );
+        let metal_weight = positive_product(base_metalness, specular_weight.min(1.0));
+        let transmission_tint = Rgb::from_array(transmission_color);
+        let transmission = scale_color(
+            transmission_tint,
+            positive_product(dielectric, transmission_weight),
+        );
+        let tiny_transmission = (transmission_weight > 0.0
+            && dielectric > 0.0
+            && transmission
+                .to_array()
+                .into_iter()
+                .zip(transmission_color)
+                .any(|(value, tint)| tint > 0.0 && value < f32::MIN_POSITIVE))
+        .then_some((
+            transmission_tint,
+            f64::from(dielectric) * f64::from(transmission_weight),
+        ));
         let roughness = specular_roughness;
         let smooth = roughness <= 1e-4;
-        let ggx = Ggx::new(roughness);
+        let ggx = Ggx::new(roughness, specular_roughness_anisotropy);
 
         // Work with the signed square root of F0 to preserve which side has
         // the larger index. The resulting IOR is shared by Fresnel and Snell.
         let nominal = f64::from(specular_ior);
-        let modulation = (2.0 * f64::from(specular_ior_level) * f64::from(specular_weight)).sqrt();
+        let modulation = f64::from(specular_weight).sqrt();
         let root = ((nominal - 1.0) / (nominal + 1.0) * modulation).clamp(-1.0 + 1e-8, 1.0 - 1e-8);
         let effective = (1.0 + root) / (1.0 - root);
         let ior = if (effective - 1.0).abs() <= 1e-7 {
@@ -207,27 +227,34 @@ impl OpenPbrBsdf {
             effective
         };
         let reflection_weight = if ior == 1.0 { 0.0 } else { dielectric };
-        let mixture = [specular.luminance(), 1.0].map(|tint| {
-            let weights = [
-                diffuse_weight * base_color.luminance(),
-                metal_weight,
-                reflection_weight * tint + transmission.luminance(),
-            ];
-            let sum: f32 = weights.iter().sum();
-            if sum > 0.0 {
-                weights.map(|weight| weight / sum)
-            } else {
-                weights
-            }
+        let mixture = [specular, Rgb::ONE].map(|tint| {
+            group_probabilities(
+                [
+                    f64::from(diffuse_weight) * precise_luminance(base_color),
+                    f64::from(metal_weight),
+                    f64::from(reflection_weight) * precise_luminance(tint)
+                        + precise_luminance(transmission),
+                ],
+                [
+                    diffuse_weight > 0.0 && base_color != Rgb::ZERO,
+                    metal_weight > 0.0,
+                    (reflection_weight > 0.0 && tint != Rgb::ZERO) || transmission != Rgb::ZERO,
+                ],
+            )
         });
-        let conductor_energy = (!smooth && metal_weight > 0.0).then(|| {
-            let table = AlbedoTable::new(ggx, roughness, None);
-            let scale = conductor_return(metal, specular, table.average_loss) * metal_weight;
-            (table, scale)
-        });
-        let needs_interface = reflection_weight > 0.0;
-        let dielectric_energy = (!smooth && needs_interface && ior != 1.0)
-            .then(|| DielectricEnergy::new(ggx, roughness, ior));
+        let conductor = || {
+            (!smooth && metal_weight > 0.0).then(|| {
+                let table = AlbedoTable::new(ggx, None);
+                let scale = conductor_return(metal, specular, table.average_loss) * metal_weight;
+                (table, scale)
+            })
+        };
+        let (conductor_energy, dielectric_energy) = if !smooth && reflection_weight > 0.0 {
+            let (conductor, dielectric) = DielectricEnergy::new(ggx, ior, conductor);
+            (conductor, Some(dielectric))
+        } else {
+            (conductor(), None)
+        };
         let mut bsdf = Self {
             base_color,
             diffuse_roughness: base_diffuse_roughness,
@@ -238,6 +265,7 @@ impl OpenPbrBsdf {
             specular,
             reflection_weight,
             transmission,
+            tiny_transmission,
             ior,
             ggx,
             smooth,
@@ -248,18 +276,40 @@ impl OpenPbrBsdf {
             diffuse_layer: None,
         };
         if diffuse_weight > 0.0 && base_color != Rgb::ZERO && ior != 1.0 {
+            let anisotropic = bsdf.is_anisotropic();
             bsdf.diffuse_layer = Some([Side(false), Side(true)].map(|side| {
                 let critical = Interface::critical_cosine(side.eta(ior));
                 let table = bsdf
                     .dielectric_energy
                     .as_ref()
                     .map(|energy| &energy.sides[side.index()]);
+                if anisotropic {
+                    let table = table.unwrap();
+                    let loss_weight = if bsdf.multiscatter {
+                        1.0 - bsdf.dielectric_energy.as_ref().unwrap().cross_probability
+                            [side.index()]
+                    } else {
+                        0.0
+                    };
+                    if base_diffuse_roughness == 0.0 {
+                        let mean = table.average_directional_reflection()
+                            + loss_weight * table.average_loss;
+                        return DiffuseLayer::lambert(mean.clamp(0.0, 1.0));
+                    }
+                    return DiffuseLayer::directional(base_diffuse_roughness, table, loss_weight);
+                }
                 DiffuseLayer::new(base_diffuse_roughness, critical, table, |mu| {
-                    bsdf.reflected_albedo(side, mu)
+                    bsdf.reflected_albedo(side, Vec3::new((1.0 - mu * mu).sqrt(), 0.0, mu))
                 })
             }));
         }
         Ok(bsdf)
+    }
+
+    /// Returns whether the rough specular distribution uses the local tangent axes.
+    #[must_use]
+    pub fn is_anisotropic(&self) -> bool {
+        !self.smooth && self.ggx.is_anisotropic()
     }
 
     /// Returns whether the outgoing direction has a diffuse or rough lobe.
@@ -324,14 +374,14 @@ impl OpenPbrBsdf {
                 );
                 if let Some(layers) = &self.diffuse_layer {
                     let layer = &layers[side.index()];
-                    let survival = (1.0 - self.reflected_albedo(side, wo.z))
-                        * (1.0 - self.reflected_albedo(side, wi.z));
+                    let survival = (1.0 - self.reflected_albedo(side, wo))
+                        * (1.0 - self.reflected_albedo(side, wi));
                     if self.multiscatter {
-                        base += self.diffuse_return_color * layer.return_value(wo.z, wi.z);
+                        base += self.diffuse_return_color * layer.return_value(wo, wi);
                     }
-                    base *= survival;
+                    base = scale_color(base, survival);
                 }
-                lobes.diffuse = base * self.diffuse_weight;
+                lobes.diffuse = scale_color(base, self.diffuse_weight);
             }
             if self.smooth {
                 return lobes;
@@ -342,25 +392,31 @@ impl OpenPbrBsdf {
             let single = self.ggx.density(h) * self.ggx.geometry_over_cosines(wo, wi) * 0.25;
             if let Some((table, factor)) = &self.conductor_energy {
                 let multiple = if self.multiscatter {
-                    table.reflection_loss(wo.z, wi.z)
+                    table.reflection_loss(wo, wi)
                 } else {
                     0.0
                 };
-                lobes.metallic = conductor_fresnel(self.metal, self.specular, cos as f32)
-                    * (single * self.metal_weight)
-                    + *factor * multiple;
+                lobes.metallic = scale_color(
+                    conductor_fresnel(self.metal, self.specular, cos as f32),
+                    positive_product(single, self.metal_weight),
+                ) + scale_color(*factor, multiple);
             }
             if let Some(energy) = &self.dielectric_energy {
                 let index = side.index();
                 let table = &energy.sides[index];
                 let multiple = if self.multiscatter {
-                    (1.0 - energy.cross_probability[index]) * table.reflection_loss(wo.z, wi.z)
+                    (1.0 - energy.cross_probability[index]) * table.reflection_loss(wo, wi)
                 } else {
                     0.0
                 };
                 let fresnel = Interface::new(cos, eta).reflectance;
-                lobes.specular = self.dielectric_tint(side)
-                    * (self.reflection_weight * (single * fresnel + multiple));
+                lobes.specular = scale_color(
+                    self.dielectric_tint(side),
+                    positive_product(
+                        self.reflection_weight,
+                        positive_product(single, fresnel) + multiple,
+                    ),
+                );
             }
         } else if self.transmission != Rgb::ZERO
             && let Some(energy) = &self.dielectric_energy
@@ -368,8 +424,8 @@ impl OpenPbrBsdf {
             let index = side.index();
             let multiple = if self.multiscatter {
                 energy.cross_probability[index]
-                    * energy.sides[index].at(wo.z).loss
-                    * loss_shape(&energy.sides[1 - index], -wi.z)
+                    * energy.sides[index].at(wo).loss
+                    * loss_shape(&energy.sides[1 - index], wi)
             } else {
                 0.0
             };
@@ -381,20 +437,20 @@ impl OpenPbrBsdf {
                 numerator * event.jacobian
             });
             lobes.transmission =
-                self.transmission * ((single + multiple) * transmission_scale(mode, eta));
+                self.transmitted_value(single + multiple, transmission_scale(mode, eta));
         }
         lobes
     }
 
-    fn reflected_albedo(&self, side: Side, mu: f32) -> f32 {
+    fn reflected_albedo(&self, side: Side, w: Vec3) -> f32 {
         if self.reflection_weight == 0.0 {
             return 0.0;
         }
         let albedo = self.dielectric_energy.as_ref().map_or_else(
-            || Interface::new(f64::from(mu), side.eta(self.ior)).reflectance,
+            || Interface::new(f64::from(w.z), side.eta(self.ior)).reflectance,
             |energy| {
                 let i = side.index();
-                let a = energy.sides[i].at(mu);
+                let a = energy.sides[i].at(w);
                 if self.multiscatter {
                     a.reflection + (1.0 - energy.cross_probability[i]) * a.loss
                 } else {
@@ -417,6 +473,19 @@ impl OpenPbrBsdf {
         }
     }
 
+    fn transmitted_value(&self, scattering: f32, transport: f32) -> Rgb {
+        if let Some((tint, weight)) = self.tiny_transmission {
+            // Delay rounding the weighted tint until the outgoing scale is
+            // known. A narrow peak can bring a tiny tint back into range.
+            let scale = weight * f64::from(scattering) * f64::from(transport);
+            return Rgb::from_array(
+                tint.to_array()
+                    .map(|channel| positive_float(f64::from(channel) * scale)),
+            );
+        }
+        scale_color(self.transmission, positive_product(scattering, transport))
+    }
+
     fn transmits(&self) -> bool {
         self.transmission != Rgb::ZERO
     }
@@ -425,22 +494,42 @@ impl OpenPbrBsdf {
         if !self.transmits() || fresnel == 1.0 {
             return 0.0;
         }
-        let transmission = 1.0 - fresnel;
-        let reflection = fresnel * self.dielectric_tint(side).luminance();
-        transmission / (transmission + reflection)
-    }
-
-    fn rough_transmission_probability(&self, side: Side, fresnel: f32) -> f32 {
-        let probability = self.transmission_probability(side, fresnel);
-        if !self.multiscatter && fresnel > 0.0 && self.dielectric_tint(side) != Rgb::ZERO {
-            // Keep the upper endpoint of the remapped uniform selectable for reflection.
-            probability.min(MAX_REMAPPED_UNIFORM)
-        } else {
-            probability
+        let tint = self.dielectric_tint(side);
+        if fresnel == 0.0 || tint == Rgb::ZERO {
+            return 1.0;
         }
+        let transmission = 1.0 - fresnel;
+        let reflection = fresnel * tint.luminance();
+        // Test tint presence before rounding the product so subnormal
+        // reflection still gets an interval, even if the product is zero.
+        (transmission / (transmission + reflection)).clamp(f32::EPSILON, MAX_REMAPPED_UNIFORM)
     }
 
     fn dielectric_loss_transmission(&self, energy: &DielectricEnergy, side: Side) -> f32 {
+        let tint = self.dielectric_tint(side);
+        if self.is_anisotropic()
+            || (tint != Rgb::ZERO && tint.luminance() < f32::EPSILON)
+            || (self.transmits() && self.transmission.luminance() < f32::EPSILON)
+        {
+            let exchange = energy.cross_probability[side.index()];
+            let reflects = self.reflection_weight > 0.0 && tint != Rgb::ZERO && exchange < 1.0;
+            let transmits = self.transmits() && exchange > 0.0;
+            return match (reflects, transmits) {
+                (true, true) => {
+                    let r = f64::from(self.reflection_weight)
+                        * f64::from(1.0 - exchange)
+                        * precise_luminance(tint);
+                    let t = if let Some((tint, weight)) = self.tiny_transmission {
+                        f64::from(exchange) * weight * precise_luminance(tint)
+                    } else {
+                        f64::from(exchange) * precise_luminance(self.transmission)
+                    };
+                    ((t / (r + t)) as f32).clamp(f32::EPSILON, MAX_REMAPPED_UNIFORM)
+                }
+                (false, true) => 1.0,
+                _ => 0.0,
+            };
+        }
         let reflect = self.reflection_weight * self.dielectric_tint(side).luminance();
         let transmit = self.transmission.luminance();
         if reflect == 0.0 {
@@ -458,6 +547,10 @@ impl OpenPbrBsdf {
     /// Returns the continuous solid-angle density of [Self::sample].
     ///
     /// With delta lobes, the remaining probability is carried by discrete masses.
+    /// Positive continuous values have positive density. The folded proposal can
+    /// also sample zero values, including events masked by a black tint.
+    /// Positive color products below the representable range round up to the
+    /// smallest positive float. Exact zero color or zero scattering remains zero.
     #[must_use]
     pub fn pdf(&self, wo: Vec3, wi: Vec3) -> f32 {
         directions(wo, wi).map_or(0.0, |(side, wo, wi)| self.pdf_local(side, wo, wi))
@@ -476,17 +569,17 @@ impl OpenPbrBsdf {
         if wi.z > 0.0
             && let Some((table, _)) = &self.conductor_energy
         {
-            let p = self.loss_probability(table.at(wo.z).loss);
+            let p = self.loss_probability(table.at(wo).loss);
             let glossy: f32 = preimages
                 .into_iter()
                 .filter_map(|w| reflection_half(wo, w))
                 .map(|(h, _)| self.ggx.reflection_pdf(wo, h))
                 .sum();
-            pdf += mixture[1] * (p * table.loss_pdf(wi.z) + (1.0 - p) * glossy);
+            pdf += mixture[1] * (p * table.loss_pdf(wi) + (1.0 - p) * glossy);
         }
         if let Some(energy) = self.dielectric_energy.as_ref().filter(|_| mixture[2] > 0.0) {
             let eta = side.eta(self.ior);
-            let p = self.loss_probability(energy.sides[side.index()].at(wo.z).loss);
+            let p = self.loss_probability(energy.sides[side.index()].at(wo).loss);
             let t = self.dielectric_loss_transmission(energy, side);
             let (compensation, glossy) = if wi.z > 0.0 {
                 let glossy = preimages
@@ -495,24 +588,21 @@ impl OpenPbrBsdf {
                     .map(|(h, cos)| {
                         let f = Interface::new(cos, eta).reflectance;
                         self.ggx.reflection_pdf(wo, h)
-                            * (1.0 - self.rough_transmission_probability(side, f))
+                            * (1.0 - self.transmission_probability(side, f))
                     })
                     .sum::<f32>();
-                (
-                    (1.0 - t) * energy.sides[side.index()].loss_pdf(wi.z),
-                    glossy,
-                )
+                ((1.0 - t) * energy.sides[side.index()].loss_pdf(wi), glossy)
             } else {
                 let glossy = preimages
                     .into_iter()
                     .filter_map(|w| Refraction::new(wo, w, side.indices(self.ior)))
                     .map(|event| {
-                        self.ggx.visible_pdf(wo, event.half)
-                            * self.rough_transmission_probability(side, event.fresnel)
+                        self.ggx.visible_pdf(wo, event.half, event.cos_out)
+                            * self.transmission_probability(side, event.fresnel)
                             * event.jacobian
                     })
                     .sum::<f32>();
-                (t * energy.sides[1 - side.index()].loss_pdf(-wi.z), glossy)
+                (t * energy.sides[1 - side.index()].loss_pdf(wi), glossy)
             };
             pdf += mixture[2] * (p * compensation + (1.0 - p) * glossy);
         }
@@ -528,7 +618,9 @@ impl OpenPbrBsdf {
     /// Samples the material with the chosen transmission scaling.
     ///
     /// For a continuous event use value times |wi.z| divided by pdf. For a
-    /// discrete event use value divided by its probability mass.
+    /// discrete event use value divided by its probability mass. The first
+    /// direction uniform selects reflection or transmission for ideal glass;
+    /// the lobe uniform selects the outer material group.
     #[must_use]
     pub fn sample_with_mode(
         &self,
@@ -554,7 +646,7 @@ impl OpenPbrBsdf {
             }
             Group::Metal(u) => {
                 let (table, _) = self.conductor_energy.as_ref()?;
-                let p = self.loss_probability(table.at(wo.z).loss);
+                let p = self.loss_probability(table.at(wo).loss);
                 let w = if u < p {
                     table.sample_loss(u_dir)
                 } else {
@@ -562,9 +654,9 @@ impl OpenPbrBsdf {
                 };
                 (wi_z(w), LobeKind::Metallic)
             }
-            Group::Dielectric(u) if self.smooth || self.ior == 1.0 => {
+            Group::Dielectric(_) if self.smooth || self.ior == 1.0 => {
                 let f = Interface::new(f64::from(wo.z), side.eta(self.ior)).reflectance;
-                let lobe = if u < self.transmission_probability(side, f) {
+                let lobe = if u_dir[0] < self.transmission_probability(side, f) {
                     LobeKind::DielectricTransmission
                 } else {
                     LobeKind::SpecularReflection
@@ -596,7 +688,7 @@ impl OpenPbrBsdf {
         } else if metal > 0.0 && (u < diffuse + metal || dielectric == 0.0) {
             Some(Group::Metal(remap(u - diffuse, metal)))
         } else if dielectric > 0.0 {
-            Some(Group::Dielectric(remap(u - diffuse - metal, dielectric)))
+            Some(Group::Dielectric(remap(u - (diffuse + metal), dielectric)))
         } else {
             None
         }
@@ -610,7 +702,7 @@ impl OpenPbrBsdf {
         u_dir: [f32; 2],
     ) -> Option<(Vec3, LobeKind)> {
         let energy = self.dielectric_energy.as_ref()?;
-        let p = self.loss_probability(energy.sides[side.index()].at(wo.z).loss);
+        let p = self.loss_probability(energy.sides[side.index()].at(wo).loss);
         if u < p {
             return Some(if u < p * self.dielectric_loss_transmission(energy, side) {
                 (
@@ -627,8 +719,7 @@ impl OpenPbrBsdf {
         let h = self.ggx.sample_visible(wo, u_dir);
         let eta = side.eta(self.ior);
         let interface = Interface::new(f64::from(wo.dot(h)), eta);
-        if remap(u - p, 1.0 - p) < self.rough_transmission_probability(side, interface.reflectance)
-        {
+        if remap(u - p, 1.0 - p) < self.transmission_probability(side, interface.reflectance) {
             let wi = interface.refract(wo, h, eta);
             Some((flip_z(wi_z(wi)), LobeKind::DielectricTransmission))
         } else {
@@ -639,11 +730,19 @@ impl OpenPbrBsdf {
     fn mirror_weights(&self, side: Side, cosine: f32, reflectance: f32) -> [Rgb; 2] {
         [
             conductor_fresnel(self.metal, self.specular, cosine) * self.metal_weight,
-            self.dielectric_tint(side) * (self.reflection_weight * reflectance),
+            scale_color(
+                self.dielectric_tint(side),
+                positive_product(self.reflection_weight, reflectance),
+            ),
         ]
     }
 
-    pub(crate) fn polar_specular_directions(&self, incident: Vec3, mut visit: impl FnMut(Vec3)) {
+    pub(crate) fn polar_specular_directions(
+        &self,
+        incident: Vec3,
+        axis: Vec3,
+        mut visit: impl FnMut(Vec3),
+    ) {
         if self.smooth {
             return;
         }
@@ -658,8 +757,9 @@ impl OpenPbrBsdf {
         let offsets = [
             0.125, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 8.0, 16.0, 32.0, 64.0,
         ];
+        let alpha = f64::from(self.ggx.plane_alpha(axis));
         for offset in std::iter::once(0.0).chain(offsets.into_iter().flat_map(|x| [x, -x])) {
-            let half = DVec3::new(offset * f64::from(self.ggx.alpha()), 0.0, 1.0).normalize();
+            let half = DVec3::new(offset * alpha, 0.0, 1.0).normalize();
             let cosine = incident.dot(half).clamp(0.0, 1.0);
             if cosine <= 0.0 {
                 continue;
@@ -689,7 +789,7 @@ impl OpenPbrBsdf {
         use crate::diagnostics::DeltaEvent;
 
         let mut events = Vec::new();
-        if !self.smooth {
+        if !self.smooth && self.ior != 1.0 {
             return events;
         }
         let Some(wo) = direction(wo) else {
@@ -700,7 +800,9 @@ impl OpenPbrBsdf {
         let eta = side.eta(self.ior);
         let interface = Interface::new(f64::from(wo.z), eta);
         let [metal, dielectric] = self.mirror_weights(side, wo.z, interface.reflectance);
-        if let Some(reflected) = direction(reflect(wo, Vec3::Z)) {
+        if self.smooth
+            && let Some(reflected) = direction(reflect(wo, Vec3::Z))
+        {
             for (lobe, weight) in [
                 (LobeKind::Metallic, metal),
                 (LobeKind::SpecularReflection, dielectric),
@@ -714,7 +816,7 @@ impl OpenPbrBsdf {
                 }
             }
         }
-        let weight = self.transmission * (1.0 - interface.reflectance);
+        let weight = self.transmitted_value(1.0 - interface.reflectance, 1.0);
         if weight != Rgb::ZERO
             && let Some(refracted) = direction(interface.refract(wo, Vec3::Z, eta))
         {
@@ -741,7 +843,7 @@ impl OpenPbrBsdf {
         let (wi, value, pdf, eta) = if lobe == LobeKind::DielectricTransmission {
             (
                 interface.refract(wo, Vec3::Z, eta),
-                self.transmission * ((1.0 - interface.reflectance) * transmission_scale(mode, eta)),
+                self.transmitted_value(1.0 - interface.reflectance, transmission_scale(mode, eta)),
                 mixture[2] * t,
                 eta,
             )
@@ -818,6 +920,36 @@ fn flip_z(w: Vec3) -> Vec3 {
     Vec3::new(w.x, w.y, -w.z)
 }
 
+// The sampler supplies a 24-bit uniform. Store interval widths on that
+// same grid so that the branch boundaries and reported probabilities agree.
+fn group_probabilities(weights: [f64; 3], active: [bool; 3]) -> [f32; 3] {
+    const BINS: u32 = 1 << 24;
+    let count = active.into_iter().filter(|&value| value).count() as u32;
+    let sum = weights.iter().sum::<f64>();
+    let remaining = f64::from(BINS - count);
+    let last = active.iter().rposition(|&value| value);
+    let mut cumulative = 0.0;
+    let mut edge = 0;
+    let mut reserved = 0;
+    std::array::from_fn(|i| {
+        if !active[i] {
+            return 0.0;
+        }
+        reserved += 1;
+        cumulative += weights[i];
+        let next = if Some(i) == last {
+            BINS
+        } else if sum > 0.0 {
+            (remaining * (cumulative / sum)).round() as u32 + reserved
+        } else {
+            reserved
+        };
+        let bins = next - edge;
+        edge = next;
+        bins as f32 / BINS as f32
+    })
+}
+
 const MAX_REMAPPED_UNIFORM: f32 = 1.0 - f32::EPSILON;
 
 fn remap(offset: f32, width: f32) -> f32 {
@@ -839,6 +971,49 @@ fn directions(wo: Vec3, wi: Vec3) -> Option<(Side, Vec3, Vec3)> {
     Some((side, side.orient(wo), side.orient(direction(wi)?)))
 }
 
+fn precise_luminance(color: Rgb) -> f64 {
+    let [r, g, b] = color.to_array().map(f64::from);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+fn positive_float(value: f64) -> f32 {
+    if value > 0.0 {
+        (value as f32).max(f32::from_bits(1))
+    } else {
+        0.0
+    }
+}
+
+// Preserve a positive support bit when rounding a product to the public
+// f32 format would otherwise erase it. Ordinary products use f32 unchanged.
+fn positive_product(a: f32, b: f32) -> f32 {
+    let value = a * b;
+    if value == 0.0 && a > 0.0 && b > 0.0 {
+        f32::from_bits(1)
+    } else {
+        value
+    }
+}
+
+fn scale_color(color: Rgb, scale: f32) -> Rgb {
+    let value = color * scale;
+    if scale > 0.0 && value.to_array().contains(&0.0) {
+        preserve_positive_channels(value, color)
+    } else {
+        value
+    }
+}
+
+fn preserve_positive_channels(value: Rgb, support: Rgb) -> Rgb {
+    let mut channels = value.to_array();
+    for (channel, source) in channels.iter_mut().zip(support.to_array()) {
+        if *channel == 0.0 && source > 0.0 {
+            *channel = f32::from_bits(1);
+        }
+    }
+    Rgb::from_array(channels)
+}
+
 fn transmission_scale(mode: TransportMode, eta: f64) -> f32 {
     match mode {
         TransportMode::Radiance => (eta * eta).recip() as f32,
@@ -849,14 +1024,24 @@ fn transmission_scale(mode: TransportMode, eta: f64) -> f32 {
 // Projected hemispherical quadrature for the diffuse-interface return.
 const DIFFUSE_NODES: usize = 128;
 const DIFFUSE_QUADRATURE: usize = 1024;
+const DIFFUSE_HARMONICS: usize = 5;
 
 #[derive(Debug, Clone)]
 struct DiffuseLayer {
     blocked: Box<[f32]>,
+    harmonics: Option<Box<[[f32; DIFFUSE_HARMONICS - 1]]>>,
     average_deficit: f32,
 }
 
 impl DiffuseLayer {
+    fn lambert(mean: f32) -> Self {
+        Self {
+            blocked: vec![mean; DIFFUSE_NODES + 1].into_boxed_slice(),
+            harmonics: None,
+            average_deficit: mean * (1.0 - mean),
+        }
+    }
+
     fn new(
         roughness: f32,
         critical: Option<f64>,
@@ -887,11 +1072,75 @@ impl DiffuseLayer {
             .collect();
         let mut layer = Self {
             blocked,
+            harmonics: None,
             average_deficit: 0.0,
         };
         layer.average_deficit = quadrature
             .iter()
             .map(|&(mu, r, weight, _)| f64::from(layer.blocked_at(mu) * (1.0 - r)) * weight)
+            .sum::<f64>() as f32;
+        layer
+    }
+
+    fn directional(roughness: f32, table: &AlbedoTable, loss_weight: f32) -> Self {
+        // Azimuth integration is linear, so the Fourier moments interpolate
+        // with the same elevation weights as the directional albedo.
+        let rows = table.directional_reflection_moments::<DIFFUSE_HARMONICS>(loss_weight);
+        let quadrature: Vec<_> = Self::quadrature(None, Some(table))
+            .into_iter()
+            .map(|(mu, weight)| {
+                let upper = rows
+                    .partition_point(|&(cosine, _)| cosine < mu)
+                    .clamp(1, rows.len() - 1);
+                let (a, left) = rows[upper - 1];
+                let (b, right) = rows[upper];
+                let t = ((mu - a) / (b - a)).clamp(0.0, 1.0);
+                let moments: [f32; DIFFUSE_HARMONICS] =
+                    std::array::from_fn(|n| left[n] + t * (right[n] - left[n]));
+                (mu, (1.0 - mu * mu).sqrt(), weight, eon_loss(mu), moments)
+            })
+            .collect();
+        let (a, b) = eon_coefficients(roughness);
+        let mut blocked = Vec::with_capacity(DIFFUSE_NODES + 1);
+        let mut harmonics = Vec::with_capacity(DIFFUSE_NODES + 1);
+        for i in 0..=DIFFUSE_NODES {
+            let mu = i as f32 / DIFFUSE_NODES as f32;
+            let sine = (1.0 - mu * mu).sqrt();
+            let loss = eon_loss(mu);
+            let mut coefficients = [0.0_f64; DIFFUSE_HARMONICS];
+            for &(v, other_sine, weight, other_loss, moments) in &quadrature {
+                let shape = b * sine * other_sine * (mu.max(v).recip() - 1.0) / PI;
+                let mean = a + shape + b * loss * other_loss / EON_LOSS_MEAN;
+                coefficients[0] += weight * f64::from(mean * moments[0]);
+                // Averaging opposite azimuths leaves a kernel proportional
+                // to |cos(phi_o - phi_i)|. Convolve its even Fourier terms
+                // with the matching cosine moments of interface reflection.
+                for n in 1..DIFFUSE_HARMONICS {
+                    let sign = if n % 2 == 0 { -1.0 } else { 1.0 };
+                    let harmonic = 2.0 * sign / (4 * n * n - 1) as f32;
+                    coefficients[n] += weight * f64::from(shape * harmonic * moments[n]);
+                }
+            }
+            blocked.push(coefficients[0] as f32);
+            harmonics.push(std::array::from_fn(|n| coefficients[n + 1] as f32));
+        }
+        let mut layer = Self {
+            blocked: blocked.into_boxed_slice(),
+            harmonics: Some(harmonics.into_boxed_slice()),
+            average_deficit: 0.0,
+        };
+        layer.average_deficit = quadrature
+            .iter()
+            .map(|&(mu, _, weight, _, moments)| {
+                let mean = layer.blocked_at(mu) * (1.0 - moments[0]);
+                let directional = layer
+                    .harmonics_at(mu)
+                    .into_iter()
+                    .zip(&moments[1..])
+                    .map(|(coefficient, reflection)| coefficient * reflection)
+                    .sum::<f32>();
+                f64::from(mean - directional) * weight
+            })
             .sum::<f64>() as f32;
         layer
     }
@@ -950,11 +1199,38 @@ impl DiffuseLayer {
         a + (self.blocked[i + 1] - a) * (x - i as f32)
     }
 
-    fn return_value(&self, mu_o: f32, mu_i: f32) -> f32 {
+    fn harmonics_at(&self, mu: f32) -> [f32; DIFFUSE_HARMONICS - 1] {
+        let Some(harmonics) = &self.harmonics else {
+            return [0.0; DIFFUSE_HARMONICS - 1];
+        };
+        let x = mu.min(1.0) * DIFFUSE_NODES as f32;
+        let i = (x as usize).min(DIFFUSE_NODES - 1);
+        std::array::from_fn(|n| {
+            let a = harmonics[i][n];
+            a + (harmonics[i + 1][n] - a) * (x - i as f32)
+        })
+    }
+
+    fn blocked_direction(&self, w: Vec3) -> f32 {
+        let mean = self.blocked_at(w.z);
+        if self.harmonics.is_none() {
+            return mean;
+        }
+        let phi = w.y.abs().atan2(w.x.abs());
+        let correction = self
+            .harmonics_at(w.z)
+            .into_iter()
+            .enumerate()
+            .map(|(i, coefficient)| coefficient * (2.0 * (i + 1) as f32 * phi).cos())
+            .sum::<f32>();
+        (mean + correction).max(0.0)
+    }
+
+    fn return_value(&self, wo: Vec3, wi: Vec3) -> f32 {
         // Diffuse return redistributes the screened lobe's missing energy.
         // The two deficits enter symmetrically to maintain reciprocity.
         if self.average_deficit > 0.0 {
-            self.blocked_at(mu_o) * self.blocked_at(mu_i) / (PI * self.average_deficit)
+            self.blocked_direction(wo) * self.blocked_direction(wi) / (PI * self.average_deficit)
         } else {
             0.0
         }
@@ -983,16 +1259,29 @@ fn eon_loss(mu: f32) -> f32 {
 
 fn eon(color: Rgb, roughness: f32, wo: Vec3, wi: Vec3, multiscatter: bool) -> Rgb {
     if roughness == 0.0 {
-        return color / PI;
+        let value = color / PI;
+        return preserve_positive_channels(value, color);
     }
     let (a, b) = eon_coefficients(roughness);
     let s = wo.x * wi.x + wo.y * wi.y;
     let shape = if s > 0.0 { s / wo.z.max(wi.z) } else { s };
     if !multiscatter {
-        return color * (a + b * shape) / PI;
+        let factor = a + b * shape;
+        let value = color * factor / PI;
+        return if factor > 0.0 {
+            preserve_positive_channels(value, color)
+        } else {
+            value
+        };
     }
     let average_loss = b * EON_LOSS_MEAN;
     let multiple = b * eon_loss(wo.z) * eon_loss(wi.z) / EON_LOSS_MEAN;
     let color_return = color * (1.0 - average_loss) / (Rgb::ONE - color * average_loss);
-    color * (Rgb::ONE * (a + b * shape) + color_return * multiple) / PI
+    let factor = Rgb::ONE * (a + b * shape) + color_return * multiple;
+    let value = color * factor / PI;
+    if factor.to_array().into_iter().all(|channel| channel > 0.0) {
+        preserve_positive_channels(value, color)
+    } else {
+        value
+    }
 }

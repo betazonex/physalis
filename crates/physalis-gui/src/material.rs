@@ -16,7 +16,7 @@ pub(crate) enum Parameter {
     SpecularColor(usize),
     SpecularRoughness,
     Ior,
-    IorLevel,
+    SpecularAnisotropy,
     TransmissionWeight,
     TransmissionColor(usize),
 }
@@ -25,6 +25,8 @@ impl Parameter {
     pub(crate) fn range(self) -> RangeInclusive<f32> {
         if matches!(self, Self::Ior) {
             0.01..=4.0
+        } else if matches!(self, Self::SpecularWeight) {
+            0.0..=2.0
         } else {
             0.0..=1.0
         }
@@ -52,7 +54,7 @@ impl Parameter {
             Self::SpecularColor(channel) => &mut params.specular_color[channel],
             Self::SpecularRoughness => &mut params.specular_roughness,
             Self::Ior => &mut params.specular_ior,
-            Self::IorLevel => &mut params.specular_ior_level,
+            Self::SpecularAnisotropy => &mut params.specular_roughness_anisotropy,
             Self::TransmissionWeight => &mut params.transmission_weight,
             Self::TransmissionColor(channel) => &mut params.transmission_color[channel],
         }

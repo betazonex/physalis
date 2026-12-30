@@ -212,6 +212,41 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn repository_native_scenes_load() {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenes");
+        let mut count = 0;
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(".physalis.json"))
+            {
+                let source = std::fs::read_to_string(&path).unwrap();
+                let scene = Scene::from_json(&source).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+                scene.build_bvh().unwrap();
+                count += 1;
+            }
+        }
+        assert!(count >= 2);
+    }
+
+    #[test]
+    fn native_material_migrates_legacy_specular_ior_level() {
+        for (weight, level, expected) in [(1.0, 0.5, 1.0), (0.8, 0.25, 0.4), (0.75, 1.0, 1.5)] {
+            let source = format!(
+                r#"{{"materials":[{{"specular_weight":{weight},"specular_ior_level":{level}}}]}}"#
+            );
+            let scene = Scene::from_json(&source).unwrap();
+            assert_eq!(scene.materials[0].specular_weight, expected);
+            assert!(!scene.to_json().unwrap().contains("specular_ior_level"));
+        }
+        for level in ["-0.1", "1.01", r#""NaN""#, "NaN", "null", "1e39"] {
+            let source = format!(r#"{{"materials":[{{"specular_ior_level":{level}}}]}}"#);
+            assert!(Scene::from_json(&source).is_err(), "{source}");
+        }
+    }
+
     fn assert_non_finite(error: serde_json::Error) {
         assert_eq!(error.classify(), Category::Data);
         assert!(error.to_string().contains("finite floats"), "{error}");

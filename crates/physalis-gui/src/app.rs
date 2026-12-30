@@ -788,7 +788,7 @@ fn material_panel(state: &AppState) -> Element<'_, Message> {
         ),
         parameter("Specular roughness", Parameter::SpecularRoughness, params),
         parameter("Specular IOR", Parameter::Ior, params),
-        parameter("Specular IOR level", Parameter::IorLevel, params),
+        parameter("Specular anisotropy", Parameter::SpecularAnisotropy, params),
         parameter("Transmission weight", Parameter::TransmissionWeight, params),
         rgb_controls(
             "Transmission color · linear RGB",

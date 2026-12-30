@@ -15,7 +15,7 @@ pub const FURNACE_SPP: u32 = 8192;
 /// Default White Furnace sampling seed.
 pub const FURNACE_SEED: u64 = 0;
 
-/// An angular cross-section in the local XZ plane.
+/// An angular cross-section through the local Z axis.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LobeSlice {
     /// Fixed incident direction passed as wi to the BSDF.
@@ -52,14 +52,33 @@ pub fn lobe_cross_section(
     theta_i: f32,
     sample_count: u32,
 ) -> Option<LobeSlice> {
-    let incident = reference_direction(theta_i)?;
+    lobe_cross_section_at_azimuth(bsdf, theta_i, 0.0, sample_count)
+}
+
+/// Samples a cross-section in a plane rotated from +X toward +Y by `azimuth` radians.
+///
+/// The incident angle, sample count, and grazing rules follow [lobe_cross_section].
+#[must_use]
+pub fn lobe_cross_section_at_azimuth(
+    bsdf: &OpenPbrBsdf,
+    theta_i: f32,
+    azimuth: f32,
+    sample_count: u32,
+) -> Option<LobeSlice> {
+    let axis = azimuth_axis(azimuth)?;
+    let incident = in_plane(reference_direction(theta_i)?, axis);
     if sample_count == 0 {
         return None;
     }
     let samples = (0..sample_count)
         .map(|i| {
             let angle = midpoint_angle(i, sample_count);
-            lobe_sample(bsdf, incident, angle, plane_direction(angle))
+            lobe_sample(
+                bsdf,
+                incident,
+                angle,
+                in_plane(plane_direction(angle), axis),
+            )
         })
         .collect();
     Some(LobeSlice { incident, samples })
@@ -77,18 +96,36 @@ pub fn adaptive_lobe_cross_section(
     theta_i: f32,
     baseline_samples: u32,
 ) -> Option<LobeSlice> {
-    let incident = reference_direction(theta_i)?;
+    adaptive_lobe_cross_section_at_azimuth(bsdf, theta_i, 0.0, baseline_samples)
+}
+
+/// Samples an adaptive cross-section in the specified tangent-frame azimuth.
+///
+/// The azimuth is in radians and follows [lobe_cross_section_at_azimuth].
+#[must_use]
+pub fn adaptive_lobe_cross_section_at_azimuth(
+    bsdf: &OpenPbrBsdf,
+    theta_i: f32,
+    azimuth: f32,
+    baseline_samples: u32,
+) -> Option<LobeSlice> {
+    let axis = azimuth_axis(azimuth)?;
+    let reference = reference_direction(theta_i)?;
+    let incident = in_plane(reference, axis);
     if baseline_samples == 0 {
         return None;
     }
     let mut directions = Vec::with_capacity(baseline_samples as usize);
-    bsdf.polar_specular_directions(incident, |outgoing| {
+    bsdf.polar_specular_directions(reference, axis, |outgoing| {
         let angle = outgoing.x.atan2(outgoing.z);
-        directions.push((if angle == PI { -PI } else { angle + 0.0 }, outgoing));
+        directions.push((
+            if angle == PI { -PI } else { angle + 0.0 },
+            in_plane(outgoing, axis),
+        ));
     });
     directions.extend((0..baseline_samples).map(|i| {
         let angle = midpoint_angle(i, baseline_samples);
-        (angle, plane_direction(angle))
+        (angle, in_plane(plane_direction(angle), axis))
     }));
     // Stable sorting retains the exact peak before refinements and midpoints.
     directions.sort_by(|(a, _), (b, _)| a.total_cmp(b));
@@ -98,6 +135,18 @@ pub fn adaptive_lobe_cross_section(
         .map(|(angle, outgoing)| lobe_sample(bsdf, incident, angle, outgoing))
         .collect();
     Some(LobeSlice { incident, samples })
+}
+
+fn azimuth_axis(azimuth: f32) -> Option<Vec3> {
+    if !azimuth.is_finite() {
+        return None;
+    }
+    let (sin, cos) = azimuth.sin_cos();
+    Some(Vec3::new(cos, sin, 0.0))
+}
+
+fn in_plane(direction: Vec3, axis: Vec3) -> Vec3 {
+    Vec3::new(direction.x * axis.x, direction.x * axis.y, direction.z)
 }
 
 fn midpoint_angle(index: u32, count: u32) -> f32 {
@@ -119,7 +168,7 @@ fn lobe_sample(bsdf: &OpenPbrBsdf, incident: Vec3, angle: f32, outgoing: Vec3) -
     }
 }
 
-/// A discrete scattering event in a smooth material.
+/// A discrete scattering event.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeltaEvent {
     /// Scattered direction in the local shading frame, pointing away from the surface.
@@ -133,7 +182,8 @@ pub struct DeltaEvent {
 /// Returns the nonzero ideal reflection and transmission events in the XZ plane.
 ///
 /// The reference angle follows [lobe_cross_section]. Invalid angles, grazing
-/// incidence, and materials with specular roughness above 1e-4 return no events.
+/// incidence return no events. Rough interfaces only report index-matched
+/// transmission, which is straight through regardless of roughness.
 /// Metallic and specular reflection are reported separately when both contribute.
 #[must_use]
 pub fn delta_events(bsdf: &OpenPbrBsdf, theta_i: f32) -> Vec<DeltaEvent> {
@@ -187,7 +237,30 @@ pub fn white_furnace(
     sample_count: u32,
     seed: u64,
 ) -> Option<FurnaceReport> {
-    furnace_sweep::<false>(bsdf, angles, sample_count, seed, || false).map(|sweep| sweep.report)
+    white_furnace_at_azimuth(bsdf, angles, 0.0, sample_count, seed)
+}
+
+/// Estimates the White Furnace response in a plane at the given azimuth in radians.
+///
+/// Angles and sampling follow [white_furnace]. The azimuth follows
+/// [lobe_cross_section_at_azimuth].
+#[must_use]
+pub fn white_furnace_at_azimuth(
+    bsdf: &OpenPbrBsdf,
+    angles: &[f32],
+    azimuth: f32,
+    sample_count: u32,
+    seed: u64,
+) -> Option<FurnaceReport> {
+    furnace_sweep::<false>(
+        bsdf,
+        angles,
+        azimuth_axis(azimuth)?,
+        sample_count,
+        seed,
+        || false,
+    )
+    .map(|sweep| sweep.report)
 }
 
 /// White Furnace results with standard error measured directly on luminance.
@@ -209,12 +282,13 @@ pub fn white_furnace_with_cancel_check(
     seed: u64,
     cancelled: impl FnMut() -> bool,
 ) -> Option<FurnaceSweep> {
-    furnace_sweep::<true>(bsdf, angles, sample_count, seed, cancelled)
+    furnace_sweep::<true>(bsdf, angles, Vec3::X, sample_count, seed, cancelled)
 }
 
 fn furnace_sweep<const LUMINANCE: bool>(
     bsdf: &OpenPbrBsdf,
     angles: &[f32],
+    axis: Vec3,
     sample_count: u32,
     seed: u64,
     mut cancelled: impl FnMut() -> bool,
@@ -228,7 +302,7 @@ fn furnace_sweep<const LUMINANCE: bool>(
         luminance_standard_error.reserve_exact(angles.len());
     }
     for &angle in angles {
-        let outgoing = reference_direction(angle)?;
+        let outgoing = in_plane(reference_direction(angle)?, axis);
         let (sample, luminance_error) =
             furnace_at::<LUMINANCE>(bsdf, outgoing, sample_count, seed, &mut cancelled)?;
         samples.push(sample);
@@ -677,9 +751,15 @@ mod tests {
                         for event in &events {
                             assert!((event.direction.length() - 1.0).abs() <= 2e-7);
                         }
-                        let sample =
-                            |u| glass.sample_with_mode(wo, u, [0.5; 2], TransportMode::Importance);
-                        let reflection = sample(1.0 - f32::EPSILON).unwrap();
+                        let sample = |group, branch| {
+                            glass.sample_with_mode(
+                                wo,
+                                group,
+                                [branch, 0.5],
+                                TransportMode::Importance,
+                            )
+                        };
+                        let reflection = sample(1.0 - f32::EPSILON, 1.0 - f32::EPSILON).unwrap();
                         assert!(reflection.is_delta);
                         assert_ne!(reflection.lobe, LobeKind::DielectricTransmission);
                         let mut reflected_weight = Rgb::ZERO;
@@ -697,7 +777,7 @@ mod tests {
                         } else {
                             metalness / (metalness + 2.0 * (1.0 - metalness)) + f32::EPSILON
                         };
-                        let transmission = sample(u)
+                        let transmission = sample(u, 0.0)
                             .filter(|sample| sample.lobe == LobeKind::DielectricTransmission);
                         let diagnostic = events
                             .iter()
