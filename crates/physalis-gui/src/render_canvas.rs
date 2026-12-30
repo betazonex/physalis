@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 
 use iced::widget::shader::{self, Action, Pipeline, Primitive, Viewport};
-use iced::{Event, Point, Rectangle, Size, Vector, mouse, wgpu, window};
+use iced::{Event, Point, Rectangle, Size, Vector, mouse, window};
 use physalis_gui::{gpu_bytes::pack_vec4, render_worker::FrameSnapshot};
 
 use crate::comparison::{Comparison, ComparisonMode};

@@ -28,6 +28,8 @@ jobs:
   build:
     name: Package (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '-C target-feature=+crt-static' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -154,6 +156,40 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if (Test-Path verify) { Remove-Item -Recurse -Force verify }
           Expand-Archive -Path "dist/$env:ARCHIVE_NAME" -DestinationPath verify -Force
+
+      - name: Verify packaged Windows DLL imports
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        env:
+          PACKAGE_NAME: ${{ steps.meta.outputs.package_name }}
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) {
+            throw 'Could not locate the Visual Studio C++ tools.'
+          }
+          $toolsVersion = (Get-Content -Raw (Join-Path $vs 'VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt')).Trim()
+          $dumpbin = Join-Path $vs "VC/Tools/MSVC/$toolsVersion/bin/Hostx64/x64/dumpbin.exe"
+
+          $crtPattern = '^(vcruntime140|msvcp140).*\.dll$'
+          foreach ($exe in 'physalis-gui.exe', 'physalis-cli.exe') {
+            $output = & $dumpbin /NOLOGO /IMPORTS "verify/$env:PACKAGE_NAME/$exe"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not read PE imports for $exe."
+            }
+            # DUMPBIN prints each imported DLL on a line of its own.
+            $dlls = $output | ForEach-Object { $_.Trim() } | Where-Object { $_ -imatch '^\S+\.dll$' }
+            if (-not $dlls) {
+              throw "No PE imports found for $exe."
+            }
+            $unexpected = $dlls | Where-Object {
+              ($_ -imatch $crtPattern) -or ($exe -eq 'physalis-gui.exe' -and $_ -ieq 'opengl32.dll')
+            }
+            if ($unexpected) {
+              throw "$exe imports forbidden DLLs: $($unexpected -join ', ')"
+            }
+            Write-Host "Verified PE imports for $exe."
+          }
 
       - name: Verify archive contents and packaged CLI
         shell: bash
