@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use iced::{Rectangle, Size, wgpu};
+use iced::{Rectangle, Size};
 use physalis_gui::gpu_bytes::{ALIGNMENT, pack_mat4, pack_vec4};
 use physalis_math::{Mat4, Onb, Vec3};
 use physalis_scene::Camera;

@@ -11,7 +11,7 @@ readme.workspace = true
 
 [dependencies]
 iced = { version = "0.14", default-features = false, features = [
-    "wgpu",
+    "wgpu-bare",
     "canvas",
     "tokio",
     "advanced",
@@ -32,6 +32,13 @@ rfd = { workspace = true, features = ["xdg-portal", "tokio"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 rfd.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# A legacy OpenGL adapter can outrank DX12 WARP and fail device creation.
+wgpu = { version = "27.0", default-features = false, features = ["dx12", "vulkan", "std", "parking_lot", "wgsl"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+wgpu = "27.0"
 
 [dev-dependencies]
 iced_runtime = "0.14"
