@@ -33,7 +33,7 @@ pub struct LobeSample {
     pub outgoing: Vec3,
     /// Total continuous radiance BSDF in linear RGB.
     pub value: Rgb,
-    /// Continuous radiance BSDF, including its four lobe values.
+    /// Continuous radiance BSDF, including its six lobe values.
     pub breakdown: BsdfEval,
     /// The same values multiplied by the absolute incident cosine.
     pub cosine_weighted: BsdfEval,
@@ -199,6 +199,11 @@ pub struct FurnaceSample {
     pub radiance: Rgb,
     /// Directional albedo in linear RGB with the transmission IOR factor removed.
     pub directional_albedo: Rgb,
+    /// Per-lobe contributions to directional albedo, including delta events.
+    ///
+    /// These values are integrated RGB coefficients in the same measure as
+    /// [Self::directional_albedo].
+    pub directional_albedo_lobes: crate::LobeValues,
     /// Estimated per-channel standard error of directional albedo.
     pub standard_error: Rgb,
     /// Number of Monte Carlo trials, including any zero-contribution trials.
@@ -334,6 +339,7 @@ fn furnace_at<const LUMINANCE: bool>(
     let mut mean = [0.0; 3];
     let mut m2 = [0.0; 3];
     let mut radiance = [0.0; 3];
+    let mut lobe_means = [[0.0; 3]; 6];
     let mut luminance_mean = 0.0;
     let mut luminance_m2 = 0.0;
     for i in 0..sample_count {
@@ -343,25 +349,42 @@ fn furnace_at<const LUMINANCE: bool>(
         let n = f64::from(i) + 1.0;
         let mut sampler =
             IndependentSampler::new([outgoing.x.to_bits(), outgoing.z.to_bits()], i, seed);
-        let direction = bsdf.sample_with_mode(
+        let direction = bsdf.sample_resolved(
             outgoing,
             sampler.next_1d(),
             sampler.next_2d(),
             TransportMode::Importance,
         );
-        let (power, scale) = direction.map_or(([0.0; 3], 1.0), |sample| {
-            let cosine = if sample.is_delta {
-                1.0
-            } else {
-                sample.wi.z.abs()
-            };
-            let weight = f64::from(cosine) / f64::from(sample.pdf);
-            let scale = f64::from(sample.eta).powi(-2);
-            (
-                sample.value.to_array().map(|v| f64::from(v) * weight),
-                scale,
-            )
-        });
+        let (power, scale, lobes, weight) = direction.map_or(
+            ([0.0; 3], 1.0, crate::LobeValues::default(), 0.0),
+            |(sample, lobes)| {
+                let cosine = if sample.is_delta {
+                    1.0
+                } else {
+                    sample.wi.z.abs()
+                };
+                let weight = f64::from(cosine) / f64::from(sample.pdf);
+                let scale = f64::from(sample.eta).powi(-2);
+                (
+                    sample.value.to_array().map(|v| f64::from(v) * weight),
+                    scale,
+                    lobes,
+                    weight,
+                )
+            },
+        );
+        for (mean, lobe) in lobe_means.iter_mut().zip([
+            lobes.diffuse,
+            lobes.specular,
+            lobes.metallic,
+            lobes.transmission,
+            lobes.coat,
+            lobes.fuzz,
+        ]) {
+            for (channel, value) in mean.iter_mut().zip(lobe.to_array()) {
+                *channel += (f64::from(value) * weight - *channel) / n;
+            }
+        }
         for channel in 0..3 {
             let delta = power[channel] - mean[channel];
             mean[channel] += delta / n;
@@ -380,10 +403,19 @@ fn furnace_at<const LUMINANCE: bool>(
     let n = f64::from(sample_count);
     let rgb = |v: [f64; 3]| Rgb::from_array(v.map(|x| x as f32));
     let standard_error = |v: f64| (v / ((n - 1.0) * n)).max(0.0).sqrt();
+    let [diffuse, specular, metallic, transmission, coat, fuzz] = lobe_means.map(rgb);
     let sample = FurnaceSample {
         outgoing,
         radiance: rgb(radiance),
         directional_albedo: rgb(mean),
+        directional_albedo_lobes: crate::LobeValues {
+            diffuse,
+            specular,
+            metallic,
+            transmission,
+            coat,
+            fuzz,
+        },
         standard_error: rgb(m2.map(standard_error)),
         sample_count,
     };

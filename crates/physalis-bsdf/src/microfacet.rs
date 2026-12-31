@@ -142,6 +142,16 @@ impl Ggx {
         2.0 / self.correlated_denominator(wo, wi)
     }
 
+    // Separable Smith G2 / (cos_o cos_i) for the OpenPBR coat.
+    pub fn separable_geometry_over_cosines(self, wo: Vec3, wi: Vec3) -> f32 {
+        4.0 / (self.masking_denominator(wo) * self.masking_denominator(wi))
+    }
+
+    // G2 / G1(wo) for the coat's visible-normal quadrature.
+    pub fn masking(self, wi: Vec3) -> f32 {
+        2.0 * wi.z / self.masking_denominator(wi)
+    }
+
     pub fn outgoing_masking(self, wo: Vec3) -> OutgoingMasking {
         OutgoingMasking {
             ggx: self,

@@ -503,6 +503,8 @@ fn lobe_label(lobe: LobeKind) -> &'static str {
         LobeKind::SpecularReflection => "Specular reflection",
         LobeKind::Metallic => "Metallic",
         LobeKind::DielectricTransmission => "Dielectric transmission",
+        LobeKind::Coat => "Coat",
+        LobeKind::Fuzz => "Fuzz",
     }
 }
 
@@ -648,15 +650,12 @@ fn diagnostics_panel(state: &AppState) -> Element<'_, Message> {
             .color(MUTED),
         ]
         .spacing(12),
-        row![
-            filter(Curve::Total),
-            filter(Curve::ALL[0]),
-            filter(Curve::ALL[2])
-        ]
-        .spacing(8),
-        row![filter(Curve::ALL[1]), filter(Curve::ALL[3])].spacing(8),
     ]
     .spacing(6);
+    for curves in Curve::ALL.chunks(3) {
+        polar =
+            polar.push(row(curves.iter().copied().map(|curve| filter(curve).into())).spacing(8));
+    }
     if let Some(data) = &state.polar {
         if data.slice.is_none() {
             polar = polar.push(

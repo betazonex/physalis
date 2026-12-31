@@ -380,5 +380,7 @@ fn serialize_lobe<S: Serializer>(lobe: &LobeKind, serializer: S) -> Result<S::Ok
         LobeKind::SpecularReflection => "specular_reflection",
         LobeKind::Metallic => "metallic",
         LobeKind::DielectricTransmission => "dielectric_transmission",
+        LobeKind::Coat => "coat",
+        LobeKind::Fuzz => "fuzz",
     })
 }

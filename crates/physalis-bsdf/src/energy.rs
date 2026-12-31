@@ -43,9 +43,21 @@ pub(crate) struct AlbedoTable {
 }
 
 impl AlbedoTable {
-    pub fn new(ggx: Ggx, eta: Option<f64>) -> Self {
+    pub fn base(ggx: Ggx, eta: Option<f64>, lanes: usize) -> Self {
+        Self::build::<false>(ggx, eta, lanes)
+    }
+
+    pub fn coat(ggx: Ggx, eta: f64, lanes: usize) -> Self {
+        Self::build::<true>(ggx, Some(eta), lanes)
+    }
+
+    fn build<const COAT: bool>(ggx: Ggx, eta: Option<f64>, lanes: usize) -> Self {
         let thin = ggx.narrow_alpha() <= 0.001 * ggx.wide_alpha();
-        let intervals = if ggx.is_anisotropic() {
+        let intervals = if COAT && ggx.is_anisotropic() {
+            // Coat interpolates reflection alone. Keep the grazing and
+            // critical-angle knots while using fewer regular elevation knots.
+            if thin { 14 } else { 18 }
+        } else if ggx.is_anisotropic() {
             if thin { 18 } else { 22 }
         } else {
             COSINE_INTERVALS
@@ -65,7 +77,8 @@ impl AlbedoTable {
             cosines.push(mu as f32);
             mu *= growth;
         }
-        if ggx.is_anisotropic()
+        if !COAT
+            && ggx.is_anisotropic()
             && let Some(delta) = eta.map(|eta| (eta - 1.0).abs()).filter(|&d| d < alpha)
         {
             // At grazing, Snell's change in the transmitted vertical
@@ -99,7 +112,7 @@ impl AlbedoTable {
         cosines.sort_unstable_by(f32::total_cmp);
         cosines.dedup();
         if ggx.is_anisotropic() {
-            let directional = DirectionalAlbedo::new(ggx, cosines, eta);
+            let directional = DirectionalAlbedo::new::<COAT>(ggx, cosines, eta, lanes);
             return Self {
                 average_loss: directional.average_loss,
                 directional: Some(directional),
@@ -120,7 +133,11 @@ impl AlbedoTable {
             .map(|mu| {
                 (
                     mu,
-                    integrate(ggx, direction(mu.max(1e-7), 0.0), eta, samples),
+                    if COAT {
+                        integrate_slopes::<true>(ggx, direction(mu.max(1e-7), 0.0), eta)
+                    } else {
+                        integrate(ggx, direction(mu.max(1e-7), 0.0), eta, samples)
+                    },
                 )
             })
             .collect();
@@ -321,25 +338,32 @@ fn build_rows<T: Send>(len: usize, workers: usize, build: impl Fn(usize) -> T + 
 }
 
 impl DirectionalAlbedo {
-    fn new(ggx: Ggx, cosines: Vec<f32>, eta: Option<f64>) -> Self {
+    fn new<const COAT: bool>(ggx: Ggx, cosines: Vec<f32>, eta: Option<f64>, lanes: usize) -> Self {
         let workers = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
-            .min(6)
+            .min(lanes)
             .min(cosines.len().div_ceil(12));
-        Self::build(ggx, cosines, eta, workers)
+        Self::build::<COAT>(ggx, cosines, eta, workers)
     }
 
-    fn build(ggx: Ggx, cosines: Vec<f32>, eta: Option<f64>, workers: usize) -> Self {
-        let evaluate = |mu: f32, phi| integrate_directional(ggx, direction(mu.max(1e-7), phi), eta);
-        let row = |mu| AzimuthRow::new(ggx, mu, eta, &evaluate);
+    fn build<const COAT: bool>(
+        ggx: Ggx,
+        cosines: Vec<f32>,
+        eta: Option<f64>,
+        workers: usize,
+    ) -> Self {
+        let evaluate =
+            |mu: f32, phi| integrate_slopes::<COAT>(ggx, direction(mu.max(1e-7), phi), eta);
+        let row = |mu| AzimuthRow::new::<COAT>(ggx, mu, eta, &evaluate);
         let base = build_rows(cosines.len(), workers, |i| row(cosines[i]));
         let rows = if let Some(eta) = eta.filter(|&eta| eta < 1.0) {
             let depth = if eta < 0.9999 { 1 } else { 3 };
-            let (base, active, depth) = if eta < 0.25 && workers > 1 {
+            let (base, active, depth) = if eta < 0.25 || COAT {
                 // Expose both halves of the first split to the queue. Large
                 // critical-cone subtrees can then run on separate lanes.
                 let splits = build_rows(base.len() - 1, workers, |i| {
-                    elevation_midpoint(&evaluate, &base[i], &base[i + 1], eta, depth).map(row)
+                    elevation_midpoint::<COAT>(&evaluate, &base[i], &base[i + 1], eta, depth)
+                        .map(row)
                 });
                 let mut knots = Vec::new();
                 let mut active = Vec::new();
@@ -360,7 +384,7 @@ impl DirectionalAlbedo {
             let intervals = build_rows(base.len() - 1, workers, |i| {
                 let mut rows = Vec::new();
                 if active.is_empty() || active[i] {
-                    refine_elevation(
+                    refine_elevation::<COAT>(
                         &mut rows,
                         &row,
                         &evaluate,
@@ -460,7 +484,7 @@ impl DirectionalAlbedo {
 }
 
 impl AzimuthRow {
-    fn new(
+    fn new<const COAT: bool>(
         ggx: Ggx,
         cosine: f32,
         eta: Option<f64>,
@@ -504,6 +528,12 @@ impl AzimuthRow {
             insert(critical_y_squared);
             let limit = if critical_cosine < 0.01 { 0.002 } else { 0.2 };
             while offset < limit {
+                // Far below the macrosurface critical cosine, reflection
+                // affects only coat proposal weights. Keep the cone and its
+                // immediate flanks, and resolve other variation adaptively.
+                if COAT && f64::from(cosine) < critical_cosine - 0.05 && offset > width * 10.0 {
+                    break;
+                }
                 insert(critical_y_squared - offset);
                 insert(critical_y_squared + offset);
                 offset *= 3.0;
@@ -635,7 +665,7 @@ fn refine_azimuth(
     }
 }
 
-fn elevation_midpoint(
+fn elevation_midpoint<const COAT: bool>(
     evaluate: &impl Fn(f32, f32) -> Albedo,
     left: &AzimuthRow,
     right: &AzimuthRow,
@@ -651,6 +681,22 @@ fn elevation_midpoint(
     // even a few representable cosine values.
     if depth == max_depth || mu <= left.cosine || mu >= right.cosine {
         return None;
+    }
+    if COAT {
+        // Below the macrosurface critical cosine the coat has zero
+        // transmittance. Its sampled loss is independent of Fresnel, so only
+        // detect moving Fresnel features above the critical cosine.
+        if right.cosine <= ((1.0 - eta) * (1.0 + eta)).sqrt() as f32 {
+            return None;
+        }
+        // The initial elevation grid already resolves both sides of the cone
+        // and includes the critical cosine. The azimuth rows resolve its
+        // microfacet tails. Probe the interpolant at fixed azimuths here.
+        let split = [0.0, QUADRANT * 0.5, QUADRANT].into_iter().any(|phi| {
+            let expected = left.at(phi).lerp(right.at(phi), 0.5);
+            (evaluate(mu, phi).reflection - expected.reflection).abs() > 0.004
+        });
+        return split.then_some(mu);
     }
     let fraction = (mu - left.cosine) / (right.cosine - left.cosine);
     // The largest changes between two linear azimuth profiles occur at their
@@ -684,7 +730,16 @@ fn elevation_midpoint(
     } else {
         0.009
     };
-    let needs_split = |phi| {
+    let mut probes = [f32::NAN; 8];
+    let mut count = 0;
+    let mut needs_split = |phi| {
+        // Several candidates coincide at the axis or between similar rows.
+        // A repeated probe has already passed the error test in this cell.
+        if probes[..count].contains(&phi) {
+            return false;
+        }
+        probes[count] = phi;
+        count += 1;
         let expected = left.at(phi).lerp(right.at(phi), fraction);
         let actual = evaluate(mu, phi);
         (actual.reflection - expected.reflection).abs() > threshold
@@ -715,7 +770,7 @@ fn elevation_midpoint(
     split.then_some(mu)
 }
 
-fn refine_elevation(
+fn refine_elevation<const COAT: bool>(
     rows: &mut Vec<AzimuthRow>,
     build_row: &impl Fn(f32) -> AzimuthRow,
     evaluate: &impl Fn(f32, f32) -> Albedo,
@@ -724,11 +779,11 @@ fn refine_elevation(
     eta: f64,
     depth: usize,
 ) {
-    if let Some(mu) = elevation_midpoint(evaluate, left, right, eta, depth) {
+    if let Some(mu) = elevation_midpoint::<COAT>(evaluate, left, right, eta, depth) {
         let middle = build_row(mu);
-        refine_elevation(rows, build_row, evaluate, left, &middle, eta, depth + 1);
+        refine_elevation::<COAT>(rows, build_row, evaluate, left, &middle, eta, depth + 1);
         let mut second_half = Vec::new();
-        refine_elevation(
+        refine_elevation::<COAT>(
             &mut second_half,
             build_row,
             evaluate,
@@ -851,7 +906,7 @@ fn slope_sin_cos(x: f32) -> (f32, f32) {
     (x * sin, cos)
 }
 
-fn integrate_directional(ggx: Ggx, wo: Vec3, eta: Option<f64>) -> Albedo {
+fn integrate_slopes<const COAT: bool>(ggx: Ggx, wo: Vec3, eta: Option<f64>) -> Albedo {
     let [wx, wy, mu] = wo.to_array().map(f64::from);
     let ax = f64::from(ggx.wide_alpha());
     let ay = f64::from(ggx.narrow_alpha());
@@ -874,6 +929,9 @@ fn integrate_directional(ggx: Ggx, wo: Vec3, eta: Option<f64>) -> Albedo {
     }
     let projected_y = ay * wy;
     let projected_x = ax * wx;
+    // For a broad lobe viewed near grazing along the bitangent, the
+    // projected Smith masking varies quickly around zero physical slope.
+    let refine_masking = COAT && ax > 0.5 && mu + projected_x < 2.0 * projected_y;
     if index_scale > 0.0 && index_scale < 1.0 && projected_y > 0.025 * (mu + projected_x) {
         // The transverse integrand also bends where these roots cross the
         // center of the conditional slope distribution.
@@ -881,9 +939,22 @@ fn integrate_directional(ggx: Ggx, wo: Vec3, eta: Option<f64>) -> Albedo {
             outer.slope(y, ay);
         });
     }
+    // A transmitting coat can have a narrow critical shoulder in
+    // the transverse slope distribution. Bracket its
+    // flanks using the width of the conditional tangent slope.
+    if COAT && critical_sq > 0.0 && wy > 0.0 {
+        let center = (critical_sq.sqrt() - mu) / wy;
+        let width = projected_x.abs() / wy * (1.0 + (center / ay).powi(2)).sqrt();
+        if center.abs() <= 16.0 * ay && width > 0.0 && width < ay {
+            for offset in [-16.0, -4.0, -1.0, 1.0, 4.0, 16.0] {
+                outer.slope(center + offset * width, ay);
+            }
+        }
+    }
     // The two inner reflected-horizon roots merge when the x
-    // discriminant vanishes. There are at most nine outer cuts:
-    // two endpoints, four index cuts, one visibility cut and these two.
+    // discriminant vanishes. At most 15 outer cuts fit in AngleCuts:
+    // two endpoints, four index cuts, one visibility cut, six flank cuts
+    // and these two.
     split_quadratic(mu, -wy, -mu - wx * wx / mu, |y| outer.slope(y, ay));
     let outer_rule: &[_] = if critical_sq > 0.0 && projected_y > 0.025 * (mu + projected_x) {
         &GAUSS_12
@@ -891,6 +962,12 @@ fn integrate_directional(ggx: Ggx, wo: Vec3, eta: Option<f64>) -> Albedo {
         &GAUSS_8
     };
     let kernel = AlbedoKernel::new(ggx, wo, eta);
+    // Outside this range the slope-space Fresnel coefficients can overflow f32.
+    let wide_eta = if COAT {
+        eta.filter(|eta| !(1e-10..=1e10).contains(eta))
+    } else {
+        None
+    };
     let mut reflection = 0.0;
     let mut loss = 0.0;
     let mut mass = 0.0;
@@ -941,10 +1018,15 @@ fn integrate_directional(ggx: Ggx, wo: Vec3, eta: Option<f64>) -> Albedo {
             // the same polynomial with different constant terms.
             let horizon = mu * norm - 2.0 * b;
             split_quadratic(mu, -wx, horizon, |x| inner.slope(x, scale));
-            if let Some(n) = eta.filter(|&n| n < 1.0) {
+            if !COAT && let Some(n) = eta.filter(|&n| n < 1.0) {
                 split_quadratic(mu, -wx, horizon - (n - 1.0) * (n + 1.0) / mu, |x| {
                     inner.slope(x, scale)
                 });
+            }
+            if refine_masking {
+                for slope in [-1.0, -0.25, 0.0, 0.25, 1.0] {
+                    inner.slope(slope, scale);
+                }
             }
             let outer_weight = radius as f32 * weight;
             let marginal = (b * cv) as f32;
@@ -966,7 +1048,7 @@ fn integrate_directional(ggx: Ggx, wo: Vec3, eta: Option<f64>) -> Albedo {
                 let above_critical =
                     (h.dot(wo) as f64).powi(2) > critical_sq * f64::from(h.length_squared());
                 let cluster = above_critical && root_left != root_right;
-                let rule: &[_] = if cluster {
+                let rule: &[_] = if cluster || refine_masking {
                     &GAUSS_8
                 } else if radius > 0.4 {
                     &GAUSS_6
@@ -989,7 +1071,7 @@ fn integrate_directional(ggx: Ggx, wo: Vec3, eta: Option<f64>) -> Albedo {
                     let (sin, cos) = slope_sin_cos(angle);
                     let visible = marginal * cos + projected * sin;
                     let h = Vec3::new(ax as f32 * sin, (ay * sv) as f32 * cos, cv as f32 * cos);
-                    let a = kernel.at_slope(h);
+                    let a = kernel.at_slope::<COAT>(h, wide_eta);
                     // x/ax = sec(v) tan(u), y/ay = tan(v). The GGX slope
                     // density times its Jacobian and visibility is cos(u)
                     // times the projected visible slope factor below.
@@ -1025,6 +1107,7 @@ fn integrate(ggx: Ggx, wo: Vec3, eta: Option<f64>, samples: &[VisibleDisk]) -> A
 }
 
 struct AlbedoKernel {
+    ggx: Ggx,
     wo: Vec3,
     masking: OutgoingMasking,
     eta: Option<(f32, f32, f32, f32)>,
@@ -1033,6 +1116,7 @@ struct AlbedoKernel {
 impl AlbedoKernel {
     fn new(ggx: Ggx, wo: Vec3, eta: Option<f64>) -> Self {
         Self {
+            ggx,
             wo,
             masking: ggx.outgoing_masking(wo),
             eta: eta.map(|eta| {
@@ -1047,17 +1131,34 @@ impl AlbedoKernel {
         }
     }
 
-    fn at_slope(&self, h: Vec3) -> Albedo {
+    fn at_slope<const COAT: bool>(&self, h: Vec3, wide_eta: Option<f64>) -> Albedo {
         let wo = self.wo;
         let norm_squared = h.length_squared();
         let inverse_norm_squared = norm_squared.recip();
         let cosine = wo.dot(h).max(0.0);
         let wi = (2.0 * cosine * inverse_norm_squared) * h - wo;
+        if COAT && wi.z <= 0.0 {
+            return Albedo {
+                reflection: 0.0,
+                loss: 1.0,
+            };
+        }
         let reflected = if wi.z > 0.0 {
-            self.masking.ratio(wi)
+            if COAT {
+                self.ggx.masking(wi)
+            } else {
+                self.masking.ratio(wi)
+            }
         } else {
             0.0
         };
+        if COAT && let Some(eta) = wide_eta {
+            let cosine = f64::from(cosine) / f64::from(norm_squared).sqrt();
+            return Albedo {
+                reflection: Interface::new(cosine, eta).reflectance * reflected,
+                loss: 1.0 - reflected,
+            };
+        }
         let (f, transmitted) = match self.eta {
             Some((eta, inverse_eta, inverse_eta_squared, offset)) => {
                 // Carry the same factor |h| on both Fresnel cosines. It
@@ -1069,6 +1170,12 @@ impl AlbedoKernel {
                     let ct = radicand.sqrt();
                     let s = (cosine - eta * ct) / (cosine + eta * ct);
                     let p = (eta * cosine - ct) / (eta * cosine + ct);
+                    if COAT {
+                        return Albedo {
+                            reflection: 0.5 * (s * s + p * p) * reflected,
+                            loss: 1.0 - reflected,
+                        };
+                    }
                     let wi = -wo * inverse_eta
                         + ((cosine * inverse_eta - ct) * inverse_norm_squared) * h;
                     (
@@ -1085,7 +1192,11 @@ impl AlbedoKernel {
         };
         Albedo {
             reflection: f * reflected,
-            loss: f * (1.0 - reflected) + (1.0 - f) * (1.0 - transmitted),
+            loss: if COAT {
+                1.0 - reflected
+            } else {
+                f * (1.0 - reflected) + (1.0 - f) * (1.0 - transmitted)
+            },
         }
     }
 
@@ -1160,23 +1271,46 @@ pub(crate) struct DielectricEnergy {
 }
 
 impl DielectricEnergy {
-    pub fn new<T: Send>(ggx: Ggx, ior: f64, conductor: impl Fn() -> T + Sync) -> (T, Self) {
-        let build = |eta| AlbedoTable::new(ggx, Some(eta));
-        let serial = || (conductor(), build(ior), build(ior.recip()));
-        let (conductor, outside, inside) = if ggx.is_anisotropic()
-            && std::thread::available_parallelism().is_ok_and(|count| count.get() >= 8)
-        {
+    pub fn new<T: Send>(
+        ggx: Ggx,
+        [outside_eta, inside_eta]: [f64; 2],
+        conductor: impl Fn(usize) -> T + Sync,
+        lanes: usize,
+    ) -> (T, Self) {
+        let build = |eta, lanes| {
+            if eta == 1.0 {
+                // An index-matched interface has only straight-through delta transmission.
+                AlbedoTable {
+                    nodes: Box::default(),
+                    average_loss: 0.0,
+                    directional: None,
+                    loss_cdf: Box::default(),
+                }
+            } else {
+                AlbedoTable::base(ggx, Some(eta), lanes)
+            }
+        };
+        let serial = || {
+            (
+                conductor(lanes),
+                build(outside_eta, lanes),
+                build(inside_eta, lanes),
+            )
+        };
+        let (conductor, outside, inside) = if ggx.is_anisotropic() && lanes >= 2 {
             std::thread::scope(|scope| {
                 // Reuse the lane building the side without total internal reflection.
-                let short_side = ior.max(ior.recip());
+                let short_side = outside_eta.max(inside_eta);
+                // Share one lane between outside reflection and the conductor.
+                let short_lanes = 1;
                 let build_conductor = &conductor;
-                match std::thread::Builder::new()
-                    .spawn_scoped(scope, move || (build(short_side), build_conductor()))
-                {
+                match std::thread::Builder::new().spawn_scoped(scope, move || {
+                    (build(short_side, short_lanes), build_conductor(short_lanes))
+                }) {
                     Ok(short) => {
-                        let long = build(ior.min(ior.recip()));
+                        let long = build(outside_eta.min(inside_eta), lanes - short_lanes);
                         let (short, conductor) = short.join().unwrap();
-                        if ior >= 1.0 {
+                        if outside_eta >= inside_eta {
                             (conductor, short, long)
                         } else {
                             (conductor, long, short)
@@ -1192,12 +1326,12 @@ impl DielectricEnergy {
         // The shared budget is bounded by each side's missing single scatter.
         let budgets = [
             outside.average_loss,
-            (ior * ior) as f32 * inside.average_loss,
+            (outside_eta * outside_eta) as f32 * inside.average_loss,
         ];
         let escape = (0..128)
             .map(|i| {
                 let mu = (i as f32 + 0.5) / 128.0;
-                2.0 * mu * (1.0 - Interface::new(f64::from(mu), ior).reflectance) / 128.0
+                2.0 * mu * (1.0 - Interface::new(f64::from(mu), outside_eta).reflectance) / 128.0
             })
             .sum::<f32>()
             .min(1.0);
@@ -1232,8 +1366,8 @@ mod tests {
         let ggx = Ggx::new(0.98, 1.0);
         let transition = f64::from(4.0_f32.next_up());
         for eta in [None, Some(transition), Some(transition.recip())] {
-            let serial = DirectionalAlbedo::build(ggx, cosines.clone(), eta, 1);
-            let parallel = DirectionalAlbedo::build(ggx, cosines.clone(), eta, 6);
+            let serial = DirectionalAlbedo::build::<false>(ggx, cosines.clone(), eta, 1);
+            let parallel = DirectionalAlbedo::build::<false>(ggx, cosines.clone(), eta, 6);
             assert!(
                 format!("{serial:?}") == format!("{parallel:?}"),
                 "eta={eta:?}"
@@ -1241,6 +1375,116 @@ mod tests {
         }
     }
     use crate::{OpenPbrBsdf, OpenPbrParams, diagnostics::white_furnace_at_azimuth};
+
+    #[test]
+    fn coat_quadrature_matches_dense_visible_normal_integration() {
+        let cases = [
+            (
+                1.0,
+                1.0,
+                1.6,
+                [
+                    (3e-6, QUADRANT),
+                    (5e-6, QUADRANT - 1e-4),
+                    (0.000346, QUADRANT),
+                ],
+            ),
+            (
+                1.0,
+                0.99,
+                1.6,
+                [
+                    (3e-6, QUADRANT),
+                    (1e-5, QUADRANT - 1e-4),
+                    (0.000346, QUADRANT),
+                ],
+            ),
+            (
+                0.8,
+                1.0,
+                0.2,
+                [(0.9799, 0.0), (0.9801, QUADRANT * 0.82), (0.994, QUADRANT)],
+            ),
+        ];
+        check_coat_quadrature(cases, 65_536);
+    }
+
+    #[test]
+    #[ignore = "run in release mode to screen grazing coat quadrature"]
+    fn grazing_coat_quadrature_matches_dense_visible_normal_integration() {
+        let cases = [0.2, 0.5, 0.8, 0.9, 0.95, 0.99, 1.0]
+            .into_iter()
+            .flat_map(|anisotropy| {
+                [0.5, 1.6, 4.01, 10.0].map(|eta| {
+                    (
+                        1.0,
+                        anisotropy,
+                        eta,
+                        [(3e-6, QUADRANT), (3e-6, 1.5697963), (0.000346, QUADRANT)],
+                    )
+                })
+            });
+        check_coat_quadrature(cases, 1_048_576);
+    }
+
+    #[test]
+    #[ignore = "run in release mode to screen near-matched coat quadrature"]
+    fn near_matched_coat_quadrature_matches_dense_visible_normal_integration() {
+        let cases = [
+            (0.025, 0.8, 0.999975_f32, 1.5636734_f32, 1.5675956),
+            (0.025, 0.8, 0.99997, 1.5629973, 1.5675956),
+            (0.03, 0.8, 0.99995, 1.5607455, 1.5675956),
+            (0.014, 0.2, 0.999975, 1.5636735, 1.5675956),
+            (0.014, 0.2, 0.99997, 1.5629973, 1.5675956),
+            (0.014, 0.2, 0.99995, 1.5607455, 1.5675956),
+            (0.02, 0.2, 0.9999, 1.5565398, 1.5637964),
+            (0.022, 0.2, 0.99985, 1.5533373, 1.5617964),
+            (0.03, 0.2, 0.9995, 1.5387738, 1.5367963),
+            (0.035, 0.2, 0.999, 1.5255299, 1.5257964),
+            (0.05, 0.2, 0.996, 1.4808801, 1.5427964),
+            (0.06, 0.2, 0.99, 1.4282931, 1.5107964),
+            (0.07, 0.2, 0.98, 1.369578, 1.5107964),
+        ]
+        .map(|(roughness, anisotropy, eta, theta, phi)| {
+            (roughness, anisotropy, f64::from(eta), [(theta.cos(), phi)])
+        });
+        check_coat_quadrature(cases, 1_048_576);
+    }
+
+    fn check_coat_quadrature<const N: usize>(
+        cases: impl IntoIterator<Item = (f32, f32, f64, [(f32, f32); N])>,
+        count: u32,
+    ) {
+        for (roughness, anisotropy, eta, directions) in cases {
+            let ggx = Ggx::new(roughness, anisotropy);
+            let table = AlbedoTable::coat(ggx, eta, 6);
+            for (mu, phi) in directions {
+                let wo = direction(mu, phi);
+                let (reference, reference_loss) = (0..count)
+                    .map(|i| {
+                        let h =
+                            ggx.sample_visible(wo, SobolSampler::new([0, 0], i, 0x6827).next_2d());
+                        let wi = crate::microfacet::reflect(wo, h);
+                        let masking = if wi.z > 0.0 { ggx.masking(wi) } else { 0.0 };
+                        let fresnel = Interface::new(f64::from(wo.dot(h)), eta).reflectance;
+                        (f64::from(masking * fresnel), f64::from(1.0 - masking))
+                    })
+                    .fold((0.0, 0.0), |(r, l), (rs, ls)| (r + rs, l + ls));
+                let reference = (reference / f64::from(count)) as f32;
+                let reference_loss = (reference_loss / f64::from(count)) as f32;
+                let direct = integrate_slopes::<true>(ggx, wo, Some(eta));
+                let tabulated = table.at(wo);
+                println!(
+                    "coat eta={eta} a={anisotropy} mu={mu} phi={phi}: reflection reference={reference:.6} direct={:.6} table={:.6}, loss reference={reference_loss:.6} direct={:.6} table={:.6}",
+                    direct.reflection, tabulated.reflection, direct.loss, tabulated.loss,
+                );
+                assert!((direct.reflection - reference).abs() <= 0.005);
+                assert!((tabulated.reflection - reference).abs() <= 0.008);
+                assert!((direct.loss - reference_loss).abs() <= 0.005);
+                assert!((tabulated.loss - reference_loss).abs() <= 0.008);
+            }
+        }
+    }
 
     #[test]
     #[ignore = "run in release mode to compare quadrature with dense VNDF integration"]
@@ -1396,8 +1640,8 @@ mod tests {
             };
             for &eta in orientations {
                 let expected = integrate(ggx, wo, eta, &disks);
-                let actual = integrate_directional(ggx, wo, eta);
-                let table = AlbedoTable::new(ggx, eta);
+                let actual = integrate_slopes::<false>(ggx, wo, eta);
+                let table = AlbedoTable::base(ggx, eta, 6);
                 let t = table.at(wo);
                 let dr = (expected.reflection - actual.reflection).abs();
                 let dl = (expected.loss - actual.loss).abs();
@@ -1533,7 +1777,7 @@ mod tests {
             let ggx = Ggx::new(roughness, anisotropy);
             for interior in [false, true] {
                 let eta = f64::from(if interior { ior.recip() } else { ior });
-                let table = AlbedoTable::new(ggx, Some(eta));
+                let table = AlbedoTable::base(ggx, Some(eta), 6);
                 let critical = Interface::critical_cosine(eta.min(eta.recip())).unwrap() as f32;
                 let mut candidates = [Vec::new(), Vec::new()];
                 let broad_screen = (0..1600).map(|i| {

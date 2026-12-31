@@ -23,7 +23,7 @@ pub(crate) struct Furnace {
     /// Native JSON file containing one OpenPBR material.
     #[arg(long, conflicts_with = "sweep")]
     material: Option<PathBuf>,
-    /// Evaluate the canonical M1 material and roughness matrix.
+    /// Evaluate the canonical base, coat, and fuzz roughness matrix.
     #[arg(long)]
     sweep: bool,
     /// Monte Carlo trials per angle.
@@ -87,14 +87,10 @@ impl Furnace {
                 "Material                       Roughness  Angle  Side        Albedo R/G/B                     Std. error R/G/B"
             );
         }
-        for (name, roughnesses, angles, base) in sweep_cases() {
+        for (name, roughnesses, angles, set, base) in sweep_cases() {
             for &roughness in roughnesses {
                 let mut material = base.clone();
-                if name == "diffuse" {
-                    material.base_diffuse_roughness = roughness;
-                } else {
-                    material.specular_roughness = roughness;
-                }
+                *set(&mut material) = roughness;
                 let report = self.evaluate(&material, angles)?;
                 max_excess = max_excess.max(report.max_excess);
                 if self.json {
@@ -130,18 +126,40 @@ impl Furnace {
     }
 }
 
-fn sweep_cases() -> [(&'static str, &'static [f32], &'static [f32], OpenPbrParams); 5] {
+type SweepCase = (
+    &'static str,
+    &'static [f32],
+    &'static [f32],
+    fn(&mut OpenPbrParams) -> &mut f32,
+    OpenPbrParams,
+);
+
+fn sweep_cases() -> [SweepCase; 12] {
     const SPECULAR: &[f32] = &[0.01, 0.25, 0.5, 0.8];
+    const COAT: &[f32] = &[0.0, 0.25, 0.6];
+    const FUZZ: &[f32] = &[0.0, 0.5, 1.0];
     let white = OpenPbrParams {
         base_color: [1.0; 3],
         specular_ior: 1.5,
         ..OpenPbrParams::default()
     };
+    let coat = OpenPbrParams {
+        coat_weight: 0.8,
+        ..white.clone()
+    };
+    let fuzz = OpenPbrParams {
+        fuzz_weight: 0.8,
+        ..white.clone()
+    };
+    let specular: fn(&mut OpenPbrParams) -> &mut f32 = |p| &mut p.specular_roughness;
+    let coat_roughness: fn(&mut OpenPbrParams) -> &mut f32 = |p| &mut p.coat_roughness;
+    let fuzz_roughness: fn(&mut OpenPbrParams) -> &mut f32 = |p| &mut p.fuzz_roughness;
     [
         (
             "diffuse",
             &[0.0, 0.5, 1.0],
             EXTERIOR,
+            |p| &mut p.base_diffuse_roughness,
             OpenPbrParams {
                 specular_weight: 0.0,
                 ..white.clone()
@@ -151,6 +169,7 @@ fn sweep_cases() -> [(&'static str, &'static [f32], &'static [f32], OpenPbrParam
             "conductor",
             &[0.01, 0.25, 0.5, 0.8, 1.0],
             EXTERIOR,
+            specular,
             OpenPbrParams {
                 base_metalness: 1.0,
                 ..white.clone()
@@ -160,6 +179,7 @@ fn sweep_cases() -> [(&'static str, &'static [f32], &'static [f32], OpenPbrParam
             "dielectric_glass",
             SPECULAR,
             &BOTH_SIDES,
+            specular,
             OpenPbrParams {
                 transmission_weight: 1.0,
                 ..white.clone()
@@ -169,15 +189,73 @@ fn sweep_cases() -> [(&'static str, &'static [f32], &'static [f32], OpenPbrParam
             "layered_diffuse_dielectric",
             SPECULAR,
             EXTERIOR,
+            specular,
             white.clone(),
         ),
         (
             "half_metallic",
             SPECULAR,
             EXTERIOR,
+            specular,
             OpenPbrParams {
                 base_metalness: 0.5,
                 ..white
+            },
+        ),
+        ("coat_diffuse", COAT, EXTERIOR, coat_roughness, coat.clone()),
+        (
+            "coat_metal",
+            COAT,
+            EXTERIOR,
+            coat_roughness,
+            OpenPbrParams {
+                base_metalness: 1.0,
+                ..coat.clone()
+            },
+        ),
+        (
+            "coat_glass",
+            COAT,
+            &BOTH_SIDES,
+            coat_roughness,
+            OpenPbrParams {
+                transmission_weight: 1.0,
+                ..coat.clone()
+            },
+        ),
+        (
+            "anisotropic_colored_coat",
+            COAT,
+            EXTERIOR,
+            coat_roughness,
+            OpenPbrParams {
+                coat_roughness_anisotropy: 0.85,
+                coat_color: [0.9, 0.5, 0.2],
+                ..coat.clone()
+            },
+        ),
+        ("fuzz_diffuse", FUZZ, EXTERIOR, fuzz_roughness, fuzz.clone()),
+        (
+            "fuzz_metal",
+            FUZZ,
+            EXTERIOR,
+            fuzz_roughness,
+            OpenPbrParams {
+                base_metalness: 1.0,
+                ..fuzz
+            },
+        ),
+        (
+            "coat_fuzz_mixed",
+            COAT,
+            EXTERIOR,
+            coat_roughness,
+            OpenPbrParams {
+                fuzz_weight: 0.75,
+                base_metalness: 0.5,
+                coat_roughness_anisotropy: 0.8,
+                specular_roughness_anisotropy: 0.8,
+                ..coat
             },
         ),
     ]
@@ -188,7 +266,16 @@ fn report_json(angles: &[f32], report: &FurnaceReport) -> Value {
         .iter()
         .zip(&report.samples)
         .map(|(angle, sample)| {
+            let lobes = sample.directional_albedo_lobes;
             json!({
+                "directional_albedo_lobes": {
+                    "diffuse": lobes.diffuse,
+                    "specular": lobes.specular,
+                    "metallic": lobes.metallic,
+                    "transmission": lobes.transmission,
+                    "coat": lobes.coat,
+                    "fuzz": lobes.fuzz,
+                },
                 "angle_degrees": angle,
                 "outgoing": sample.outgoing,
                 "radiance": sample.radiance,
