@@ -15,6 +15,7 @@ pub struct CompiledScene {
     pub(crate) geometry: Arc<Bvh>,
     pub(crate) emitters: Arc<Bvh>,
     pub(crate) materials: Vec<Arc<OpenPbrBsdf>>,
+    pub(crate) has_anisotropic_materials: bool,
     pub(crate) camera: Camera,
     pub(crate) environment: Arc<EnvironmentMap>,
     pub(crate) lights: Arc<Vec<Light>>,
@@ -64,6 +65,7 @@ impl CompiledScene {
                         positions: light.vertices.to_vec(),
                         normals: None,
                         uvs: None,
+                        tangents: None,
                         indices: vec![[0, 1, 2]],
                         material_index: index,
                     });
@@ -80,11 +82,13 @@ impl CompiledScene {
             .materials
             .iter()
             .map(|params| OpenPbrBsdf::new_with_options(params, options).map(Arc::new))
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
+        let has_anisotropic_materials = materials.iter().any(|bsdf| bsdf.is_anisotropic());
         Ok(Self {
             geometry: Arc::new(geometry),
             emitters: Arc::new(emitters),
             materials,
+            has_anisotropic_materials,
             camera,
             environment: Arc::new(scene.environment),
             lights: Arc::new(scene.lights),
@@ -134,6 +138,7 @@ impl CompiledScene {
     ) -> Result<(), RenderError> {
         let material = self.material_slot(index)?;
         *material = Arc::new(OpenPbrBsdf::new_with_options(params, options)?);
+        self.refresh_anisotropic_materials();
         Ok(())
     }
 
@@ -148,7 +153,12 @@ impl CompiledScene {
         bsdf: impl Into<Arc<OpenPbrBsdf>>,
     ) -> Result<(), RenderError> {
         *self.material_slot(index)? = bsdf.into();
+        self.refresh_anisotropic_materials();
         Ok(())
+    }
+
+    fn refresh_anisotropic_materials(&mut self) {
+        self.has_anisotropic_materials = self.materials.iter().any(|bsdf| bsdf.is_anisotropic());
     }
 
     fn material_slot(&mut self, index: usize) -> Result<&mut Arc<OpenPbrBsdf>, RenderError> {
@@ -206,6 +216,29 @@ mod tests {
     use crate::{RenderConfig, render};
     use physalis_math::Vec3;
     use physalis_scene::presets::{self, Preset};
+
+    #[test]
+    fn incremental_updates_track_anisotropic_shading() {
+        let mut source = presets::scene(Preset::FurnaceDiffuse, 1.0).unwrap();
+        source.materials[0] = OpenPbrParams::default();
+        let mut compiled = CompiledScene::from_scene(&source).unwrap();
+        assert!(!compiled.has_anisotropic_materials);
+        source.materials[0].specular_roughness_anisotropy = 0.8;
+        compiled.update_material(0, &source.materials[0]).unwrap();
+        assert!(compiled.has_anisotropic_materials);
+        assert!(
+            CompiledScene::new(source)
+                .unwrap()
+                .has_anisotropic_materials
+        );
+        compiled
+            .update_material_bsdf(
+                0,
+                Arc::new(OpenPbrBsdf::new(&OpenPbrParams::default()).unwrap()),
+            )
+            .unwrap();
+        assert!(!compiled.has_anisotropic_materials);
+    }
 
     #[test]
     fn incremental_updates_match_recompiling_the_scene() {

@@ -257,9 +257,19 @@ impl Onb {
         })
     }
 
-    /// Builds a basis from a finite unit normal using Duff et al. (2017).
+    /// Builds a right-handed basis from a normal using Duff et al. (2017).
+    /// A zero or non-finite normal uses +Z.
     #[must_use]
     pub fn from_normal(normal: Normal3) -> Self {
+        let normal = if (normal.length_squared() - 1.0).abs() <= 2.0 * f32::EPSILON {
+            normal
+        } else {
+            normal
+                .as_dvec3()
+                .try_normalize()
+                .unwrap_or(DVec3::Z)
+                .as_vec3()
+        };
         let sign = 1.0_f32.copysign(normal.z);
         let a = -1.0 / (sign + normal.z);
         let b = normal.x * normal.y * a;
@@ -271,6 +281,30 @@ impl Onb {
             ),
             y: Vec3::new(b, sign + normal.y * normal.y * a, -normal.y),
             z: normal,
+        }
+    }
+
+    /// Builds a right-handed frame using the projection of the tangent onto the normal plane.
+    ///
+    /// A zero, non-finite, or nearly parallel tangent falls back to [Self::from_normal].
+    /// A zero or non-finite normal uses +Z.
+    #[must_use]
+    pub fn from_normal_and_tangent(normal: Normal3, tangent: Vec3) -> Self {
+        let normal = normal.as_dvec3().try_normalize().unwrap_or(DVec3::Z);
+        let tangent = tangent.as_dvec3();
+        let projected = tangent - normal * normal.dot(tangent);
+        if !projected.is_finite()
+            || projected.length_squared()
+                <= tangent.length_squared() * f64::from(f32::EPSILON).powi(2)
+        {
+            return Self::from_normal(normal.as_vec3());
+        }
+        let x = projected.normalize();
+        let y = normal.cross(x).normalize();
+        Self {
+            x: y.cross(normal).as_vec3(),
+            y: y.as_vec3(),
+            z: normal.as_vec3(),
         }
     }
 
@@ -290,6 +324,63 @@ impl Onb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn near_unit_normals_produce_orthonormal_fallbacks() {
+        let normal = Vec3::new(1.00009, 0.0, 0.0);
+        for tangent in [Vec3::ZERO, Vec3::X, Vec3::splat(f32::INFINITY)] {
+            let frame = Onb::from_normal_and_tangent(normal, tangent);
+            let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| frame.to_world(axis));
+            for axis in [x, y, z] {
+                assert!((axis.length() - 1.0).abs() < 1e-6);
+            }
+            for dot in [x.dot(y), y.dot(z), z.dot(x)] {
+                assert!(dot.abs() < 1e-6);
+            }
+            assert!((x.cross(y).dot(z) - 1.0).abs() < 1e-6);
+            assert_eq!(frame, Onb::from_normal(normal));
+        }
+    }
+
+    #[test]
+    fn tangent_frames_are_orthonormal_and_fall_back_safely() {
+        let normal = Vec3::new(1.0, -2.0, 3.0).normalize();
+        for tangent in [
+            Vec3::X,
+            Vec3::new(2e30, 3e30, -1e30),
+            Vec3::new(1e-38, -2e-39, 3e-39),
+            Vec3::ZERO,
+            normal,
+            -normal,
+            normal + Vec3::X * (0.5 * f32::EPSILON),
+            Vec3::new(f32::NAN, 0.0, 1.0),
+            Vec3::splat(f32::INFINITY),
+        ] {
+            let frame = Onb::from_normal_and_tangent(normal, tangent);
+            let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| frame.to_world(axis));
+            assert!(z.abs_diff_eq(normal, 2e-7));
+            for axis in [x, y, z] {
+                assert!((axis.length() - 1.0).abs() < 2e-7);
+            }
+            assert!(x.cross(y).abs_diff_eq(z, 2e-7));
+            assert!(x.dot(y).abs() < 2e-7 && x.dot(z).abs() < 2e-7 && y.dot(z).abs() < 2e-7);
+        }
+        for tangent in [Vec3::ZERO, normal, -normal, Vec3::splat(f32::NAN)] {
+            let fallback = Onb::from_normal_and_tangent(normal, tangent);
+            let reference = Onb::from_normal(normal);
+            for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                assert!(
+                    fallback
+                        .to_world(axis)
+                        .abs_diff_eq(reference.to_world(axis), 1e-6)
+                );
+            }
+        }
+        assert_eq!(
+            Onb::from_normal_and_tangent(Vec3::Z, Vec3::Y).to_world(Vec3::X),
+            Vec3::Y
+        );
+    }
 
     #[test]
     fn orthogonal_columns_with_different_scales_are_invertible() {

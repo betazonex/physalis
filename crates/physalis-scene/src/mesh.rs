@@ -17,6 +17,11 @@ pub struct TriangleMesh {
     /// Per-vertex texture coordinates, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uvs: Option<Vec<Vec2>>,
+    /// Optional per-vertex direction of increasing U in object space.
+    ///
+    /// The shading frame reconstructs a right-handed bitangent from the normal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangents: Option<Vec<Vec3>>,
     /// Counterclockwise index triples as seen from the front.
     pub indices: Vec<[u32; 3]>,
     /// Index in the scene's material list.
@@ -63,6 +68,7 @@ impl TriangleMesh {
     pub fn validate(&self) -> Result<(), MeshError> {
         if !self.positions.iter().all(|p| p.is_finite())
             || self.normals.iter().flatten().any(|n| !n.is_finite())
+            || self.tangents.iter().flatten().any(|t| !t.is_finite())
             || self.uvs.iter().flatten().any(|uv| !uv.is_finite())
         {
             return Err(MeshError::Invalid(
@@ -73,6 +79,10 @@ impl TriangleMesh {
             .normals
             .as_ref()
             .is_some_and(|n| n.len() != self.positions.len())
+            || self
+                .tangents
+                .as_ref()
+                .is_some_and(|t| t.len() != self.positions.len())
             || self
                 .uvs
                 .as_ref()
@@ -93,6 +103,63 @@ impl TriangleMesh {
         Ok(())
     }
 
+    /// Returns area-weighted UV tangents with a normal-based geometric fallback.
+    ///
+    /// Vertices shared across mirrored UV islands should be split at the seam.
+    /// Supplied tangents take precedence and are orthogonalized against the
+    /// interpolated shading normal at the hit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a mesh error if any vertex attribute or index is invalid.
+    pub fn vertex_tangents(&self) -> Result<Vec<Vec3>, MeshError> {
+        self.validate()?;
+        Ok(self
+            .tangents
+            .clone()
+            .unwrap_or_else(|| self.compute_tangents()))
+    }
+
+    pub(crate) fn compute_tangents(&self) -> Vec<Vec3> {
+        use physalis_math::DVec3;
+
+        let mut sums = vec![(DVec3::ZERO, DVec3::ZERO); self.positions.len()];
+        for indices in &self.indices {
+            let indices = indices.map(|i| i as usize);
+            let [a, b, c] = indices.map(|i| self.positions[i].as_dvec3());
+            let edges = [b - a, c - a];
+            let normal = edges[0].cross(edges[1]);
+            let mut tangent = DVec3::ZERO;
+            if let Some(uvs) = &self.uvs {
+                let [a, b, c] = indices.map(|i| uvs[i].as_dvec2());
+                let [u, v] = [b - a, c - a];
+                let det = u.perp_dot(v);
+                if det.abs() > f64::from(f32::EPSILON) * u.length() * v.length() {
+                    tangent = (v.y * edges[0] - u.y * edges[1]).normalize_or_zero()
+                        * det.signum()
+                        * normal.length();
+                }
+            }
+            for i in indices {
+                sums[i].0 += normal;
+                sums[i].1 += tangent;
+            }
+        }
+        sums.into_iter()
+            .enumerate()
+            .map(|(i, (normal, tangent))| {
+                let normal = self
+                    .normals
+                    .as_ref()
+                    .and_then(|n| n[i].as_dvec3().try_normalize())
+                    .or_else(|| normal.try_normalize())
+                    .unwrap_or(DVec3::Z);
+                let tangent = tangent.normalize_or_zero().as_vec3();
+                Onb::from_normal_and_tangent(normal.as_vec3(), tangent).to_world(Vec3::X)
+            })
+            .collect()
+    }
+
     /// Builds a parallelogram with normal along `edge_u.cross(edge_v)`.
     #[must_use]
     pub fn quad(origin: Point3, edge_u: Vec3, edge_v: Vec3, material_index: usize) -> Self {
@@ -105,6 +172,7 @@ impl TriangleMesh {
             ],
             normals: Some(vec![edge_u.cross(edge_v).normalize_or_zero(); 4]),
             uvs: Some(vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y]),
+            tangents: None,
             indices: vec![[0, 1, 2], [0, 2, 3]],
             material_index,
         }
@@ -172,6 +240,7 @@ impl TriangleMesh {
         let mut positions = Vec::with_capacity(vertex_count as usize);
         let mut normals = Vec::with_capacity(vertex_count as usize);
         let mut uvs = Vec::with_capacity(vertex_count as usize);
+        let mut tangents = Vec::with_capacity(vertex_count as usize);
         let mut indices = Vec::new();
         for row in 0..=stacks {
             let v = row as f32 / stacks as f32;
@@ -191,6 +260,7 @@ impl TriangleMesh {
                 positions.push(center + radius * normal);
                 normals.push(normal);
                 uvs.push(Vec2::new(u, v));
+                tangents.push(Vec3::new(-sin_phi, 0.0, cos_phi));
                 if row < stacks && column < sectors {
                     let top = row * stride + column;
                     let bottom = top + stride;
@@ -207,6 +277,7 @@ impl TriangleMesh {
             positions,
             normals: Some(normals),
             uvs: Some(uvs),
+            tangents: Some(tangents),
             indices,
             material_index,
         };
@@ -294,6 +365,7 @@ impl TriangleMesh {
                     positions,
                     normals,
                     uvs,
+                    tangents: None,
                     indices,
                     material_index,
                 };
