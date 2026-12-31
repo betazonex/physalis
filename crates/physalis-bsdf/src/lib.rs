@@ -4,6 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
 pub mod diagnostics;
 mod energy;
+mod layers;
 mod microfacet;
 mod surface;
 
@@ -66,9 +67,10 @@ openpbr_params! {
     /// Uniform OpenPBR Surface 1.1.1 inputs in linear RGB.
     ///
     /// The BSDF evaluates base and specular inputs along with transmission weight
-    /// and color. The remaining transmission inputs, subsurface, coat, fuzz,
-    /// thin film, emission, opacity, and thin-walled inputs are stored for later
-    /// layers. Geometry supplies the shading normal and tangent.
+    /// and color, coat, and fuzz. Thin-walled mode affects coat attenuation
+    /// on transmission paths. Other transmission inputs, subsurface, thin film,
+    /// emission, and opacity are stored for later use. Geometry supplies the
+    /// shading normal and tangent.
     ///
     /// Missing serialized inputs use the OpenPBR defaults. Legacy scenes with
     /// `specular_ior_level` fold twice that value into `specular_weight`.

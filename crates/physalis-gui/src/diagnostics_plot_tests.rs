@@ -235,6 +235,7 @@ fn chart_uses_exterior_samples_but_badge_uses_full_report_and_cli_tolerance() {
         directional_albedo: Rgb::new(0.9, 0.8, 0.7),
         standard_error: Rgb::new(0.01, 0.02, 0.03),
         sample_count: 8192,
+        directional_albedo_lobes: LobeValues::default(),
     };
     let mut data = FurnaceData {
         stage: Stage::Refined,
@@ -258,4 +259,74 @@ fn chart_uses_exterior_samples_but_badge_uses_full_report_and_cli_tolerance() {
     assert!(furnace_verdict(&data));
     data.sweep.report.max_excess = f32::from_bits(TOLERANCE.to_bits() + 1);
     assert!(!furnace_verdict(&data));
+}
+
+#[test]
+fn coat_and_fuzz_filters_control_curves_scale_and_coincident_impulses() {
+    let coat = Curve::Lobe(LobeKind::Coat);
+    let fuzz = Curve::Lobe(LobeKind::Fuzz);
+    let metal = Curve::Lobe(LobeKind::Metallic);
+    let mut options = PolarOptions::default();
+    assert_eq!(visible_curves(options).last(), Some(Curve::Total));
+
+    let lobes = LobeValues {
+        coat: Rgb::ONE * 4.0,
+        fuzz: Rgb::ONE * 2.0,
+        ..LobeValues::default()
+    };
+    let eval = BsdfEval {
+        total: lobes.total(),
+        lobes: Some(lobes),
+    };
+    let sample = LobeSample {
+        angle: 0.0,
+        outgoing: Vec3::Z,
+        value: eval.total,
+        breakdown: eval,
+        cosine_weighted: eval,
+    };
+    let slice = LobeSlice {
+        incident: Vec3::Z,
+        samples: vec![sample],
+    };
+    options.set_visible(Curve::Total, false);
+    let curves: Vec<_> = visible_curves(options)
+        .map(|curve| curve.value(&sample, false))
+        .filter(|&value| value > 0.0)
+        .collect();
+    assert_eq!(curves.len(), 2);
+    near(curves[0], 4.0);
+    near(curves[1], 2.0);
+    near(radial_scale(Some(&slice), options).peak as f32, 4.0);
+    options.set_visible(coat, false);
+    near(radial_scale(Some(&slice), options).peak as f32, 2.0);
+    options.set_visible(fuzz, false);
+    assert!(!visible_curves(options).any(|curve| curve == coat || curve == fuzz));
+
+    let bsdf = OpenPbrBsdf::new(&OpenPbrParams {
+        base_metalness: 1.0,
+        specular_roughness: 0.0,
+        coat_weight: 0.5,
+        coat_roughness: 0.0,
+        ..OpenPbrParams::default()
+    })
+    .unwrap();
+    let data = PolarData {
+        theta_degrees: 30.0,
+        slice: Some(slice),
+        events: delta_events(&bsdf, 30.0_f32.to_radians()),
+    };
+    assert_eq!(data.events.len(), 2);
+    assert_eq!(data.events[0].direction, data.events[1].direction);
+    assert_eq!(
+        visible_events(&data, options).next().unwrap().lobe,
+        LobeKind::Metallic
+    );
+    options.set_visible(coat, true);
+    assert_eq!(visible_events(&data, options).count(), 2);
+    options.set_visible(metal, false);
+    assert_eq!(
+        visible_events(&data, options).next().unwrap().lobe,
+        LobeKind::Coat
+    );
 }

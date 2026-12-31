@@ -351,6 +351,13 @@ fn furnace_sweep_reports_the_canonical_matrix() {
         ("dielectric_glass", &[0.01, 0.25, 0.5, 0.8], 8),
         ("layered_diffuse_dielectric", &[0.01, 0.25, 0.5, 0.8], 4),
         ("half_metallic", &[0.01, 0.25, 0.5, 0.8], 4),
+        ("coat_diffuse", &[0.0, 0.25, 0.6], 4),
+        ("coat_metal", &[0.0, 0.25, 0.6], 4),
+        ("coat_glass", &[0.0, 0.25, 0.6], 8),
+        ("anisotropic_colored_coat", &[0.0, 0.25, 0.6], 4),
+        ("fuzz_diffuse", &[0.0, 0.5, 1.0], 4),
+        ("fuzz_metal", &[0.0, 0.5, 1.0], 4),
+        ("coat_fuzz_mixed", &[0.0, 0.25, 0.6], 4),
     ];
     let mut cases = cases.iter();
     for &(name, roughnesses, angles) in matrix {

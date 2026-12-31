@@ -146,6 +146,8 @@ pub(crate) fn lobe_color(lobe: LobeKind) -> [f32; 3] {
         LobeKind::SpecularReflection => [0.38, 0.71, 1.0],
         LobeKind::Metallic => [1.0, 0.53, 0.28],
         LobeKind::DielectricTransmission => [0.92, 0.50, 0.96],
+        LobeKind::Coat => [0.96, 0.83, 0.32],
+        LobeKind::Fuzz => [0.64, 0.54, 0.99],
     }
 }
 

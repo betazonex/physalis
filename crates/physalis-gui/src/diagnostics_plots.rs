@@ -19,11 +19,13 @@ pub(crate) enum Curve {
 }
 
 impl Curve {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Lobe(LobeKind::Diffuse),
         Self::Lobe(LobeKind::SpecularReflection),
         Self::Lobe(LobeKind::Metallic),
         Self::Lobe(LobeKind::DielectricTransmission),
+        Self::Lobe(LobeKind::Coat),
+        Self::Lobe(LobeKind::Fuzz),
         Self::Total,
     ];
 
@@ -34,6 +36,8 @@ impl Curve {
             Self::Lobe(LobeKind::SpecularReflection) => "Specular reflection",
             Self::Lobe(LobeKind::Metallic) => "Metallic",
             Self::Lobe(LobeKind::DielectricTransmission) => "Dielectric transmission",
+            Self::Lobe(LobeKind::Coat) => "Coat",
+            Self::Lobe(LobeKind::Fuzz) => "Fuzz",
         }
     }
 
@@ -44,6 +48,8 @@ impl Curve {
             Self::Lobe(LobeKind::SpecularReflection) => Color::from_rgb8(255, 185, 95),
             Self::Lobe(LobeKind::Metallic) => Color::from_rgb8(255, 130, 156),
             Self::Lobe(LobeKind::DielectricTransmission) => Color::from_rgb8(107, 199, 255),
+            Self::Lobe(LobeKind::Coat) => Color::from_rgb8(245, 212, 82),
+            Self::Lobe(LobeKind::Fuzz) => Color::from_rgb8(163, 138, 252),
         }
     }
 
@@ -54,6 +60,8 @@ impl Curve {
             Self::Lobe(LobeKind::Metallic) => 2,
             Self::Lobe(LobeKind::DielectricTransmission) => 3,
             Self::Total => 4,
+            Self::Lobe(LobeKind::Coat) => 5,
+            Self::Lobe(LobeKind::Fuzz) => 6,
         }
     }
 
@@ -78,7 +86,7 @@ pub(crate) struct PolarOptions {
     pub(crate) theta_degrees: f32,
     pub(crate) weighted: bool,
     pub(crate) logarithmic: bool,
-    visible: [bool; 5],
+    visible: [bool; 7],
 }
 
 impl Default for PolarOptions {
@@ -87,7 +95,7 @@ impl Default for PolarOptions {
             theta_degrees: 30.0,
             weighted: false,
             logarithmic: false,
-            visible: [true; 5],
+            visible: [true; 7],
         }
     }
 }
@@ -308,6 +316,8 @@ impl PolarPlot<'_> {
             for event in visible_events(data, self.options) {
                 let fraction = if event.lobe == LobeKind::Metallic {
                     0.84
+                } else if event.lobe == LobeKind::Coat {
+                    0.92
                 } else {
                     0.99
                 };

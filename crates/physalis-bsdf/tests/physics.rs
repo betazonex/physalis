@@ -1,8 +1,11 @@
 //! Physical and API regression tests for the OpenPBR core.
 
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-use physalis_bsdf::diagnostics::{FurnaceReport, lobe_cross_section, white_furnace};
+use physalis_bsdf::diagnostics::{
+    FurnaceReport, adaptive_lobe_cross_section, delta_events, lobe_cross_section, white_furnace,
+    white_furnace_at_azimuth,
+};
 use physalis_bsdf::{LobeKind, OpenPbrBsdf, OpenPbrParams, TransportMode};
 use physalis_math::{Rgb, Sampler, SobolSampler, Vec3};
 
@@ -1844,4 +1847,700 @@ fn dark_smooth_dielectric_events_are_selectable_with_a_diffuse_base() {
             }
         }
     }
+}
+
+#[test]
+fn coat_and_fuzz_white_furnace() {
+    let substrates = [diffuse(0.7), metallic(0.0), glass(0.0)];
+    let angles = [0.0, 0.973, 1.567, 1.575, 2.136, PI];
+    let mut maximum = 0.0_f32;
+    for (name, base) in ["diffuse", "metal", "glass"].into_iter().zip(substrates) {
+        for (roughness, anisotropy, color, fuzz_weight) in [
+            (0.0, 0.0, [1.0; 3], 0.0),
+            (0.33, 0.0, [1.0; 3], 0.0),
+            (0.61, 0.99, [1.0; 3], 0.0),
+            (0.61, 0.83, [1.0, 0.25, 0.0], 0.0),
+            (0.018, 1.0, [1.0; 3], 0.0),
+            (0.73, 0.83, [1.0; 3], 0.8),
+        ] {
+            let bsdf = material(OpenPbrParams {
+                coat_weight: 0.78,
+                coat_roughness: roughness,
+                coat_roughness_anisotropy: anisotropy,
+                coat_color: color,
+                fuzz_weight,
+                fuzz_roughness: 0.84,
+                ..base.clone()
+            });
+            let report = white_furnace_at_azimuth(&bsdf, &angles, 0.371, FURNACE_SAMPLES, SEED)
+                .expect("valid furnace settings");
+            assert!(
+                report.conserves_energy(0.01),
+                "{name} r={roughness} a={anisotropy} color={color:?} fuzz={fuzz_weight}: {report:?}"
+            );
+            maximum = maximum.max(report.max_excess);
+            for sample in &report.samples {
+                close(
+                    sample.directional_albedo_lobes.total(),
+                    sample.directional_albedo,
+                    2e-6,
+                );
+            }
+            assert!(report.samples[0].directional_albedo_lobes.coat.luminance() > 0.0);
+        }
+    }
+    println!("Coat and stacked furnace maximum excess {maximum:.7}");
+
+    let mut maximum = 0.0_f32;
+    for roughness in [0.0, 0.01, 0.1, 0.37, 0.73, 1.0] {
+        for base in [diffuse(0.0), metallic(0.22)] {
+            let bsdf = material(OpenPbrParams {
+                fuzz_weight: 1.0,
+                fuzz_roughness: roughness,
+                ..base
+            });
+            let report = furnace(&bsdf, &angles);
+            assert!(report.conserves_energy(0.01), "r={roughness}: {report:?}");
+            maximum = maximum.max(report.max_excess);
+            for sample in &report.samples {
+                let fuzz = sample.directional_albedo_lobes.fuzz;
+                assert!(fuzz.is_finite());
+                if sample.outgoing.z < 0.0 {
+                    assert_eq!(fuzz, Rgb::ZERO);
+                }
+            }
+        }
+    }
+    println!("Fuzz furnace maximum excess {maximum:.7}");
+}
+
+#[test]
+fn broad_anisotropic_coat_conserves_energy_near_the_grazing_bitangent() {
+    let angles = [1.5707934, 1.5707914, 1.5707864, 1.57045];
+    for coat_ior in [1.6, 4.01, 10.0] {
+        for anisotropy in [0.8, 0.9, 0.99, 1.0] {
+            for fuzz_weight in [0.0, 0.3] {
+                let bsdf = material(OpenPbrParams {
+                    specular_weight: 0.0,
+                    transmission_weight: 1.0,
+                    coat_weight: 1.0,
+                    coat_roughness: 1.0,
+                    coat_roughness_anisotropy: anisotropy,
+                    coat_ior,
+                    fuzz_weight,
+                    fuzz_roughness: 0.8,
+                    ..OpenPbrParams::default()
+                });
+                for azimuth in [FRAC_PI_2.next_down(), FRAC_PI_2, 1.5697963] {
+                    let report =
+                        white_furnace_at_azimuth(&bsdf, &angles, azimuth, 524_288, 1451).unwrap();
+                    println!(
+                        "grazing coat eta={coat_ior} a={anisotropy} fuzz={fuzz_weight} phi={azimuth}: excess {}",
+                        report.max_excess
+                    );
+                    assert!(report.max_excess <= 0.01, "{report:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sharp_anisotropic_coat_conserves_energy_across_near_matched_critical_crossings() {
+    let samples = if cfg!(debug_assertions) {
+        131_072
+    } else {
+        1_048_576
+    };
+    for (coat_ior, anisotropy, roughness, theta, azimuth) in [
+        (0.999975, 0.8, 0.025, 1.5636734, 1.5675956),
+        (0.99997, 0.8, 0.025, 1.5629973, 1.5675956),
+        (0.99995, 0.8, 0.03, 1.5607455, 1.5675956),
+        (0.999975, 0.2, 0.014, 1.5636735, 1.5675956),
+        (0.99997, 0.2, 0.014, 1.5629973, 1.5675956),
+        (0.99995, 0.2, 0.014, 1.5607455, 1.5675956),
+        (0.9999, 0.2, 0.02, 1.5565398, 1.5637964),
+        (0.99985, 0.2, 0.022, 1.5533373, 1.5617964),
+        (0.9995, 0.2, 0.03, 1.5387738, 1.5367963),
+        (0.999, 0.2, 0.035, 1.5255299, 1.5257964),
+        (0.996, 0.2, 0.05, 1.4808801, 1.5427964),
+        (0.99, 0.2, 0.06, 1.4282931, 1.5107964),
+        (0.98, 0.2, 0.07, 1.369578, 1.5107964),
+    ] {
+        for fuzz_weight in [0.0, 0.3] {
+            let bsdf = material(OpenPbrParams {
+                specular_weight: 0.0,
+                transmission_weight: 1.0,
+                coat_weight: 1.0,
+                coat_roughness: roughness,
+                coat_roughness_anisotropy: anisotropy,
+                coat_ior,
+                fuzz_weight,
+                fuzz_roughness: 0.8,
+                ..OpenPbrParams::default()
+            });
+            for seed in [1451, 32041] {
+                let report =
+                    white_furnace_at_azimuth(&bsdf, &[theta], azimuth, samples, seed).unwrap();
+                println!(
+                    "near-matched coat eta={coat_ior} a={anisotropy} fuzz={fuzz_weight} seed={seed}: excess {}",
+                    report.max_excess
+                );
+                assert!(report.max_excess <= 0.01, "{report:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn coat_darkening_is_monotonic_and_reflection_is_reciprocal() {
+    let wo = Vec3::new(0.3, -0.4, 0.5).normalize();
+    let wi = Vec3::new(-0.2, 0.6, 0.075).normalize();
+    for (base, kind) in [
+        (diffuse(0.8), LobeKind::Diffuse),
+        (metallic(0.2), LobeKind::Metallic),
+    ] {
+        let mut previous = f32::INFINITY;
+        for coat_darkening in [0.0, 0.5, 1.0] {
+            let bsdf = material(OpenPbrParams {
+                base_color: [0.25, 0.5, 0.75],
+                coat_weight: 0.65,
+                coat_darkening,
+                coat_roughness: 0.48,
+                coat_roughness_anisotropy: 0.91,
+                coat_color: [0.3, 0.7, 0.9],
+                ..base.clone()
+            });
+            for (wo, wi) in [(wo, wi), (-wo, -wi)] {
+                close(bsdf.eval(wo, wi), bsdf.eval(wi, wo), 3e-6);
+            }
+            let value = bsdf.eval_lobes(wo, wi).lobes.unwrap().get(kind).luminance();
+            assert!(value > 0.0 && value < previous);
+            previous = value;
+        }
+    }
+}
+
+#[test]
+fn coat_transmission_uses_covered_path_and_exterior_leg() {
+    let weight = 0.6;
+    let params = OpenPbrParams {
+        coat_ior: 1.5,
+        coat_weight: weight,
+        coat_color: [0.0, 0.25, 1.0],
+        coat_darkening: 0.0,
+        ..glass(0.0)
+    };
+    let coated = material(params.clone());
+    let base = material(glass(0.0));
+    let entering = |bsdf: &OpenPbrBsdf| {
+        bsdf.sample_with_mode(Vec3::Z, 0.0, [0.0; 2], TransportMode::Importance)
+            .unwrap()
+    };
+    let exiting = coated
+        .sample_with_mode(-Vec3::Z, 0.0, [0.0; 2], TransportMode::Importance)
+        .unwrap();
+    let bare = entering(&base);
+    let coated_entry = entering(&coated);
+    let expected = Rgb::ONE * (1.0 - weight) + Rgb::new(0.0, 0.5, 1.0) * (weight * 0.96);
+    close(coated_entry.value, bare.value * expected, 1e-6);
+    close(exiting.value, bare.value * expected, 1e-6);
+    assert_eq!(coated_entry.eta, bare.eta);
+
+    let thin = material(OpenPbrParams {
+        geometry_thin_walled: true,
+        ..params.clone()
+    });
+    let expected = Rgb::ONE * (1.0 - weight) + Rgb::new(0.0, 0.25, 1.0) * (weight * 0.96 * 0.96);
+    close(entering(&thin).value, bare.value * expected, 1e-6);
+
+    let tir = material(OpenPbrParams {
+        coat_ior: 0.7,
+        coat_weight: 1.0,
+        ..params
+    });
+    let blocked = tir
+        .sample_with_mode(angle(1.1), 0.0, [0.0; 2], TransportMode::Importance)
+        .unwrap();
+    assert_eq!(blocked.value, Rgb::ZERO);
+}
+
+#[test]
+fn rough_coat_handles_extreme_valid_indices() {
+    let wo = Vec3::new(0.98, 0.02, 0.1).normalize();
+    let wi = Vec3::new(-0.53, 0.23, 0.8).normalize();
+    for coat_ior in [f32::MIN_POSITIVE, f32::MAX] {
+        let bsdf = material(OpenPbrParams {
+            coat_ior,
+            coat_weight: 1.0,
+            coat_roughness: 0.65,
+            coat_roughness_anisotropy: 0.8,
+            ..diffuse(0.4)
+        });
+        let coat = bsdf.eval_lobes(wo, wi).lobes.unwrap().coat;
+        assert!(coat.is_finite() && coat.luminance() > 0.0, "{coat:?}");
+        assert!(bsdf.pdf(wo, wi).is_finite() && bsdf.pdf(wo, wi) > 0.0);
+    }
+}
+
+#[test]
+fn layered_pdf_integrates_and_matches_sampling() {
+    for (name, bsdf) in [
+        (
+            "coat",
+            material(OpenPbrParams {
+                coat_weight: 1.0,
+                coat_roughness: 0.67,
+                coat_roughness_anisotropy: 0.8,
+                base_weight: 0.0,
+                specular_weight: 0.0,
+                ..OpenPbrParams::default()
+            }),
+        ),
+        (
+            "fuzz",
+            material(OpenPbrParams {
+                fuzz_weight: 1.0,
+                fuzz_roughness: 0.65,
+                base_weight: 0.0,
+                specular_weight: 0.0,
+                ..OpenPbrParams::default()
+            }),
+        ),
+        (
+            "stacked",
+            material(OpenPbrParams {
+                coat_weight: 0.75,
+                coat_roughness: 0.67,
+                coat_roughness_anisotropy: 0.75,
+                fuzz_weight: 0.7,
+                fuzz_roughness: 0.55,
+                ..glass(0.61)
+            }),
+        ),
+    ] {
+        for wo in [Vec3::Z, Vec3::new(0.7, -0.46, 0.11).normalize()] {
+            let mut integral = 0.0;
+            for i in 0..FURNACE_SAMPLES {
+                let mut rng = SobolSampler::new([4, 1], i, SEED);
+                let wi = sphere(rng.next_2d());
+                let pdf = bsdf.pdf(wo, wi);
+                integral += f64::from(pdf);
+                if bsdf.eval(wo, wi) != Rgb::ZERO {
+                    assert!(pdf > 0.0, "{name} {wo:?} {wi:?}");
+                }
+                if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d()) {
+                    assert!(!sample.is_delta);
+                    assert_eq!(sample.pdf, bsdf.pdf(wo, sample.wi));
+                    assert_eq!(sample.value, bsdf.eval(wo, sample.wi));
+                }
+            }
+            integral *= 4.0 * f64::from(PI) / f64::from(FURNACE_SAMPLES);
+            println!("{name} PDF at cosine {:.3}: {integral:.7}", wo.z);
+            assert!((integral - 1.0).abs() < 0.012);
+        }
+    }
+}
+
+#[test]
+fn smooth_coat_and_substrate_deltas_are_reachable() {
+    let theta = 0.43;
+    let wo = angle(theta);
+    let tiny = f32::MIN_POSITIVE;
+    for (params, reflection_lobe, can_transmit) in [
+        (
+            OpenPbrParams {
+                specular_color: [tiny; 3],
+                coat_weight: 0.7,
+                ..glass(0.0)
+            },
+            LobeKind::SpecularReflection,
+            true,
+        ),
+        (
+            OpenPbrParams {
+                base_metalness: tiny,
+                base_weight: 0.0,
+                coat_weight: 0.7,
+                ..metallic(0.0)
+            },
+            LobeKind::Metallic,
+            false,
+        ),
+    ] {
+        let bsdf = material(params);
+        let arrows = delta_events(&bsdf, theta);
+        let reflection = bsdf
+            .sample_with_mode(
+                wo,
+                0.0,
+                [1.0 - f32::EPSILON, 0.0],
+                TransportMode::Importance,
+            )
+            .unwrap();
+        let coat = bsdf
+            .sample_with_mode(
+                wo,
+                1.0 - 0.5 * f32::EPSILON,
+                [0.0; 2],
+                TransportMode::Importance,
+            )
+            .unwrap();
+        assert_eq!(coat.lobe, LobeKind::Coat);
+        assert_eq!(reflection.lobe, reflection_lobe);
+        assert!(reflection.is_delta && coat.is_delta);
+        assert_eq!(reflection.pdf, coat.pdf);
+        assert_eq!(reflection.value, coat.value);
+        assert_eq!(reflection.wi, coat.wi);
+        let mut total_mass = reflection.pdf;
+        for sample in [coat, reflection] {
+            let expected = arrows
+                .iter()
+                .filter(|event| event.direction.dot(sample.wi) > 0.999999)
+                .fold(Rgb::ZERO, |sum, event| sum + event.weight);
+            close(sample.value, expected, 2e-7);
+        }
+        assert!(arrows.iter().any(|event| event.lobe == LobeKind::Coat));
+        assert!(arrows.iter().any(|event| event.lobe == reflection_lobe));
+        if can_transmit {
+            let transmission = bsdf
+                .sample_with_mode(wo, 0.0, [0.0; 2], TransportMode::Importance)
+                .unwrap();
+            assert_eq!(transmission.lobe, LobeKind::DielectricTransmission);
+            let arrow = arrows
+                .iter()
+                .find(|event| event.lobe == transmission.lobe)
+                .unwrap();
+            close(transmission.value, arrow.weight, 2e-7);
+            close(
+                Rgb::from_array(transmission.wi.to_array()),
+                Rgb::from_array(arrow.direction.to_array()),
+                2e-7,
+            );
+            total_mass += transmission.pdf;
+        }
+        assert!((total_mass - 1.0).abs() < 2e-7);
+    }
+}
+
+#[test]
+fn layers_preserve_subnormal_channels_and_block_exact_zero() {
+    let tiny = f32::from_bits(1);
+    let partial = OpenPbrParams {
+        base_weight: 0.0,
+        specular_roughness: 0.0,
+        specular_color: [f32::from_bits(32), f32::from_bits(2), 0.0],
+        transmission_weight: 0.72,
+        transmission_color: [f32::from_bits(2), tiny, 0.0],
+        coat_weight: 0.6,
+        coat_roughness: 0.0,
+        coat_color: [0.0; 3],
+        coat_darkening: 0.0,
+        ..OpenPbrParams::default()
+    };
+    let bits = |value: Rgb| value.to_array().map(f32::to_bits);
+    let outer_last = 1.0_f32.next_down();
+    let importance = TransportMode::Importance;
+    for fuzz_weight in [0.0, 0.3] {
+        let bsdf = material(OpenPbrParams {
+            fuzz_weight,
+            fuzz_roughness: 0.8,
+            ..partial
+        });
+        let events = delta_events(&bsdf, 0.0);
+        for (lobe, u, split, expected) in [
+            (LobeKind::SpecularReflection, 0.0, outer_last, [1, 1, 0]),
+            (LobeKind::DielectricTransmission, 0.0, 0.0, [1, 1, 0]),
+        ] {
+            let event = events.iter().find(|event| event.lobe == lobe).unwrap();
+            assert_eq!(bits(event.weight), expected);
+            let sample = bsdf
+                .sample_with_mode(Vec3::Z, u, [split, 0.0], importance)
+                .unwrap();
+            assert_eq!(sample.lobe, lobe);
+            assert!(sample.is_delta && sample.pdf > 0.0);
+            let mass = events
+                .iter()
+                .filter(|other| other.direction == event.direction)
+                .fold(Rgb::ZERO, |sum, other| sum + other.weight);
+            assert_eq!(sample.wi, event.direction);
+            assert_eq!(bits(sample.value), bits(mass));
+        }
+
+        let coat_sample = (0..1024)
+            .filter_map(|i| bsdf.sample_with_mode(Vec3::Z, i as f32 / 1024.0, [0.0; 2], importance))
+            .find(|sample| sample.lobe == LobeKind::Coat)
+            .unwrap();
+        let reflected = events
+            .iter()
+            .filter(|other| other.direction == coat_sample.wi);
+        assert!(coat_sample.is_delta && coat_sample.pdf > 0.0);
+        assert_eq!(
+            bits(coat_sample.value),
+            bits(reflected.fold(Rgb::ZERO, |sum, other| sum + other.weight))
+        );
+
+        let mirror = material(OpenPbrParams {
+            base_weight: 1.0,
+            base_color: [tiny, f32::from_bits(2), 0.0],
+            base_metalness: 0.5,
+            specular_ior: 1.0,
+            transmission_weight: 0.0,
+            coat_ior: 1.0,
+            fuzz_weight,
+            fuzz_color: [tiny, f32::from_bits(2), 0.0],
+            fuzz_roughness: 0.8,
+            ..partial
+        });
+        let lobe = delta_events(&mirror, 0.0);
+        assert_eq!(lobe.len(), 1);
+        assert_eq!(lobe[0].lobe, LobeKind::Metallic);
+        assert_eq!(bits(lobe[0].weight), [1, 1, 0]);
+        let sample = mirror.sample(Vec3::Z, 0.6, [0.5; 2]).unwrap();
+        assert!(sample.is_delta && sample.pdf > 0.0);
+        assert_eq!(bits(sample.value), bits(lobe[0].weight));
+        let continuous = mirror.eval_lobes(Vec3::Z, Vec3::Z).lobes.unwrap();
+        assert_eq!(bits(continuous.diffuse), [1, 1, 0]);
+        if fuzz_weight > 0.0 {
+            assert_eq!(bits(continuous.fuzz), [1, 1, 0]);
+            assert!(mirror.pdf(Vec3::Z, Vec3::Z) > 0.0);
+        }
+    }
+
+    let coat = material(OpenPbrParams {
+        specular_weight: 0.0,
+        transmission_weight: 0.0,
+        coat_weight: tiny,
+        ..partial
+    });
+    let events = delta_events(&coat, 0.0);
+    assert_eq!(events.len(), 1);
+    assert_eq!(bits(events[0].weight), [1; 3]);
+    let sample = coat.sample(Vec3::Z, outer_last, [0.0; 2]).unwrap();
+    assert_eq!(sample.lobe, LobeKind::Coat);
+    assert!(sample.is_delta && sample.pdf > 0.0);
+    assert_eq!(bits(sample.value), [1; 3]);
+
+    let blocked = material(OpenPbrParams {
+        coat_weight: 1.0,
+        ..partial
+    });
+    assert!(
+        delta_events(&blocked, 0.0)
+            .iter()
+            .all(|event| event.lobe == LobeKind::Coat)
+    );
+    let tir = material(OpenPbrParams {
+        coat_ior: 0.7,
+        coat_color: [1.0; 3],
+        coat_weight: 1.0,
+        ..partial
+    });
+    assert!(
+        delta_events(&tir, 1.3)
+            .iter()
+            .all(|event| event.lobe == LobeKind::Coat)
+    );
+}
+
+#[test]
+fn coat_diagnostics_resolve_sharp_anisotropic_peak() {
+    let theta = 0.625;
+    let bsdf = material(OpenPbrParams {
+        coat_weight: 1.0,
+        coat_roughness: 0.03,
+        coat_roughness_anisotropy: 0.87,
+        ..diffuse(0.5)
+    });
+    let slice = adaptive_lobe_cross_section(&bsdf, theta, 37).unwrap();
+    assert!(slice.samples.iter().any(|sample| {
+        (sample.angle + theta).abs() < 1e-5
+            && sample.breakdown.lobes.unwrap().coat.luminance() > 100.0
+    }));
+    assert!(delta_events(&bsdf, theta).is_empty());
+}
+
+#[test]
+fn inactive_layers_preserve_substrate_queries_bit_for_bit() {
+    let base = params(0.21, 0.9, 0.5);
+    let a = material(base.clone());
+    let b = material(OpenPbrParams {
+        coat_ior: 0.25,
+        coat_color: [0.0, 0.2, 1.0],
+        coat_roughness: 1.0,
+        coat_roughness_anisotropy: 1.0,
+        fuzz_roughness: 0.0,
+        fuzz_color: [0.1, 0.3, 0.7],
+        ..base
+    });
+    for i in 0..4096 {
+        let mut rng = SobolSampler::new([0, 0], i, SEED);
+        let wo = sphere(rng.next_2d());
+        let wi = sphere(rng.next_2d());
+        let (u, v) = (rng.next_1d(), rng.next_2d());
+        assert_eq!(
+            a.eval(wo, wi).to_array().map(f32::to_bits),
+            b.eval(wo, wi).to_array().map(f32::to_bits)
+        );
+        assert_eq!(a.pdf(wo, wi).to_bits(), b.pdf(wo, wi).to_bits());
+        assert_eq!(a.sample(wo, u, v), b.sample(wo, u, v));
+    }
+}
+
+#[test]
+#[ignore = "run alone in release mode to measure the layered compilation budget"]
+fn layered_compilation_budget() {
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
+
+    let mut slow = Vec::new();
+    let critical_mix = OpenPbrParams {
+        base_diffuse_roughness: 1.0,
+        transmission_weight: 0.5,
+        specular_ior: 4.01,
+        ..params(0.8, 1.0, 0.5)
+    };
+    let transition = [
+        0.2, 0.2499, 0.25, 0.35, 0.5, 0.7, 0.9, 0.98, 0.99, 0.996, 0.9995, 0.9999, 1.6, 4.01,
+    ]
+    .into_iter()
+    .map(|ior| (ior, 4.01))
+    .chain([(0.5, 1.0), (0.5, 1.6), (0.2, 0.24), (0.2, 4.1)]);
+    let critical_cases = transition.map(|(coat_ior, specular_ior)| {
+        (
+            format!("coat IOR {coat_ior}, base IOR {specular_ior}"),
+            OpenPbrParams {
+                coat_ior,
+                specular_ior,
+                ..critical_mix
+            },
+            0.8,
+            1.0,
+        )
+    });
+    let effective_cases = [
+        (0.25, 4.0, 1.01, 0.5),
+        (0.5, 4.0, 1.01, 0.5),
+        (0.5, 0.25, 1.01, 0.5),
+        (0.9, 4.0, 1.01, 0.5),
+        (0.5, 4.01, 0.98, 0.5),
+        (0.5, 0.25, 1.01, 0.0),
+    ]
+    .map(|(coat_ior, specular_ior, specular_weight, transmission_weight)| {
+        (
+            format!(
+                "coat IOR {coat_ior}, base IOR {specular_ior}, specular weight {specular_weight}, transmission {transmission_weight}"
+            ),
+            OpenPbrParams {
+                coat_ior,
+                specular_ior,
+                specular_weight,
+                transmission_weight,
+                ..critical_mix
+            },
+            0.8,
+            1.0,
+        )
+    });
+    let near_matched_cases =
+        [(0.999975, 0.025, 0.8), (0.99995, 0.014, 0.2)].map(|(coat_ior, roughness, anisotropy)| {
+            (
+                format!("sharp coat IOR {coat_ior}, base IOR 4.01"),
+                OpenPbrParams {
+                    coat_ior,
+                    ..critical_mix
+                },
+                roughness,
+                anisotropy,
+            )
+        });
+    let sharp_boundary_cases = [
+        (0.9999, 0.02),
+        (0.9995, 0.03),
+        (0.996, 0.05),
+        (0.99, 0.06),
+        (0.98, 0.07),
+        (0.9, 0.07),
+        (0.5, 0.07),
+        (0.25, 0.07),
+    ]
+    .map(|(coat_ior, roughness)| {
+        (
+            format!("sharp coat IOR {coat_ior}, base IOR 4.01"),
+            OpenPbrParams {
+                coat_ior,
+                ..critical_mix
+            },
+            roughness,
+            0.2,
+        )
+    });
+    let critical_cases = critical_cases
+        .chain(effective_cases)
+        .chain(near_matched_cases)
+        .chain(sharp_boundary_cases);
+    const ROUNDS: usize = 21;
+    let cases = critical_cases.chain(
+        [
+            ("isotropic mixed", params(0.4, 0.0, 0.5), 0.5, 0.0),
+            ("anisotropic mixed", params(0.58, 0.85, 0.5), 0.48, 0.87),
+            (
+                "sharp anisotropic coat",
+                params(0.65, 0.92, 0.2),
+                0.012,
+                1.0,
+            ),
+            (
+                "broad anisotropic coat",
+                params(0.013, 1.0, 0.5),
+                0.73,
+                0.98,
+            ),
+            (
+                "anisotropic glass",
+                OpenPbrParams {
+                    transmission_weight: 1.0,
+                    ..params(0.14, 0.9, 0.0)
+                },
+                0.44,
+                0.92,
+            ),
+        ]
+        .map(|(name, base, roughness, anisotropy)| (name.to_string(), base, roughness, anisotropy)),
+    );
+    let mut cases: Vec<_> = cases
+        .map(|(name, base, coat_r, coat_a)| {
+            let params = OpenPbrParams {
+                coat_weight: 0.7,
+                coat_roughness: coat_r,
+                coat_roughness_anisotropy: coat_a,
+                fuzz_weight: 0.6,
+                ..base
+            };
+            black_box(OpenPbrBsdf::new(&params).unwrap());
+            (name, params, [Duration::ZERO; ROUNDS])
+        })
+        .collect();
+    // Spread each material's measurements across the run so a short burst of
+    // host contention cannot dominate its median.
+    for round in 0..ROUNDS {
+        for (_, params, elapsed) in &mut cases {
+            let start = Instant::now();
+            black_box(OpenPbrBsdf::new(black_box(&*params)).unwrap());
+            elapsed[round] = start.elapsed();
+        }
+    }
+    for (name, _, mut elapsed) in cases {
+        elapsed.sort_unstable();
+        let median = elapsed[ROUNDS / 2];
+        println!(
+            "{name}: min {:?}, median {median:?}, max {:?}",
+            elapsed[0],
+            elapsed[ROUNDS - 1]
+        );
+        if median >= Duration::from_millis(30) {
+            slow.push((name, median));
+        }
+    }
+    assert!(slow.is_empty(), "{slow:?}");
 }
