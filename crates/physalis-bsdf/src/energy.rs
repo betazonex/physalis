@@ -339,7 +339,7 @@ impl DirectionalAlbedo {
                 // Expose both halves of the first split to the queue. Large
                 // critical-cone subtrees can then run on separate lanes.
                 let splits = build_rows(base.len() - 1, workers, |i| {
-                    elevation_midpoint(&evaluate, &base[i], &base[i + 1], eta, depth).map(&row)
+                    elevation_midpoint(&evaluate, &base[i], &base[i + 1], eta, depth).map(row)
                 });
                 let mut knots = Vec::new();
                 let mut active = Vec::new();
