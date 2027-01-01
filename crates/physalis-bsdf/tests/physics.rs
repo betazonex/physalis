@@ -3451,3 +3451,274 @@ fn thin_film_anisotropic_glass_loss_sampling_variance_regression() {
     }
     assert!(metal_report.conserves_energy(0.01), "{metal_report:?}");
 }
+
+#[test]
+fn fuzz_rough_metallic_white_furnace_and_reciprocity() {
+    let a = Vec3::new(0.98, 0.0, 0.199).normalize();
+    let b = Vec3::Z;
+    for anisotropy in [0.0, 0.85] {
+        for weight in [0.0, 0.5, 1.0] {
+            let bsdf = material(OpenPbrParams {
+                base_color: [1.0; 3],
+                base_metalness: 1.0,
+                specular_roughness: 1.0,
+                specular_roughness_anisotropy: anisotropy,
+                fuzz_weight: 1.0,
+                fuzz_roughness: 1.0,
+                thin_film_weight: weight,
+                thin_film_ior: 1.35,
+                thin_film_thickness: 0.38,
+                ..OpenPbrParams::default()
+            });
+            let spp = if anisotropy == 0.0 { 131_072 } else { 65_536 };
+            let report = white_furnace(&bsdf, &[0.0, 0.65, 1.3], spp, SEED).unwrap();
+            let ab = bsdf.eval(a, b);
+            let ba = bsdf.eval(b, a);
+            let mut recip_err = (ab - ba)
+                .to_array()
+                .into_iter()
+                .map(f32::abs)
+                .fold(0.0_f32, f32::max);
+            let mut pdf_err = 0.0_f32;
+            for i in 0..2048 {
+                let mut rng = SobolSampler::new([0, 0], i, SEED);
+                let wo = sphere(rng.next_2d());
+                let wi = sphere(rng.next_2d());
+                let f1 = bsdf.eval(wo, wi);
+                let f2 = bsdf.eval(wi, wo);
+                for (x, y) in f1.to_array().into_iter().zip(f2.to_array()) {
+                    recip_err = recip_err.max((x - y).abs() / x.max(y).max(1.0));
+                }
+                if let Some(s) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                    && !s.is_delta
+                {
+                    let pdf = bsdf.pdf(wo, s.wi);
+                    pdf_err = pdf_err.max((s.pdf - pdf).abs() / s.pdf.max(pdf));
+                    assert_eq!(s.value, bsdf.eval(wo, s.wi));
+                }
+            }
+            println!(
+                "Fuzz rough metal a={anisotropy} w={weight}: normal {:?} (SE {:.5}), albedos {:?}, excess {:.6}, recip_err {:.2e}, pdf_err {:.2e}",
+                report.samples[0].directional_albedo.to_array(),
+                report.samples[0].standard_error.to_array()[0],
+                albedos(&report),
+                report.max_excess,
+                recip_err,
+                pdf_err
+            );
+            assert!(report.conserves_energy(0.01), "{report:?}");
+            for channel in report.samples[0].directional_albedo.to_array() {
+                assert!(
+                    (0.99..=1.01).contains(&channel),
+                    "fuzz metal normal a={anisotropy} w={weight}: {:?}",
+                    report.samples[0]
+                );
+            }
+            for sample in &report.samples {
+                for channel in sample.directional_albedo.to_array() {
+                    assert!(
+                        (0.985..=1.01).contains(&channel),
+                        "fuzz metal a={anisotropy} w={weight}: {sample:?}"
+                    );
+                }
+            }
+            assert!(recip_err < 1e-6, "recip_err={recip_err}");
+            assert!(pdf_err < 1e-6, "pdf_err={pdf_err}");
+        }
+    }
+}
+
+#[test]
+fn thin_film_transmission_weight_is_continuous() {
+    let angles = [0.0, 100.0_f32.to_radians()];
+    // Exact repro: black transmission_color, base_weight = 0, roughness = 1, thin_film_weight = 1.
+    let black_base = OpenPbrParams {
+        base_weight: 0.0,
+        specular_roughness: 1.0,
+        specular_ior: 1.5,
+        thin_film_weight: 1.0,
+        thin_film_ior: 1.35,
+        thin_film_thickness: 0.38,
+        transmission_color: [0.0; 3],
+        ..OpenPbrParams::default()
+    };
+    let mut black_results = Vec::new();
+    for tw in [0.0, 1e-6, 0.5, 1.0] {
+        let bsdf = material(OpenPbrParams {
+            transmission_weight: tw,
+            ..black_base.clone()
+        });
+        let report = white_furnace(&bsdf, &angles, 65_536, SEED).unwrap();
+        let a0 = report.samples[0].directional_albedo.to_array()[0];
+        let a100 = report.samples[1].directional_albedo.to_array()[0];
+        println!(
+            "Black trans film tw={tw}: 0deg={a0:.6}, 100deg={a100:.6}, excess {:.6}",
+            report.max_excess
+        );
+        assert!(report.conserves_energy(0.01), "{report:?}");
+        black_results.push((a0, a100));
+    }
+    for &(a0, a100) in &black_results[1..] {
+        assert!((a0 - black_results[0].0).abs() < 1e-5, "{black_results:?}");
+        assert!(
+            (a100 - black_results[0].1).abs() < 1e-5,
+            "{black_results:?}"
+        );
+    }
+
+    // White transmission + white base across transmission_weight = 0, 1e-6, 0.5, 1.0.
+    let white_base = OpenPbrParams {
+        base_color: [1.0; 3],
+        base_weight: 1.0,
+        specular_roughness: 1.0,
+        specular_ior: 1.5,
+        thin_film_weight: 1.0,
+        thin_film_ior: 1.35,
+        thin_film_thickness: 0.38,
+        transmission_color: [1.0; 3],
+        ..OpenPbrParams::default()
+    };
+    for tw in [0.0, 1e-6, 0.5, 1.0] {
+        let bsdf = material(OpenPbrParams {
+            transmission_weight: tw,
+            ..white_base.clone()
+        });
+        let report = white_furnace(&bsdf, &angles, 65_536, SEED).unwrap();
+        let mut max_pdf_err = 0.0_f32;
+        let mut max_recip_err = 0.0_f32;
+        for i in 0..2048 {
+            let mut rng = SobolSampler::new([0, 0], i, SEED);
+            let wo = sphere(rng.next_2d());
+            let wi = sphere(rng.next_2d());
+            let fwd = bsdf.eval_with_mode(wo, wi, TransportMode::Radiance);
+            let rev = bsdf.eval_with_mode(wi, wo, TransportMode::Importance);
+            for (x, y) in fwd.to_array().into_iter().zip(rev.to_array()) {
+                max_recip_err = max_recip_err.max((x - y).abs() / x.max(y).max(1.0));
+            }
+            if let Some(s) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                && !s.is_delta
+            {
+                let pdf = bsdf.pdf(wo, s.wi);
+                max_pdf_err = max_pdf_err.max((s.pdf - pdf).abs() / s.pdf.max(pdf));
+                assert_eq!(s.value, bsdf.eval(wo, s.wi));
+            }
+        }
+        println!(
+            "White trans film tw={tw}: albedos {:?}, excess {:.6}, pdf_err {:.2e}, adjoint_err {:.2e}",
+            albedos(&report),
+            report.max_excess,
+            max_pdf_err,
+            max_recip_err
+        );
+        assert!(report.conserves_energy(0.01), "{report:?}");
+        assert!(max_pdf_err < 1e-6);
+        assert!(max_recip_err < 2e-4);
+    }
+}
+
+#[test]
+fn thin_film_near_matched_anisotropic_glass_variance_regression() {
+    let bsdf = material(OpenPbrParams {
+        base_weight: 0.0,
+        transmission_weight: 1.0,
+        specular_ior: 1.01,
+        specular_roughness: 0.1,
+        specular_roughness_anisotropy: 0.99,
+        thin_film_weight: 1.0,
+        thin_film_ior: 1.35,
+        thin_film_thickness: 0.38,
+        ..OpenPbrParams::default()
+    });
+    let angle_80 = 80.0_f32.to_radians();
+    let report = white_furnace(&bsdf, &[angle_80], 8192, FURNACE_SEED).unwrap();
+    let sample = &report.samples[0];
+    let rgb = sample.directional_albedo.to_array();
+    let se = sample.standard_error.to_array();
+
+    let mut max_pdf_err = 0.0_f32;
+    let mut max_recip_err = 0.0_f32;
+    for i in 0..4096 {
+        let mut rng = SobolSampler::new([0, 0], i, SEED);
+        let wo = sphere(rng.next_2d());
+        let wi = sphere(rng.next_2d());
+        let fwd = bsdf.eval_with_mode(wo, wi, TransportMode::Radiance);
+        let rev = bsdf.eval_with_mode(wi, wo, TransportMode::Importance);
+        for (x, y) in fwd.to_array().into_iter().zip(rev.to_array()) {
+            max_recip_err = max_recip_err.max((x - y).abs() / x.max(y).max(1.0));
+        }
+        if let Some(s) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+            && !s.is_delta
+        {
+            let pdf = bsdf.pdf(wo, s.wi);
+            max_pdf_err = max_pdf_err.max((s.pdf - pdf).abs() / s.pdf.max(pdf));
+            assert_eq!(s.value, bsdf.eval(wo, s.wi));
+        }
+    }
+    println!(
+        "Near-matched film glass ior=1.01 film=1.35 r=0.1 a=0.99 80deg (8192 spp): RGB {rgb:?}, SE {se:?}, excess {:.6}, pdf_err {max_pdf_err:.2e}, adjoint_err {max_recip_err:.2e}",
+        report.max_excess
+    );
+    assert!(report.conserves_energy(0.01), "{report:?}");
+    for (&mean, &err) in rgb.iter().zip(&se) {
+        assert!((0.97..=1.01).contains(&mean), "{sample:?}");
+        assert!(err < 0.015, "high SE {err}: {sample:?}");
+    }
+    assert!(max_pdf_err < 1e-6);
+    assert!(max_recip_err < 2e-4);
+}
+
+#[test]
+fn thin_walled_rough_transmission_restores_multiscatter_energy() {
+    let angle_60 = 60.0_f32.to_radians();
+    for weight in [0.0, 0.5, 1.0] {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: true,
+            base_color: [1.0; 3],
+            base_weight: 0.0,
+            transmission_weight: 1.0,
+            specular_ior: 1.5,
+            specular_roughness: 1.0,
+            thin_film_weight: weight,
+            thin_film_ior: 1.35,
+            thin_film_thickness: 0.38,
+            ..OpenPbrParams::default()
+        });
+        let report =
+            white_furnace(&bsdf, &[0.0, angle_60, PI - angle_60, PI], 65_536, SEED).unwrap();
+        let at_60 = report.samples[1].directional_albedo.to_array();
+        let mut max_pdf_err = 0.0_f32;
+        let mut max_recip_err = 0.0_f32;
+        for i in 0..2048 {
+            let mut rng = SobolSampler::new([0, 0], i, SEED);
+            let wo = sphere(rng.next_2d());
+            let wi = sphere(rng.next_2d());
+            let fwd = bsdf.eval(wo, wi);
+            let rev = bsdf.eval(wi, wo);
+            for (x, y) in fwd.to_array().into_iter().zip(rev.to_array()) {
+                max_recip_err = max_recip_err.max((x - y).abs() / x.max(y).max(1.0));
+            }
+            if let Some(s) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                && !s.is_delta
+            {
+                let pdf = bsdf.pdf(wo, s.wi);
+                max_pdf_err = max_pdf_err.max((s.pdf - pdf).abs() / s.pdf.max(pdf));
+                assert_eq!(s.value, bsdf.eval(wo, s.wi));
+            }
+        }
+        println!(
+            "Thin-walled rough trans w={weight}: 60deg {at_60:?}, albedos {:?}, excess {:.6}, pdf_err {max_pdf_err:.2e}, recip_err {max_recip_err:.2e}",
+            albedos(&report),
+            report.max_excess
+        );
+        assert!(report.conserves_energy(0.01), "{report:?}");
+        for channel in at_60 {
+            assert!(
+                (0.97..=1.01).contains(&channel),
+                "thin-walled 60deg w={weight}: {:?}",
+                report.samples[1]
+            );
+        }
+        assert!(max_pdf_err < 1e-6);
+        assert!(max_recip_err < 1e-6);
+    }
+}

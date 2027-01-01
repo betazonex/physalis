@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use physalis_math::{Rgb, Vec3};
 
 use crate::energy::visible_disks;
+use crate::layers::Fuzz;
 use crate::microfacet::{Ggx, Interface, cosine_sample};
 
 const CENTERS: [f64; 4] = [1.6810e6, 1.7953e6, 2.2084e6, 2.2399e6];
@@ -255,6 +256,8 @@ pub(crate) struct DirectionalTable {
     row_loss: Vec<f32>,
     row_cdfs: Vec<f64>,
     cosine_cdf: Vec<f64>,
+    fuzz_deficit: Vec<Rgb>,
+    pub mean_fuzz_deficit: Rgb,
 }
 
 impl DirectionalTable {
@@ -262,6 +265,8 @@ impl DirectionalTable {
         ggx: Ggx,
         mut critical: Vec<f64>,
         eta: Option<f64>,
+        fuzz: Option<&Fuzz>,
+        multiscatter: bool,
         fresnel: impl Fn(f64) -> Rgb,
     ) -> Self {
         // The angle lookup amortizes the Airy Fourier transform across all VNDF rows.
@@ -342,6 +347,11 @@ impl DirectionalTable {
         cosines.sort_unstable_by(f32::total_cmp);
         cosines.dedup();
         let mut nodes = Vec::with_capacity(cosines.len() * columns);
+        let mut fuzz_single = if fuzz.is_some() {
+            Vec::with_capacity(cosines.len() * columns)
+        } else {
+            Vec::new()
+        };
         let axes: Vec<_> = azimuths.iter().map(|phi| phi.sin_cos()).collect();
         // Spend the integration budget on angular resolution as the lobe
         // narrows. Use a nested Sobol prefix for each quadrature size.
@@ -356,14 +366,22 @@ impl DirectionalTable {
         } else {
             SAMPLES
         };
+        let survival_lut = fuzz.map(|f| {
+            std::array::from_fn::<f32, 257, _>(|i| {
+                let t = i as f32 / 256.0;
+                1.0 - f.energy(t * t)
+            })
+        });
         let disks = &visible_disks()[..disk_count];
         for &mu in &cosines {
             let radius = (1.0 - mu * mu).sqrt();
+            let s_o = fuzz.map_or(1.0, |f| 1.0 - f.energy(mu));
             for &(sin, cos) in &axes {
                 let wo = Vec3::new(radius * cos, radius * sin, mu);
                 let sampler = ggx.visible_sampler(wo);
                 let masking = ggx.outgoing_masking(wo);
                 let mut row = Directional::default();
+                let mut row_fuzz = Rgb::ZERO;
                 for disk in disks {
                     let half = sampler.sample_disk(disk);
                     let dot = wo.dot(half);
@@ -386,6 +404,16 @@ impl DirectionalTable {
                     let g = if wi.z > 0.0 { masking.ratio(wi) } else { 0.0 };
                     row.single += f * g;
                     row.loss += f * (1.0 - g);
+                    if let Some(lut) = &survival_lut
+                        && g > 0.0
+                    {
+                        let x = wi.z.min(1.0).sqrt() * 256.0;
+                        let idx = (x as usize).min(255);
+                        let s_i = lut[idx] + (lut[idx + 1] - lut[idx]) * (x - idx as f32);
+                        if s_i < s_o {
+                            row_fuzz += f * (g * (s_o - s_i));
+                        }
+                    }
                     if let Some(eta) = eta {
                         let interface = Interface::new(f64::from(cosine), eta);
                         if interface.transmitted_cosine > 0.0 {
@@ -402,61 +430,206 @@ impl DirectionalTable {
                 row.single /= disk_count as f32;
                 row.loss /= disk_count as f32;
                 nodes.push(row);
+                if fuzz.is_some() {
+                    fuzz_single.push(row_fuzz / disk_count as f32);
+                }
             }
         }
+        let mut table = Self {
+            cosines,
+            nodes,
+            azimuths,
+            mean_loss: Rgb::ZERO,
+            row_loss: Vec::new(),
+            row_cdfs: Vec::new(),
+            cosine_cdf: Vec::new(),
+            fuzz_deficit: Vec::new(),
+            mean_fuzz_deficit: Rgb::ZERO,
+        };
+        table.rebuild_loss_tables();
+        if let Some(fuzz) = fuzz {
+            table.build_fuzz_deficit(fuzz, multiscatter, &fuzz_single);
+        }
+        table
+    }
+
+    fn rebuild_loss_tables(&mut self) {
+        let columns = self.azimuths.len();
+        let quadrant = FRAC_PI_2;
         let mut mean_loss = Rgb::ZERO;
-        for (i, pair) in cosines.windows(2).enumerate() {
+        for (i, pair) in self.cosines.windows(2).enumerate() {
             let [a, b] = [pair[0], pair[1]];
             for j in 0..columns {
                 let azimuth_weight = if columns == 1 {
                     1.0
                 } else {
-                    (azimuths[(j + 1).min(columns - 1)] - azimuths[j.saturating_sub(1)])
+                    (self.azimuths[(j + 1).min(columns - 1)] - self.azimuths[j.saturating_sub(1)])
                         / (2.0 * quadrant)
                 };
-                mean_loss += (nodes[i * columns + j].loss * (2.0 * a + b)
-                    + nodes[(i + 1) * columns + j].loss * (a + 2.0 * b))
+                mean_loss += (self.nodes[i * columns + j].loss * (2.0 * a + b)
+                    + self.nodes[(i + 1) * columns + j].loss * (a + 2.0 * b))
                     * ((b - a) * azimuth_weight / 3.0);
             }
         }
-        let mut row_loss = Vec::with_capacity(cosines.len());
+        let mut row_loss = Vec::with_capacity(self.cosines.len());
         let mut row_cdfs = if columns > 1 {
-            Vec::with_capacity(cosines.len() * columns)
+            Vec::with_capacity(self.cosines.len() * columns)
         } else {
             Vec::new()
         };
-        for i in 0..cosines.len() {
+        for i in 0..self.cosines.len() {
             if columns == 1 {
-                row_loss.push(scalar_loss(nodes[i].loss));
+                row_loss.push(scalar_loss(self.nodes[i].loss));
             } else {
                 let offset = i * columns;
                 let mut sum = 0.0_f64;
                 row_cdfs.push(0.0);
                 for j in 0..columns - 1 {
-                    let a = scalar_loss(nodes[offset + j].loss);
-                    let b = scalar_loss(nodes[offset + j + 1].loss);
-                    sum += 0.5 * f64::from(azimuths[j + 1] - azimuths[j]) * f64::from(a + b);
+                    let a = scalar_loss(self.nodes[offset + j].loss);
+                    let b = scalar_loss(self.nodes[offset + j + 1].loss);
+                    sum +=
+                        0.5 * f64::from(self.azimuths[j + 1] - self.azimuths[j]) * f64::from(a + b);
                     row_cdfs.push(sum);
                 }
                 row_loss.push((sum / f64::from(quadrant)) as f32);
             }
         }
-        let mut cosine_cdf = Vec::with_capacity(cosines.len());
+        let mut cosine_cdf = Vec::with_capacity(self.cosines.len());
         let mut total = 0.0_f64;
         cosine_cdf.push(0.0);
-        for (i, pair) in cosines.windows(2).enumerate() {
+        for (i, pair) in self.cosines.windows(2).enumerate() {
             total += integrated_segment(pair[0], row_loss[i], pair[1], row_loss[i + 1]);
             cosine_cdf.push(total);
         }
-        Self {
-            cosines,
-            nodes,
-            azimuths,
-            mean_loss,
-            row_loss,
-            row_cdfs,
-            cosine_cdf,
+        self.mean_loss = mean_loss;
+        self.row_loss = row_loss;
+        self.row_cdfs = row_cdfs;
+        self.cosine_cdf = cosine_cdf;
+    }
+
+    fn build_fuzz_deficit(&mut self, fuzz: &Fuzz, multiscatter: bool, fuzz_single: &[Rgb]) {
+        let columns = self.azimuths.len();
+        let quadrant = FRAC_PI_2;
+        let survivals: Vec<f32> = self
+            .cosines
+            .iter()
+            .map(|&mu| 1.0 - fuzz.energy(mu))
+            .collect();
+        let row_mean_loss: Vec<Rgb> = (0..self.cosines.len())
+            .map(|i| {
+                let offset = i * columns;
+                if columns == 1 {
+                    return self.nodes[offset].loss;
+                }
+                let mut sum = Rgb::ZERO;
+                for j in 0..columns - 1 {
+                    let width = (self.azimuths[j + 1] - self.azimuths[j]) / (2.0 * quadrant);
+                    sum += (self.nodes[offset + j].loss + self.nodes[offset + j + 1].loss) * width;
+                }
+                sum
+            })
+            .collect();
+        let mean_loss = self.mean_loss.to_array();
+        let mut fuzz_deficit = Vec::with_capacity(self.nodes.len());
+        for (i, &s_o) in survivals.iter().enumerate() {
+            let ms_factor = if multiscatter {
+                let mut integral = [0.0_f64; 3];
+                for (k, pair) in self.cosines.windows(2).enumerate() {
+                    let [a, b] = [pair[0], pair[1]];
+                    let dl = (s_o - s_o.min(survivals[k])).max(0.0);
+                    let dr = (s_o - s_o.min(survivals[k + 1])).max(0.0);
+                    let left = row_mean_loss[k].to_array();
+                    let right = row_mean_loss[k + 1].to_array();
+                    for c in 0..3 {
+                        integral[c] += integrated_segment(a, dl * left[c], b, dr * right[c]);
+                    }
+                }
+                Rgb::from_array(std::array::from_fn(|c| {
+                    if mean_loss[c] > 0.0 {
+                        (integral[c] / f64::from(mean_loss[c])).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    }
+                }))
+            } else {
+                Rgb::ZERO
+            };
+            let offset = i * columns;
+            for j in 0..columns {
+                let single = fuzz_single[offset + j];
+                let multiple = self.nodes[offset + j].loss * ms_factor;
+                fuzz_deficit.push((single + multiple).clamped_non_negative());
+            }
         }
+        let mut mean_fuzz_deficit = Rgb::ZERO;
+        for (i, pair) in self.cosines.windows(2).enumerate() {
+            let [a, b] = [pair[0], pair[1]];
+            for j in 0..columns {
+                let azimuth_weight = if columns == 1 {
+                    1.0
+                } else {
+                    (self.azimuths[(j + 1).min(columns - 1)] - self.azimuths[j.saturating_sub(1)])
+                        / (2.0 * quadrant)
+                };
+                mean_fuzz_deficit += (fuzz_deficit[i * columns + j] * (2.0 * a + b)
+                    + fuzz_deficit[(i + 1) * columns + j] * (a + 2.0 * b))
+                    * ((b - a) * azimuth_weight / 3.0);
+            }
+        }
+        self.fuzz_deficit = fuzz_deficit;
+        self.mean_fuzz_deficit = mean_fuzz_deficit;
+    }
+
+    pub fn fuzz_deficit_at(&self, w: Vec3) -> Rgb {
+        if self.fuzz_deficit.is_empty() {
+            return Rgb::ZERO;
+        }
+        let mu = w.z.abs();
+        let upper = self
+            .cosines
+            .partition_point(|&x| x < mu)
+            .clamp(1, self.cosines.len() - 1);
+        let lower = upper - 1;
+        let t = ((mu - self.cosines[lower]) / (self.cosines[upper] - self.cosines[lower]))
+            .clamp(0.0, 1.0);
+        let columns = self.azimuths.len();
+        if columns == 1 {
+            return self.fuzz_deficit[lower]
+                + (self.fuzz_deficit[upper] - self.fuzz_deficit[lower]) * t;
+        }
+        let phi = w.y.abs().atan2(w.x.abs());
+        let j = self
+            .azimuths
+            .partition_point(|&x| x < phi)
+            .clamp(1, columns - 1)
+            - 1;
+        let fraction =
+            ((phi - self.azimuths[j]) / (self.azimuths[j + 1] - self.azimuths[j])).clamp(0.0, 1.0);
+        let row = |i: usize| {
+            let offset = i * columns + j;
+            self.fuzz_deficit[offset]
+                + (self.fuzz_deficit[offset + 1] - self.fuzz_deficit[offset]) * fraction
+        };
+        let a = row(lower);
+        let b = row(upper);
+        a + (b - a) * t
+    }
+
+    /// Caps each node's stored loss by an external direction-dependent budget
+    /// and rebuilds the loss mean and importance-sampling CDFs.
+    pub fn cap_loss(&mut self, scale: f32, budget: impl Fn(Vec3, Rgb) -> Rgb) {
+        let columns = self.azimuths.len();
+        for (i, &mu) in self.cosines.iter().enumerate() {
+            let radius = (1.0 - mu * mu).sqrt();
+            for (j, &phi) in self.azimuths.iter().enumerate() {
+                let (sin, cos) = phi.sin_cos();
+                let w = Vec3::new(radius * cos, radius * sin, mu);
+                let node = &mut self.nodes[i * columns + j];
+                let limit = budget(w, node.single);
+                node.loss = minimum(node.loss * scale, limit).clamped_non_negative();
+            }
+        }
+        self.rebuild_loss_tables();
     }
 
     pub fn cosines(&self) -> &[f32] {
