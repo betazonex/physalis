@@ -3904,7 +3904,7 @@ fn thin_film_matched_delta_80deg_furnace_and_reciprocity() {
             }
         }
         println!(
-            "Major 1 matched delta 80deg sheet={sheet}: 80deg={a80:?} (SE {se80:?}), 100deg={a100:?}, excess={:.6}, delta_recip={delta_recip:.8}, pdf_err={max_pdf_err:.8}",
+            "Matched delta film 80deg sheet={sheet}: 80deg={a80:?} (SE {se80:?}), 100deg={a100:?}, excess={:.6}, delta_recip={delta_recip:.8}, pdf_err={max_pdf_err:.8}",
             report.max_excess
         );
         assert!(report.conserves_energy(0.01), "{report:?}");
@@ -3944,7 +3944,7 @@ fn thin_sheet_near_matched_anisotropic_residual_variance() {
         }
     }
     println!(
-        "Major 2 near-matched aniso 80deg: mean={mean:?}, SE={se:?}, excess={:.6}, pdf_err={max_pdf_err:.8}",
+        "Near-matched anisotropic thin sheet 80deg: mean={mean:?}, SE={se:?}, excess={:.6}, pdf_err={max_pdf_err:.8}",
         report.max_excess
     );
     assert!(report.conserves_energy(0.01), "{report:?}");
@@ -4008,7 +4008,7 @@ fn thin_sheet_partial_transmission_weight_budgets_opaque_and_sheet_separately() 
                 }
             }
             println!(
-                "Major 3 partial tw=0.5 r={roughness} film={thin_film_weight}: albedos={albedos:?}, excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+                "Partial thin-sheet tw=0.5 r={roughness} film={thin_film_weight}: albedos={albedos:?}, excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
                 report.max_excess
             );
             assert!(report.conserves_energy(0.01), "{report:?}");
@@ -4054,7 +4054,7 @@ fn coated_bare_and_partial_film_transmission_weight_is_continuous() {
                 let a0 = report.samples[0].directional_albedo.to_array()[0];
                 let a100 = report.samples[1].directional_albedo.to_array()[0];
                 println!(
-                    "Major 4 coated continuity r={roughness} film={thin_film_weight} tw={tw}: 0deg={a0:.6}, 100deg={a100:.6}, excess={:.6}",
+                    "Coated transmission continuity r={roughness} film={thin_film_weight} tw={tw}: 0deg={a0:.6}, 100deg={a100:.6}, excess={:.6}",
                     report.max_excess
                 );
                 assert!(report.conserves_energy(0.01), "{report:?}");
@@ -4106,7 +4106,7 @@ fn coated_thin_sheet_cavity_interreflections_smooth_and_rough() {
         .map(|s| s.directional_albedo.to_array())
         .collect();
     println!(
-        "Major 5 smooth coated full-film sheet: albedos={smooth_albedos:?}, excess={:.6}",
+        "Smooth coated full-film thin sheet: albedos={smooth_albedos:?}, excess={:.6}",
         smooth_report.max_excess
     );
     assert!(smooth_report.conserves_energy(0.01), "{smooth_report:?}");
@@ -4175,7 +4175,7 @@ fn coated_thin_sheet_cavity_interreflections_smooth_and_rough() {
             }
         }
         println!(
-            "Major 5 {label}: albedos={albedos:?}, excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+            "Rough coated thin sheet {label}: albedos={albedos:?}, excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
             report.max_excess
         );
         assert!(report.conserves_energy(0.01), "{label}: {report:?}");
@@ -4208,7 +4208,7 @@ fn thin_sheet_subnormal_subsurface_color_preserves_support() {
     let pdf_refl = bsdf.pdf(wo, wi_refl);
     let pdf_trans = bsdf.pdf(wo, wi_trans);
     println!(
-        "Minor subnormal subsurface: refl={refl:?} (pdf={pdf_refl:.6}), trans={trans:?} (pdf={pdf_trans:.6})"
+        "Subnormal thin-sheet subsurface: refl={refl:?} (pdf={pdf_refl:.6}), trans={trans:?} (pdf={pdf_trans:.6})"
     );
     for c in 0..3 {
         assert!(refl[c] > 0.0, "refl={refl:?}");
@@ -4216,4 +4216,270 @@ fn thin_sheet_subnormal_subsurface_color_preserves_support() {
     }
     assert!(pdf_refl > 0.0);
     assert!(pdf_trans > 0.0);
+}
+
+#[test]
+fn coated_thin_sheet_tir_prevents_cavity_leak() {
+    let angles = [
+        0.0,
+        55.0_f32.to_radians(),
+        60.0_f32.to_radians(),
+        120.0_f32.to_radians(),
+    ];
+    let bsdf = material(OpenPbrParams {
+        geometry_thin_walled: true,
+        coat_weight: 1.0,
+        coat_roughness: 0.0,
+        coat_darkening: 0.0,
+        coat_ior: 0.866_02,
+        specular_ior: 1.0,
+        ..glass(0.3)
+    });
+    let report = white_furnace(&bsdf, &angles, 262_144, 0).unwrap();
+    let a60 = report.samples[2].directional_albedo.to_array();
+    let se60 = report.samples[2].standard_error.to_array();
+    let albedos: Vec<_> = report
+        .samples
+        .iter()
+        .map(|s| s.directional_albedo.to_array())
+        .collect();
+    let mut max_recip = 0.0_f32;
+    let mut max_pdf_err = 0.0_f32;
+    for (wo, wi) in [
+        (angle(55.0_f32.to_radians()), angle(60.0_f32.to_radians())),
+        (
+            Vec3::new(0.4, 0.2, 0.89).normalize(),
+            Vec3::new(-0.3, 0.5, -0.81).normalize(),
+        ),
+    ] {
+        let fwd = bsdf.eval_with_mode(wo, wi, TransportMode::Importance);
+        let rev = bsdf.eval_with_mode(wi, wo, TransportMode::Importance);
+        for d in (fwd - rev).to_array() {
+            max_recip = max_recip.max(d.abs());
+        }
+    }
+    for theta in [55.0_f32.to_radians(), 60.0_f32.to_radians()] {
+        let wo = angle(theta);
+        for i in 0..4096_u32 {
+            let mut rng = SobolSampler::new([9, 10], i, 0);
+            if let Some(s) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                && !s.is_delta
+            {
+                max_pdf_err = max_pdf_err.max((s.pdf - bsdf.pdf(wo, s.wi)).abs());
+            }
+        }
+    }
+    println!(
+        "Coated thin sheet TIR (coat_ior=0.86602): 60deg={a60:?} (SE {se60:?}), all={albedos:?}, excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+        report.max_excess
+    );
+    assert!(report.conserves_energy(0.01), "{report:?}");
+    for ch in a60 {
+        assert!((ch - 1.0).abs() < 0.005, "a60={a60:?}");
+    }
+    assert!(max_recip < 1e-5, "max_recip={max_recip}");
+    assert!(max_pdf_err < 1e-5, "max_pdf_err={max_pdf_err}");
+}
+
+#[test]
+fn coated_thin_sheet_high_anisotropy_cavity_conserves_energy() {
+    let angles = [0.0, 60.0_f32.to_radians(), PI];
+    let bsdf = material(OpenPbrParams {
+        geometry_thin_walled: true,
+        coat_weight: 1.0,
+        coat_roughness: 0.0,
+        coat_darkening: 0.0,
+        coat_ior: 2.5,
+        specular_ior: 1.5,
+        specular_roughness_anisotropy: 1.0,
+        ..glass(0.55)
+    });
+    let report = white_furnace(&bsdf, &angles, 262_144, 0).unwrap();
+    let a0 = report.samples[0].directional_albedo.to_array();
+    let se0 = report.samples[0].standard_error.to_array();
+    let albedos: Vec<_> = report
+        .samples
+        .iter()
+        .map(|s| s.directional_albedo.to_array())
+        .collect();
+    let mut max_recip = 0.0_f32;
+    let mut max_pdf_err = 0.0_f32;
+    for (wo, wi) in [
+        (
+            Vec3::new(0.45, 0.2, 0.87).normalize(),
+            Vec3::new(-0.35, 0.5, 0.79).normalize(),
+        ),
+        (
+            Vec3::new(0.45, 0.2, 0.87).normalize(),
+            Vec3::new(-0.35, 0.5, -0.79).normalize(),
+        ),
+    ] {
+        let fwd = bsdf.eval_with_mode(wo, wi, TransportMode::Importance);
+        let rev = bsdf.eval_with_mode(wi, wo, TransportMode::Importance);
+        for d in (fwd - rev).to_array() {
+            max_recip = max_recip.max(d.abs());
+        }
+    }
+    let wo = Vec3::Z;
+    for i in 0..4096_u32 {
+        let mut rng = SobolSampler::new([11, 12], i, 0);
+        if let Some(s) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+            && !s.is_delta
+        {
+            max_pdf_err = max_pdf_err.max((s.pdf - bsdf.pdf(wo, s.wi)).abs());
+        }
+    }
+    println!(
+        "Coated anisotropic thin sheet (coat_ior=2.5, aniso=1.0): 0deg={a0:?} (SE {se0:?}), all={albedos:?}, excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+        report.max_excess
+    );
+    assert!(report.conserves_energy(0.01), "{report:?}");
+    for a in &albedos {
+        for &ch in a {
+            assert!(ch >= 0.98, "albedos={albedos:?}");
+        }
+    }
+    assert!(max_recip < 1e-5, "max_recip={max_recip}");
+    assert!(max_pdf_err < 1e-5, "max_pdf_err={max_pdf_err}");
+}
+
+#[test]
+fn rough_thin_sheet_with_fuzz_preserves_two_sided_energy_and_reciprocity() {
+    let angles = [0.0, 30.0_f32.to_radians(), 150.0_f32.to_radians(), PI];
+    let bsdf = material(OpenPbrParams {
+        geometry_thin_walled: true,
+        fuzz_weight: 1.0,
+        ..glass(0.8)
+    });
+    let report = white_furnace(&bsdf, &angles, 262_144, 0).unwrap();
+    let a30 = report.samples[1].directional_albedo.to_array();
+    let se30 = report.samples[1].standard_error.to_array();
+    let a150 = report.samples[2].directional_albedo.to_array();
+    let albedos: Vec<_> = report
+        .samples
+        .iter()
+        .map(|s| s.directional_albedo.to_array())
+        .collect();
+    let mut max_recip = 0.0_f32;
+    let mut max_pdf_err = 0.0_f32;
+    for (wo, wi) in [
+        (
+            Vec3::new(0.5, 0.0, 0.866_025_4).normalize(),
+            Vec3::new(-0.2, 0.8, 0.565_685_4).normalize(),
+        ),
+        (
+            Vec3::new(0.5, 0.0, 0.866_025_4).normalize(),
+            Vec3::new(-0.2, 0.8, -0.565_685_4).normalize(),
+        ),
+        (
+            Vec3::new(0.95, 0.0, 0.312_249_9).normalize(),
+            Vec3::new(0.0, 0.0, -1.0),
+        ),
+    ] {
+        let fwd = bsdf.eval_with_mode(wo, wi, TransportMode::Importance);
+        let rev = bsdf.eval_with_mode(wi, wo, TransportMode::Importance);
+        for d in (fwd - rev).to_array() {
+            max_recip = max_recip.max(d.abs());
+        }
+    }
+    let wo = angle(30.0_f32.to_radians());
+    for i in 0..4096_u32 {
+        let mut rng = SobolSampler::new([13, 14], i, 0);
+        if let Some(s) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+            && !s.is_delta
+        {
+            max_pdf_err = max_pdf_err.max((s.pdf - bsdf.pdf(wo, s.wi)).abs());
+        }
+    }
+    println!(
+        "Rough thin sheet with fuzz (r=0.8): 30deg={a30:?} (SE {se30:?}), 150deg={a150:?}, all={albedos:?}, excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+        report.max_excess
+    );
+    assert!(report.conserves_energy(0.01), "{report:?}");
+    for a in &albedos {
+        for &ch in a {
+            assert!(ch >= 0.985, "albedos={albedos:?}");
+        }
+    }
+    assert!(max_recip < 1e-5, "max_recip={max_recip}");
+    assert!(max_pdf_err < 1e-5, "max_pdf_err={max_pdf_err}");
+}
+
+#[test]
+fn thin_film_matched_conductor_is_continuous_at_unit_ior() {
+    let theta = 80.0_f32.to_radians();
+    let mut albedos = Vec::new();
+    for film_ior in [1.0_f32, 1.000_001] {
+        let bsdf = material(OpenPbrParams {
+            base_metalness: 1.0,
+            base_color: [0.9; 3],
+            thin_film_weight: 1.0,
+            thin_film_ior: film_ior,
+            thin_film_thickness: 0.38,
+            specular_roughness: 0.0,
+            ..OpenPbrParams::default()
+        });
+        let w = delta_events(&bsdf, theta)
+            .into_iter()
+            .find(|e| e.lobe == LobeKind::Metallic)
+            .unwrap()
+            .weight
+            .to_array();
+        println!("Matched conductor film_ior={film_ior} at 80deg: RGB={w:?}");
+        albedos.push(w);
+    }
+    for c in 0..3 {
+        assert!(
+            (albedos[0][c] - albedos[1][c]).abs() < 1e-4,
+            "conductor jump at unit film IOR: {albedos:?}"
+        );
+    }
+}
+
+#[test]
+fn thin_film_coated_glass_is_continuous_at_matched_coat_ior() {
+    let theta = 80.0_f32.to_radians();
+    let mut trans_lobes = Vec::new();
+    let mut totals = Vec::new();
+    for film_ior in [1.499_999_f32, 1.5, 1.500_001] {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: true,
+            coat_weight: 1.0,
+            coat_roughness: 0.0,
+            coat_darkening: 0.0,
+            coat_ior: 1.5,
+            specular_ior: 1.5,
+            thin_film_weight: 1.0,
+            thin_film_ior: film_ior,
+            thin_film_thickness: 0.38,
+            ..glass(0.0)
+        });
+        let report = white_furnace(&bsdf, &[theta], 65_536, 0).unwrap();
+        let trans = report.samples[0]
+            .directional_albedo_lobes
+            .transmission
+            .to_array();
+        let total = report.samples[0].directional_albedo.to_array();
+        println!(
+            "Coated glass film_ior={film_ior} at 80deg: trans={trans:?}, total={total:?}, excess={:.6}",
+            report.max_excess
+        );
+        assert!(report.conserves_energy(0.01), "{report:?}");
+        trans_lobes.push(trans);
+        totals.push(total);
+    }
+    for c in 0..3 {
+        assert!(
+            (trans_lobes[1][c] - trans_lobes[0][c]).abs() < 1e-3,
+            "coated glass trans jump (1.499999 vs 1.5): {trans_lobes:?}"
+        );
+        assert!(
+            (trans_lobes[1][c] - trans_lobes[2][c]).abs() < 1e-3,
+            "coated glass trans jump (1.5 vs 1.500001): {trans_lobes:?}"
+        );
+        assert!(
+            (totals[1][c] - 1.0).abs() < 0.005,
+            "coated glass total at 1.5: {totals:?}"
+        );
+    }
 }

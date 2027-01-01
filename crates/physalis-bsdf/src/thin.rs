@@ -1023,14 +1023,15 @@ impl ThinOptics {
     ) -> Option<Self> {
         let ambient = f64::from(params.coat_ior);
         let film_ior = f64::from(params.thin_film_ior);
-        // The film reduces to the original interface when no participating
-        // interface introduces an index step on one of its boundaries.
-        let matched = |incident: f64| {
-            (film_ior - incident).abs() <= 1e-7
-                || (params.base_metalness == 0.0 && (film_ior - substrate_ior).abs() <= 1e-7)
-        };
-        let inactive = (params.coat_weight == 1.0 || matched(1.0))
-            && (params.coat_weight == 0.0 || matched(ambient));
+        // Bypass the thin-film path only when it is mathematically identical
+        // to the bare air-relative interface: no active conductor lobe (which
+        // uses Airy Fresnel rather than bare Schlick) and no refracting coat
+        // (which shifts the incident medium and angle).
+        let metal_active = params.base_metalness > 0.0 && params.specular_weight > 0.0;
+        let coat_refracts = params.coat_weight > 0.0 && (ambient - 1.0).abs() > 1e-7;
+        let inactive = !metal_active
+            && !coat_refracts
+            && ((film_ior - 1.0).abs() <= 1e-7 || (film_ior - substrate_ior).abs() <= 1e-7);
         let film = (params.thin_film_weight > 0.0 && params.thin_film_thickness > 0.0 && !inactive)
             .then_some(Film {
                 ior: film_ior,
