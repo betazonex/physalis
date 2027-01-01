@@ -3085,30 +3085,107 @@ fn thin_walled_pdf_integrates_on_both_sides() {
 fn thin_layer_compile_latency() {
     use std::time::Instant;
 
-    let params = thin_physics_cases()[2].clone();
-    let mut configs: Vec<_> = (0..36)
+    let cases = thin_physics_cases();
+    let solid_base = cases[2].clone();
+    let thin_base = cases[6].clone();
+    let mut configs: Vec<(&'static str, OpenPbrParams)> = (0..36)
         .map(|i| {
-            let mut p = params.clone();
+            let mut p = solid_base.clone();
             p.specular_roughness = [0.03, 0.3, 0.65][i % 3];
             p.specular_roughness_anisotropy = [0.0, 0.75][i / 3 % 2];
             (p.thin_film_ior, p.thin_film_thickness) =
                 [(1.35, 0.12), (1.35, 0.7), (0.8657, 0.01)][i / 6 % 3];
             p.thin_film_weight = [1.0, 0.5][i / 18];
-            p
+            ("solid_grid", p)
         })
         .collect();
-    for weight in [1.0, 0.5] {
-        configs.push(OpenPbrParams {
-            specular_ior: 1.0,
-            transmission_weight: 1.0,
-            specular_roughness: 0.1,
-            specular_roughness_anisotropy: 1.0,
-            thin_film_ior: 0.99,
-            thin_film_thickness: 0.01,
-            thin_film_weight: weight,
-            ..params.clone()
-        });
+    for (label, weight) in [("solid_extreme_full", 1.0), ("solid_extreme_half", 0.5)] {
+        configs.push((
+            label,
+            OpenPbrParams {
+                specular_ior: 1.0,
+                transmission_weight: 1.0,
+                specular_roughness: 0.1,
+                specular_roughness_anisotropy: 1.0,
+                thin_film_ior: 0.99,
+                thin_film_thickness: 0.01,
+                thin_film_weight: weight,
+                ..solid_base.clone()
+            },
+        ));
     }
+    // Thin-walled configurations (full and half film, coated, fuzzed, rough,
+    // anisotropic, mixed transmission + subsurface, and critical coat TIR).
+    let thin_start = configs.len();
+    for (label, weight) in [("thin_case6_full", 1.0), ("thin_case6_half", 0.5)] {
+        configs.push((
+            label,
+            OpenPbrParams {
+                thin_film_weight: weight,
+                ..thin_base.clone()
+            },
+        ));
+    }
+    for (label, weight) in [
+        ("thin_aniso_coat_fuzz_full", 1.0),
+        ("thin_aniso_coat_fuzz_half", 0.5),
+    ] {
+        configs.push((
+            label,
+            OpenPbrParams {
+                transmission_weight: 1.0,
+                subsurface_weight: 0.0,
+                specular_roughness: 0.55,
+                specular_roughness_anisotropy: 1.0,
+                coat_ior: 2.5,
+                thin_film_weight: weight,
+                ..thin_base.clone()
+            },
+        ));
+    }
+    for (label, weight) in [
+        ("thin_critical_coat_full", 1.0),
+        ("thin_critical_coat_half", 0.5),
+    ] {
+        configs.push((
+            label,
+            OpenPbrParams {
+                transmission_weight: 1.0,
+                subsurface_weight: 0.0,
+                specular_roughness: 0.02,
+                specular_roughness_anisotropy: 0.75,
+                coat_weight: 1.0,
+                coat_ior: 0.9875,
+                coat_roughness: 0.0,
+                coat_darkening: 0.0,
+                fuzz_weight: 0.6,
+                thin_film_weight: weight,
+                ..thin_base.clone()
+            },
+        ));
+    }
+    for (label, weight) in [
+        ("thin_rough_tir_coat_full", 1.0),
+        ("thin_rough_tir_coat_half", 0.5),
+    ] {
+        configs.push((
+            label,
+            OpenPbrParams {
+                transmission_weight: 1.0,
+                subsurface_weight: 0.0,
+                specular_roughness: 0.7,
+                specular_roughness_anisotropy: 0.75,
+                coat_weight: 1.0,
+                coat_ior: 0.8,
+                coat_roughness: 0.7,
+                coat_darkening: 0.0,
+                fuzz_weight: 1.0,
+                thin_film_weight: weight,
+                ..thin_base.clone()
+            },
+        ));
+    }
+
     let build = |p: &OpenPbrParams| {
         let time = Instant::now();
         let bsdf = std::hint::black_box(OpenPbrBsdf::new(p).unwrap());
@@ -3116,16 +3193,16 @@ fn thin_layer_compile_latency() {
         drop(bsdf);
         elapsed
     };
-    let cold = build(configs.last().unwrap());
-    configs.iter().for_each(|p| {
+    let cold = build(&configs.last().unwrap().1);
+    for (_, p) in &configs {
         build(p);
-    });
+    }
     const ROUNDS: usize = 5;
     let mut rounds = vec![[0.0_f64; ROUNDS]; configs.len()];
     // Spread repeated measurements across rounds so a brief host scheduling
     // pause cannot masquerade as a steady-state compile regression.
     for round in 0..ROUNDS {
-        for (samples, p) in rounds.iter_mut().zip(&configs) {
+        for (samples, (_, p)) in rounds.iter_mut().zip(&configs) {
             samples[round] = build(p);
         }
     }
@@ -3141,20 +3218,53 @@ fn thin_layer_compile_latency() {
             (samples[ROUNDS / 2], i)
         })
         .collect();
+    let solid_worst = medians
+        .iter()
+        .filter(|&&(_, i)| i < thin_start)
+        .copied()
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap();
+    let thin_worst = medians
+        .iter()
+        .filter(|&&(_, i)| i >= thin_start)
+        .copied()
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap();
+    let thin_summary: Vec<String> = medians
+        .iter()
+        .filter(|&&(_, i)| i >= thin_start)
+        .map(|&(m, i)| format!("{}={m:.2}ms", configs[i].0))
+        .collect();
     medians.sort_by(|a, b| a.0.total_cmp(&b.0));
     let middle = medians.len() / 2;
-    let overall_median = (medians[middle - 1].0 + medians[middle].0) * 0.5;
+    let overall_median = if medians.len() & 1 == 0 {
+        (medians[middle - 1].0 + medians[middle].0) * 0.5
+    } else {
+        medians[middle].0
+    };
     let &(worst_median, worst) = medians.last().unwrap();
     let extreme = [36, 37].map(|index| medians.iter().find(|row| row.1 == index).unwrap().0);
     println!(
-        "Thin film + coat + fuzz build: {} configs x {ROUNDS} rounds, cold {cold:.3} ms, overall median {overall_median:.3} ms, worst per-config median {worst_median:.3} ms (configuration {worst}), raw max outlier {:.3} ms (configuration {}), extreme azimuth full/partial {:.3}/{:.3} ms",
+        "Thin film + coat + fuzz build: {} configs x {ROUNDS} rounds, cold {cold:.3} ms, overall median {overall_median:.3} ms, solid worst {:.3} ms ({}, cfg {}), thin-walled worst {:.3} ms ({}, cfg {}), raw max outlier {:.3} ms ({}, cfg {}), extreme solid full/partial {:.3}/{:.3} ms; thin-walled: [{}]",
         medians.len(),
+        solid_worst.0,
+        configs[solid_worst.1].0,
+        solid_worst.1,
+        thin_worst.0,
+        configs[thin_worst.1].0,
+        thin_worst.1,
         raw_max.0,
+        configs[raw_max.1].0,
         raw_max.1,
         extreme[0],
-        extreme[1]
+        extreme[1],
+        thin_summary.join(", "),
     );
-    assert!(worst_median < 30.0);
+    assert!(
+        worst_median < 30.0,
+        "worst per-config median {worst_median:.3} ms ({}, cfg {worst}) exceeded 30 ms budget",
+        configs[worst].0
+    );
 }
 
 #[test]
@@ -4763,6 +4873,203 @@ fn coated_smooth_mixed_thin_sheet_is_continuous_at_unit_transmission() {
         assert!(
             (trans_lobes[0][c] - trans_lobes[1][c]).abs() < 1e-4,
             "coated smooth mixed sheet trans jump: {trans_lobes:?}"
+        );
+    }
+}
+
+#[test]
+fn coated_thin_sheet_off_grid_critical_angle_conserves_energy() {
+    let bsdf = material(OpenPbrParams {
+        base_color: [1.0; 3],
+        subsurface_color: [1.0; 3],
+        geometry_thin_walled: true,
+        transmission_weight: 1.0,
+        coat_weight: 1.0,
+        coat_ior: 0.9875,
+        coat_roughness: 0.0,
+        coat_darkening: 0.0,
+        specular_roughness: 0.02,
+        ..OpenPbrParams::default()
+    });
+    let spp = if cfg!(debug_assertions) {
+        131_072
+    } else {
+        1_048_576
+    };
+    let angles = [
+        80.0_f32.to_radians(),
+        100.0_f32.to_radians(),
+        79.5_f32.to_radians(),
+        80.4_f32.to_radians(),
+        80.8_f32.to_radians(),
+        99.2_f32.to_radians(),
+    ];
+    let report = white_furnace(&bsdf, &angles, spp, 0).unwrap();
+    let a80 = report.samples[0].directional_albedo.to_array();
+    let se80 = report.samples[0].standard_error.to_array();
+    let a100 = report.samples[1].directional_albedo.to_array();
+    let se100 = report.samples[1].standard_error.to_array();
+    let mut max_recip = 0.0_f32;
+    let mut max_pdf_err = 0.0_f32;
+    for i in 0..2048_u32 {
+        let mut rng = SobolSampler::new([0, 0], i, SEED);
+        let wo = sphere(rng.next_2d());
+        let wi = sphere(rng.next_2d());
+        let fwd = bsdf.eval(wo, wi).to_array();
+        let rev = bsdf.eval(wi, wo).to_array();
+        for c in 0..3 {
+            max_recip = max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+        }
+        if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+            && !sample.is_delta
+        {
+            let pdf = bsdf.pdf(wo, sample.wi);
+            max_pdf_err = max_pdf_err.max((pdf - sample.pdf).abs() / pdf.max(sample.pdf).max(1.0));
+        }
+    }
+    println!(
+        "Coated thin sheet off-grid critical angle (coat_ior=0.9875, r=0.02, spp={spp}): 80deg={a80:?} (SE {se80:?}), 100deg={a100:?} (SE {se100:?}), max_excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+        report.max_excess
+    );
+    assert!(report.conserves_energy(0.01), "{report:?}");
+    for (idx, sample) in report.samples.iter().enumerate() {
+        for ch in sample.directional_albedo.to_array() {
+            assert!(
+                (0.985..=1.01).contains(&ch),
+                "sample {idx} out of bounds: {:?}",
+                sample.directional_albedo
+            );
+        }
+    }
+    assert!(max_recip < 1e-5, "reciprocity error {max_recip}");
+    assert!(max_pdf_err < 1e-5, "PDF mismatch {max_pdf_err}");
+}
+
+#[test]
+fn rough_coat_macro_tir_thin_sheet_preserves_energy_and_reciprocity() {
+    let bsdf = material(OpenPbrParams {
+        base_color: [1.0; 3],
+        subsurface_color: [1.0; 3],
+        geometry_thin_walled: true,
+        transmission_weight: 1.0,
+        coat_weight: 1.0,
+        coat_ior: 0.8,
+        coat_roughness: 0.7,
+        coat_darkening: 0.0,
+        specular_roughness: 0.7,
+        ..OpenPbrParams::default()
+    });
+    let spp = if cfg!(debug_assertions) {
+        65_536
+    } else {
+        262_144
+    };
+    let angles = [
+        0.0_f32,
+        30.0_f32.to_radians(),
+        60.0_f32.to_radians(),
+        80.0_f32.to_radians(),
+        100.0_f32.to_radians(),
+        120.0_f32.to_radians(),
+        150.0_f32.to_radians(),
+        PI,
+    ];
+    let report = white_furnace(&bsdf, &angles, spp, 0).unwrap();
+    let a60 = report.samples[2].directional_albedo.to_array();
+    let se60 = report.samples[2].standard_error.to_array();
+    let a120 = report.samples[5].directional_albedo.to_array();
+    let se120 = report.samples[5].standard_error.to_array();
+    let mut max_recip = 0.0_f32;
+    let mut max_pdf_err = 0.0_f32;
+    for i in 0..2048_u32 {
+        let mut rng = SobolSampler::new([0, 0], i, SEED);
+        let wo = sphere(rng.next_2d());
+        let wi = sphere(rng.next_2d());
+        let fwd = bsdf.eval(wo, wi).to_array();
+        let rev = bsdf.eval(wi, wo).to_array();
+        for c in 0..3 {
+            max_recip = max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+        }
+        if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+            && !sample.is_delta
+        {
+            let pdf = bsdf.pdf(wo, sample.wi);
+            max_pdf_err = max_pdf_err.max((pdf - sample.pdf).abs() / pdf.max(sample.pdf).max(1.0));
+        }
+    }
+    println!(
+        "Rough coat macro TIR thin sheet (coat_ior=0.8, cr=0.7, sr=0.7, spp={spp}): 60deg={a60:?} (SE {se60:?}), 120deg={a120:?} (SE {se120:?}), max_excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+        report.max_excess
+    );
+    assert!(report.conserves_energy(0.01), "{report:?}");
+    for ch in a60.into_iter().chain(a120) {
+        assert!(
+            (0.985..=1.01).contains(&ch),
+            "rough coat macro TIR deficit/excess: 60deg={a60:?}, 120deg={a120:?}"
+        );
+    }
+    assert!(max_recip < 1e-5, "reciprocity error {max_recip}");
+    assert!(max_pdf_err < 1e-5, "PDF mismatch {max_pdf_err}");
+}
+
+#[test]
+fn coated_thin_sheet_smooth_to_rough_threshold_is_continuous() {
+    let spp = if cfg!(debug_assertions) {
+        65_536
+    } else {
+        262_144
+    };
+    let angles = [80.0_f32.to_radians(), 100.0_f32.to_radians()];
+    let mut trans_80 = Vec::new();
+    let mut trans_100 = Vec::new();
+    for roughness in [0.0001_f32, 0.000_100_01] {
+        let bsdf = material(OpenPbrParams {
+            base_color: [1.0; 3],
+            base_weight: 0.0,
+            subsurface_color: [1.0; 3],
+            geometry_thin_walled: true,
+            transmission_weight: 1.0,
+            coat_weight: 1.0,
+            coat_ior: 1.5,
+            coat_roughness: 0.0,
+            coat_darkening: 0.0,
+            specular_ior: 1.5,
+            specular_roughness: roughness,
+            ..OpenPbrParams::default()
+        });
+        let report = white_furnace(&bsdf, &angles, spp, 0).unwrap();
+        let t80 = report.samples[0]
+            .directional_albedo_lobes
+            .transmission
+            .to_array();
+        let t100 = report.samples[1]
+            .directional_albedo_lobes
+            .transmission
+            .to_array();
+        let a80 = report.samples[0].directional_albedo.to_array();
+        let a100 = report.samples[1].directional_albedo.to_array();
+        println!(
+            "Coated thin sheet threshold roughness={roughness} (spp={spp}): 80deg alb={a80:?} trans={t80:?}, 100deg alb={a100:?} trans={t100:?}, max_excess={:.6}",
+            report.max_excess
+        );
+        assert!(report.conserves_energy(0.01), "r={roughness}: {report:?}");
+        for ch in a80.into_iter().chain(a100) {
+            assert!(
+                (0.985..=1.01).contains(&ch),
+                "r={roughness} alb out of bounds: 80deg={a80:?}, 100deg={a100:?}"
+            );
+        }
+        trans_80.push(t80);
+        trans_100.push(t100);
+    }
+    for c in 0..3 {
+        assert!(
+            (trans_80[0][c] - trans_80[1][c]).abs() < 0.003,
+            "80deg transmission jump across smooth-to-rough threshold: {trans_80:?}"
+        );
+        assert!(
+            (trans_100[0][c] - trans_100[1][c]).abs() < 0.003,
+            "100deg transmission jump across smooth-to-rough threshold: {trans_100:?}"
         );
     }
 }

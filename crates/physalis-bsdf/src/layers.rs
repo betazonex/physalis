@@ -57,6 +57,14 @@ impl Coat {
         )
     }
 
+    pub(crate) fn energy_table(&self) -> Option<&AlbedoTable> {
+        self.energy.as_ref()
+    }
+
+    pub(crate) fn return_factor(&self) -> f32 {
+        self.return_factor
+    }
+
     pub(crate) fn reflectance(&self, w: Vec3) -> f32 {
         self.energy.as_ref().map_or_else(
             || Interface::new(f64::from(w.z.abs()), self.eta).reflectance,
@@ -67,19 +75,31 @@ impl Coat {
         )
     }
 
+    fn leg_path_cosine(&self, w: Vec3) -> f64 {
+        let mu = f64::from(w.z.abs());
+        let cosine = Interface::new(mu, self.eta).transmitted_cosine;
+        if self.smooth || self.eta >= 1.0 {
+            cosine
+        } else {
+            // Rough microfacets transmit into the coat even past macro TIR.
+            // Smoothly floor the internal cosine on the coat roughness scale so
+            // absorption stays continuous across the macro critical angle and
+            // approaches the smooth Snell limit as roughness approaches zero.
+            let alpha = f64::from(self.ggx.wide_alpha()).min(1.0);
+            let floor = alpha * (0.5 * (1.0 - self.eta)).max(1e-4);
+            cosine.hypot(floor)
+        }
+    }
+
     pub(crate) fn leg_absorption(&self, w: Vec3) -> Rgb {
         if self.color == Rgb::ONE {
             return Rgb::ONE;
         }
-        let mu = w.z.abs();
-        let cosine = Interface::new(f64::from(mu), self.eta).transmitted_cosine;
-        // Outside the escape cone (coat TIR), the ray reflects internally
+        let mu = f64::from(w.z.abs());
+        let cosine = self.leg_path_cosine(w);
+        // Outside the escape cone (smooth coat TIR), the ray reflects internally
         // rather than being absorbed; bound the internal path length by |w.z|.
-        let path_cos = if cosine > 0.0 {
-            cosine
-        } else {
-            f64::from(mu).max(1e-4)
-        };
+        let path_cos = if cosine > 0.0 { cosine } else { mu.max(1e-4) };
         let exponent = 0.5 / path_cos;
         Rgb::from_array(self.color.to_array().map(|channel| {
             if channel == 0.0 {
@@ -93,15 +113,20 @@ impl Coat {
     }
 
     pub fn leg_transmission(&self, w: Vec3) -> Rgb {
-        let cosine = Interface::new(f64::from(w.z.abs()), self.eta).transmitted_cosine;
+        let cosine = self.leg_path_cosine(w);
         if cosine <= 0.0 {
             return Rgb::ZERO;
         }
-        let exponent = 0.5 / cosine;
         let escape = 1.0 - self.reflectance(w);
+        if escape <= 0.0 {
+            return Rgb::ZERO;
+        }
+        let exponent = 0.5 / cosine;
         Rgb::from_array(self.color.to_array().map(|channel| {
-            if channel == 0.0 || escape == 0.0 {
+            if channel == 0.0 {
                 0.0
+            } else if channel == 1.0 {
+                escape
             } else {
                 // Positive absorption can underflow even in f64 at grazing.
                 positive_float(f64::from(channel).powf(exponent) * f64::from(escape))

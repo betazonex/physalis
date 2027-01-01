@@ -284,22 +284,13 @@ pub(crate) struct DirectionalTable {
     pub mean_fuzz_deficit: Rgb,
 }
 
-impl DirectionalTable {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        ggx: Ggx,
-        critical: Vec<f64>,
-        eta: Option<f64>,
-        fuzz: Option<&Fuzz>,
-        multiscatter: bool,
-        fine_critical: bool,
-        lanes: usize,
-        fresnel: impl Fn(f64) -> Rgb,
-    ) -> Self {
-        // The angle lookup amortizes the Airy Fourier transform across all VNDF rows.
-        const FRESNEL_INTERVALS: usize = 1536;
-        const ELEVATIONS: usize = 48;
-        const SAMPLES: usize = 1024;
+#[derive(Clone, Debug)]
+pub(crate) struct CosineLookup {
+    segments: Vec<(f32, f32, Vec<Rgb>)>,
+}
+
+impl CosineLookup {
+    pub fn build(critical: Vec<f64>, total_intervals: usize, eval: impl Fn(f64) -> Rgb) -> Self {
         let brackets = critical_brackets(critical);
         let mut boundaries: Vec<(f32, f32)> = Vec::with_capacity(brackets.len() + 2);
         boundaries.push((0.0, 0.0));
@@ -307,21 +298,18 @@ impl DirectionalTable {
             boundaries.push((lo, hi));
         }
         boundaries.push((1.0, 1.0));
-        // Segment the lookup at each optical transition. Quadratic spacing
-        // resolves the square-root variation on the propagating side.
-        let lookup: Vec<_> = boundaries
+        let segments = boundaries
             .windows(2)
             .map(|ends| {
                 let (lo_cut, lo_edge) = ends[0];
                 let (hi_edge, _) = ends[1];
                 let lo = f64::from(lo_cut);
                 let hi = f64::from(hi_edge);
-                let intervals = (((hi - lo) * FRESNEL_INTERVALS as f64).ceil() as usize).max(16);
+                let intervals = (((hi - lo) * total_intervals as f64).ceil() as usize).max(16);
                 let samples = (0..=intervals)
                     .map(|i| {
                         let t = i as f64 / intervals as f64;
                         let u = if lo_cut == 0.0 { t } else { t * t };
-                        // Adjacent segments take their own one-sided limits.
                         let x = if i == 0 && lo_cut != 0.0 {
                             f64::from(lo_edge)
                         } else if i == intervals && hi_edge != 1.0 {
@@ -329,13 +317,40 @@ impl DirectionalTable {
                         } else {
                             lo + (hi - lo) * u
                         };
-                        fresnel(x)
+                        eval(x)
                     })
                     .collect::<Vec<_>>();
                 let span = (hi_edge - lo_cut).max(f32::MIN_POSITIVE);
                 (lo_cut, span.recip(), samples)
             })
             .collect();
+        Self { segments }
+    }
+
+    #[inline]
+    pub fn eval(&self, cosine: f32) -> Rgb {
+        let (lo, inverse_width, samples) = if self.segments.len() == 1 {
+            &self.segments[0]
+        } else {
+            let segment = self
+                .segments
+                .partition_point(|&(lo, _, _)| lo < cosine)
+                .saturating_sub(1);
+            &self.segments[segment]
+        };
+        let t = ((cosine - lo) * inverse_width).clamp(0.0, 1.0);
+        let t = if *lo == 0.0 { t } else { t.sqrt() };
+        let position = t * (samples.len() - 1) as f32;
+        let index = (position as usize).min(samples.len() - 2);
+        samples[index] + (samples[index + 1] - samples[index]) * (position - index as f32)
+    }
+}
+
+impl DirectionalTable {
+    fn grid(ggx: Ggx, critical: &[f64], fine_critical: bool) -> (Vec<f32>, Vec<f32>, usize) {
+        const ELEVATIONS: usize = 48;
+        const SAMPLES: usize = 1024;
+        let brackets = critical_brackets(critical.to_vec());
         let quadrant = std::f32::consts::FRAC_PI_2;
         let aspect = ggx.narrow_alpha() / ggx.wide_alpha();
         let azimuths: Vec<_> = if !ggx.is_anisotropic() {
@@ -354,7 +369,6 @@ impl DirectionalTable {
                 })
                 .collect()
         };
-        let columns = azimuths.len();
         let mut cosines: Vec<_> = (0..=ELEVATIONS)
             .map(|i| (i as f32 / ELEVATIONS as f32).powi(2).max(1e-7))
             .collect();
@@ -384,13 +398,6 @@ impl DirectionalTable {
         }
         cosines.sort_unstable_by(f32::total_cmp);
         cosines.dedup();
-        let mut nodes = Vec::with_capacity(cosines.len() * columns);
-        let mut fuzz_single = if fuzz.is_some() {
-            Vec::with_capacity(cosines.len() * columns)
-        } else {
-            Vec::new()
-        };
-        let axes: Vec<_> = azimuths.iter().map(|phi| phi.sin_cos()).collect();
         // Spend the integration budget on angular resolution as the lobe
         // narrows. Use a nested Sobol prefix for each quadrature size.
         let disk_count = if aspect < 0.02 {
@@ -404,6 +411,32 @@ impl DirectionalTable {
         } else {
             SAMPLES
         };
+        (cosines, azimuths, disk_count)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        ggx: Ggx,
+        critical: Vec<f64>,
+        eta: Option<f64>,
+        fuzz: Option<&Fuzz>,
+        multiscatter: bool,
+        fine_critical: bool,
+        lanes: usize,
+        fresnel: impl Fn(f64) -> Rgb,
+    ) -> Self {
+        // The angle lookup amortizes the Airy Fourier transform across all VNDF rows.
+        const FRESNEL_INTERVALS: usize = 1536;
+        let (cosines, azimuths, disk_count) = Self::grid(ggx, &critical, fine_critical);
+        let lookup = CosineLookup::build(critical, FRESNEL_INTERVALS, fresnel);
+        let columns = azimuths.len();
+        let mut nodes = Vec::with_capacity(cosines.len() * columns);
+        let mut fuzz_single = if fuzz.is_some() {
+            Vec::with_capacity(cosines.len() * columns)
+        } else {
+            Vec::new()
+        };
+        let axes: Vec<_> = azimuths.iter().map(|phi| phi.sin_cos()).collect();
         let survival_lut = fuzz.map(|f| {
             std::array::from_fn::<f32, 257, _>(|i| {
                 let t = i as f32 / 256.0;
@@ -432,20 +465,7 @@ impl DirectionalTable {
                         let dot = wo.dot(half);
                         let wi = 2.0 * dot * half - wo;
                         let cosine = dot.clamp(0.0, 1.0);
-                        let (lo, inverse_width, samples) = if lookup.len() == 1 {
-                            &lookup[0]
-                        } else {
-                            let segment = lookup
-                                .partition_point(|&(lo, _, _)| lo < cosine)
-                                .saturating_sub(1);
-                            &lookup[segment]
-                        };
-                        let t = ((cosine - lo) * inverse_width).clamp(0.0, 1.0);
-                        let t = if *lo == 0.0 { t } else { t.sqrt() };
-                        let position = t * (samples.len() - 1) as f32;
-                        let index = (position as usize).min(samples.len() - 2);
-                        let f = samples[index]
-                            + (samples[index + 1] - samples[index]) * (position - index as f32);
+                        let f = lookup.eval(cosine);
                         let g = if wi.z > 0.0 { masking.ratio(wi) } else { 0.0 };
                         row.single += f * g;
                         row.loss += f * (1.0 - g);
@@ -517,6 +537,107 @@ impl DirectionalTable {
             table.build_fuzz_deficit(fuzz, multiscatter, &fuzz_single);
         }
         table
+    }
+
+    /// Builds two reflection tables sharing the same GGX distribution and VNDF
+    /// samples, avoiding duplicate microfacet sampling on mixed thin sheets.
+    pub fn new_pair(
+        ggx: Ggx,
+        critical_a: Vec<f64>,
+        critical_b: Vec<f64>,
+        lanes: usize,
+        fresnel_a: impl Fn(f64) -> Rgb,
+        fresnel_b: impl Fn(f64) -> Rgb,
+    ) -> (Self, Self) {
+        const FRESNEL_INTERVALS: usize = 1536;
+        let mut critical = critical_a.clone();
+        critical.extend(critical_b.iter().copied());
+        let (cosines, azimuths, disk_count) = Self::grid(ggx, &critical, false);
+        let lookup_a = CosineLookup::build(critical_a, FRESNEL_INTERVALS, fresnel_a);
+        let lookup_b = CosineLookup::build(critical_b, FRESNEL_INTERVALS, fresnel_b);
+        let columns = azimuths.len();
+        let axes: Vec<_> = azimuths.iter().map(|phi| phi.sin_cos()).collect();
+        let disks = &visible_disks()[..disk_count];
+        let eval_slice = |slice: &[f32]| -> (Vec<Directional>, Vec<Directional>) {
+            let mut local_a = Vec::with_capacity(slice.len() * columns);
+            let mut local_b = Vec::with_capacity(slice.len() * columns);
+            for &mu in slice {
+                let radius = (1.0 - mu * mu).sqrt();
+                for &(sin, cos) in &axes {
+                    let wo = Vec3::new(radius * cos, radius * sin, mu);
+                    let sampler = ggx.visible_sampler(wo);
+                    let masking = ggx.outgoing_masking(wo);
+                    let mut row_a = Directional::default();
+                    let mut row_b = Directional::default();
+                    for disk in disks {
+                        let half = sampler.sample_disk(disk);
+                        let dot = wo.dot(half);
+                        let wi = 2.0 * dot * half - wo;
+                        let cosine = dot.clamp(0.0, 1.0);
+                        let fa = lookup_a.eval(cosine);
+                        let fb = lookup_b.eval(cosine);
+                        let g = if wi.z > 0.0 { masking.ratio(wi) } else { 0.0 };
+                        row_a.single += fa * g;
+                        row_a.loss += fa * (1.0 - g);
+                        row_b.single += fb * g;
+                        row_b.loss += fb * (1.0 - g);
+                    }
+                    let inv = (disk_count as f32).recip();
+                    row_a.single *= inv;
+                    row_a.loss *= inv;
+                    row_b.single *= inv;
+                    row_b.loss *= inv;
+                    local_a.push(row_a);
+                    local_b.push(row_b);
+                }
+            }
+            (local_a, local_b)
+        };
+        let (nodes_a, nodes_b) = if lanes > 1 && cosines.len() >= 16 {
+            let chunk = cosines.len().div_ceil(lanes);
+            let eval_ref = &eval_slice;
+            let parts: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = cosines
+                    .chunks(chunk)
+                    .map(|slice| scope.spawn(move || eval_ref(slice)))
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut na = Vec::with_capacity(cosines.len() * columns);
+            let mut nb = Vec::with_capacity(cosines.len() * columns);
+            for (la, lb) in parts {
+                na.extend(la);
+                nb.extend(lb);
+            }
+            (na, nb)
+        } else {
+            eval_slice(&cosines)
+        };
+        let mut table_a = Self {
+            cosines: cosines.clone(),
+            nodes: nodes_a,
+            azimuths: azimuths.clone(),
+            mean_loss: Rgb::ZERO,
+            row_loss: Vec::new(),
+            row_cdfs: Vec::new(),
+            cosine_cdf: Vec::new(),
+            fuzz_deficit: Vec::new(),
+            mean_fuzz_deficit: Rgb::ZERO,
+        };
+        let mut table_b = Self {
+            cosines,
+            nodes: nodes_b,
+            azimuths,
+            mean_loss: Rgb::ZERO,
+            row_loss: Vec::new(),
+            row_cdfs: Vec::new(),
+            cosine_cdf: Vec::new(),
+            fuzz_deficit: Vec::new(),
+            mean_fuzz_deficit: Rgb::ZERO,
+        };
+        table_a.rebuild_loss_tables();
+        table_b.rebuild_loss_tables();
+        (table_a, table_b)
     }
 
     fn rebuild_loss_tables(&mut self) {
@@ -683,6 +804,7 @@ impl DirectionalTable {
 
     /// Replaces each node's stored loss with the unabsorbed residual after
     /// guarded single-scattering transmission and rebuilds the loss CDFs.
+    #[allow(clippy::too_many_arguments)]
     pub fn restore_sheet_residual(
         &mut self,
         ggx: Ggx,
@@ -691,6 +813,7 @@ impl DirectionalTable {
         available_fn: impl Fn(Vec3) -> Rgb,
         survival_fn: impl Fn(Vec3) -> Rgb,
         critical: Vec<f64>,
+        lanes: usize,
     ) {
         let columns = self.azimuths.len();
         let mut available_grid = Vec::with_capacity(self.nodes.len());
@@ -726,71 +849,40 @@ impl DirectionalTable {
         }
 
         let guarded_single: Vec<Rgb> = if needs_guard_pass && continuous > 0.0 {
+            let cosines_ref = &self.cosines;
+            let azimuths_ref = &self.azimuths;
+            let scale_grid_ref = &scale_grid;
             let scale_at = |w: Vec3| -> Rgb {
                 let mu = w.z.abs();
-                let upper = self
-                    .cosines
+                let upper = cosines_ref
                     .partition_point(|&x| x < mu)
-                    .clamp(1, self.cosines.len() - 1);
+                    .clamp(1, cosines_ref.len() - 1);
                 let lower = upper - 1;
-                let t = ((mu - self.cosines[lower]) / (self.cosines[upper] - self.cosines[lower]))
+                let t = ((mu - cosines_ref[lower]) / (cosines_ref[upper] - cosines_ref[lower]))
                     .clamp(0.0, 1.0);
                 if columns == 1 {
-                    return scale_grid[lower] + (scale_grid[upper] - scale_grid[lower]) * t;
+                    return scale_grid_ref[lower]
+                        + (scale_grid_ref[upper] - scale_grid_ref[lower]) * t;
                 }
                 let phi = w.y.abs().atan2(w.x.abs());
-                let j = self
-                    .azimuths
+                let j = azimuths_ref
                     .partition_point(|&x| x < phi)
                     .clamp(1, columns - 1)
                     - 1;
-                let fraction = ((phi - self.azimuths[j])
-                    / (self.azimuths[j + 1] - self.azimuths[j]))
+                let fraction = ((phi - azimuths_ref[j]) / (azimuths_ref[j + 1] - azimuths_ref[j]))
                     .clamp(0.0, 1.0);
                 let row = |idx: usize| {
                     let offset = idx * columns + j;
-                    scale_grid[offset] + (scale_grid[offset + 1] - scale_grid[offset]) * fraction
+                    scale_grid_ref[offset]
+                        + (scale_grid_ref[offset + 1] - scale_grid_ref[offset]) * fraction
                 };
                 let a = row(lower);
                 let b = row(upper);
                 a + (b - a) * t
             };
 
-            let brackets = critical_brackets(critical);
-            let mut boundaries: Vec<(f32, f32)> = Vec::with_capacity(brackets.len() + 2);
-            boundaries.push((0.0, 0.0));
-            for &(_, lo, hi) in &brackets {
-                boundaries.push((lo, hi));
-            }
-            boundaries.push((1.0, 1.0));
             const FRESNEL_INTERVALS: usize = 512;
-            let lookup: Vec<_> = boundaries
-                .windows(2)
-                .map(|ends| {
-                    let (lo_cut, lo_edge) = ends[0];
-                    let (hi_edge, _) = ends[1];
-                    let lo = f64::from(lo_cut);
-                    let hi = f64::from(hi_edge);
-                    let intervals =
-                        (((hi - lo) * FRESNEL_INTERVALS as f64).ceil() as usize).max(16);
-                    let samples = (0..=intervals)
-                        .map(|i| {
-                            let t = i as f64 / intervals as f64;
-                            let u = if lo_cut == 0.0 { t } else { t * t };
-                            let x = if i == 0 && lo_cut != 0.0 {
-                                f64::from(lo_edge)
-                            } else if i == intervals && hi_edge != 1.0 {
-                                f64::from(hi_edge)
-                            } else {
-                                lo + (hi - lo) * u
-                            };
-                            optics_eval(x)
-                        })
-                        .collect::<Vec<_>>();
-                    let span = (hi_edge - lo_cut).max(f32::MIN_POSITIVE);
-                    (lo_cut, span.recip(), samples)
-                })
-                .collect();
+            let lookup = CosineLookup::build(critical, FRESNEL_INTERVALS, optics_eval);
 
             let aspect = ggx.narrow_alpha() / ggx.wide_alpha();
             let disk_count = if aspect < 0.02 {
@@ -802,47 +894,58 @@ impl DirectionalTable {
             };
             let disks = &visible_disks()[..disk_count];
             let axes: Vec<_> = self.azimuths.iter().map(|phi| phi.sin_cos()).collect();
-            let mut result = Vec::with_capacity(self.nodes.len());
-            for (i, &mu) in self.cosines.iter().enumerate() {
-                let radius = (1.0 - mu * mu).sqrt();
-                for (j, &(sin, cos)) in axes.iter().enumerate() {
-                    let wo = Vec3::new(radius * cos, radius * sin, mu);
-                    let scale_wo = scale_grid[i * columns + j];
-                    let sampler = ggx.visible_sampler(wo);
-                    let masking = ggx.outgoing_masking(wo);
-                    let mut sum = Rgb::ZERO;
-                    for disk in disks {
-                        let half = sampler.sample_disk(disk);
-                        let dot = wo.dot(half);
-                        let wi = 2.0 * dot * half - wo;
-                        if wi.z <= 0.0 {
-                            continue;
+            let inv_disks = (disk_count as f32).recip();
+            let eval_rows = |start: usize, slice: &[f32]| -> Vec<Rgb> {
+                let mut local = Vec::with_capacity(slice.len() * columns);
+                for (offset, &mu) in slice.iter().enumerate() {
+                    let i = start + offset;
+                    let radius = (1.0 - mu * mu).sqrt();
+                    for (j, &(sin, cos)) in axes.iter().enumerate() {
+                        let wo = Vec3::new(radius * cos, radius * sin, mu);
+                        let scale_wo = scale_grid_ref[i * columns + j];
+                        let sampler = ggx.visible_sampler(wo);
+                        let masking = ggx.outgoing_masking(wo);
+                        let mut sum = Rgb::ZERO;
+                        for disk in disks {
+                            let half = sampler.sample_disk(disk);
+                            let dot = wo.dot(half);
+                            let wi = 2.0 * dot * half - wo;
+                            if wi.z <= 0.0 {
+                                continue;
+                            }
+                            let g = masking.ratio(wi);
+                            if g <= 0.0 {
+                                continue;
+                            }
+                            let f = lookup.eval(dot.clamp(0.0, 1.0));
+                            sum += f * (g * minimum(scale_wo, scale_at(wi)));
                         }
-                        let g = masking.ratio(wi);
-                        if g <= 0.0 {
-                            continue;
-                        }
-                        let cosine = dot.clamp(0.0, 1.0);
-                        let (lo, inverse_width, samples) = if lookup.len() == 1 {
-                            &lookup[0]
-                        } else {
-                            let segment = lookup
-                                .partition_point(|&(lo, _, _)| lo < cosine)
-                                .saturating_sub(1);
-                            &lookup[segment]
-                        };
-                        let t = ((cosine - lo) * inverse_width).clamp(0.0, 1.0);
-                        let t = if *lo == 0.0 { t } else { t.sqrt() };
-                        let position = t * (samples.len() - 1) as f32;
-                        let index = (position as usize).min(samples.len() - 2);
-                        let f = samples[index]
-                            + (samples[index + 1] - samples[index]) * (position - index as f32);
-                        sum += f * (g * minimum(scale_wo, scale_at(wi)));
+                        local.push(sum * inv_disks);
                     }
-                    result.push(sum / disk_count as f32);
                 }
+                local
+            };
+            if lanes > 1 && self.cosines.len() >= 16 {
+                let chunk = self.cosines.len().div_ceil(lanes);
+                let eval_ref = &eval_rows;
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = self
+                        .cosines
+                        .chunks(chunk)
+                        .enumerate()
+                        .map(|(block, slice)| {
+                            let start = block * chunk;
+                            scope.spawn(move || eval_ref(start, slice))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().unwrap())
+                        .collect()
+                })
+            } else {
+                eval_rows(0, &self.cosines)
             }
-            result
         } else {
             self.nodes.iter().map(|n| n.single).collect()
         };
