@@ -10,11 +10,15 @@ use crate::energy::{
 use crate::layers::{Coat, DELTA_ROUGHNESS, Fuzz, average_fresnel};
 use crate::microfacet::{Ggx, Interface, Refraction, cosine_sample, reflect, reflection_half};
 
+use crate::thin::{DirectionalTable, ThinOptics, minimum, unit};
+
 /// The material component selected by the sampler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LobeKind {
     /// Energy-preserving Oren–Nayar base.
     Diffuse,
+    /// Two-sided thin subsurface scattering.
+    Subsurface,
     /// Dielectric reflection, including total internal reflection.
     SpecularReflection,
     /// GGX conductor reflection.
@@ -32,6 +36,8 @@ pub enum LobeKind {
 pub struct LobeValues {
     /// Diffuse base.
     pub diffuse: Rgb,
+    /// Two-sided thin subsurface scattering.
+    pub subsurface: Rgb,
     /// Dielectric reflection.
     pub specular: Rgb,
     /// Metallic reflection.
@@ -50,6 +56,7 @@ impl LobeValues {
     pub fn get(self, lobe: LobeKind) -> Rgb {
         match lobe {
             LobeKind::Diffuse => self.diffuse,
+            LobeKind::Subsurface => self.subsurface,
             LobeKind::SpecularReflection => self.specular,
             LobeKind::Metallic => self.metallic,
             LobeKind::DielectricTransmission => self.transmission,
@@ -62,6 +69,11 @@ impl LobeValues {
     #[must_use]
     pub fn total(self) -> Rgb {
         let base = self.diffuse + self.specular + self.metallic + self.transmission;
+        let base = if self.subsurface == Rgb::ZERO {
+            base
+        } else {
+            base + self.subsurface
+        };
         if self.coat == Rgb::ZERO && self.fuzz == Rgb::ZERO {
             base
         } else {
@@ -74,6 +86,7 @@ impl LobeValues {
     pub fn scaled(self, factor: f32) -> Self {
         Self {
             diffuse: scale_color(self.diffuse, factor),
+            subsurface: scale_color(self.subsurface, factor),
             specular: scale_color(self.specular, factor),
             metallic: scale_color(self.metallic, factor),
             transmission: scale_color(self.transmission, factor),
@@ -86,6 +99,7 @@ impl LobeValues {
 #[derive(Default)]
 struct BaseLobes {
     diffuse: Rgb,
+    subsurface: Rgb,
     specular: Rgb,
     metallic: Rgb,
     transmission: Rgb,
@@ -101,6 +115,7 @@ impl From<BaseLobes> for LobeValues {
     fn from(base: BaseLobes) -> Self {
         Self {
             diffuse: base.diffuse,
+            subsurface: base.subsurface,
             specular: base.specular,
             metallic: base.metallic,
             transmission: base.transmission,
@@ -179,9 +194,9 @@ impl Default for BsdfOptions {
 /// Coat reflection and substrate attenuation are symmetric in the two
 /// exterior reflection directions. Fuzz uses the MaterialX LTC fit and
 /// attenuates the lower layers by its outgoing directional albedo. This
-/// directional layer is generally non-reciprocal. Its cosine-weighted
-/// reflection integrates to the fitted energy times its tint, bounded by one,
-/// and its conditional sampling density integrates to one.
+/// directional layer is generally non-reciprocal. Thin-film and thin-walled
+/// materials use symmetric fuzz weights and attenuation. The conditional
+/// sampling density integrates to one.
 #[derive(Debug, Clone)]
 pub struct OpenPbrBsdf {
     base_color: Rgb,
@@ -204,7 +219,9 @@ pub struct OpenPbrBsdf {
     diffuse_layer: Option<[DiffuseLayer; 2]>,
     coat: Option<Box<Coat>>,
     fuzz: Option<Fuzz>,
-    thin_walled: bool,
+    thin: Option<Box<ThinOptics>>,
+    diffuse_fraction: f32,
+    layered: bool,
 }
 
 impl OpenPbrBsdf {
@@ -266,6 +283,7 @@ impl OpenPbrBsdf {
             coat
         });
         bsdf.fuzz = (params.fuzz_weight > 0.0).then(|| Fuzz::new(params));
+        bsdf.layered = bsdf.coat.is_some() || bsdf.fuzz.is_some() || bsdf.thin.is_some();
         Ok(bsdf)
     }
 
@@ -290,10 +308,17 @@ impl OpenPbrBsdf {
         let base_color = Rgb::from_array(base_color);
         let specular = Rgb::from_array(specular_color);
         let dielectric = 1.0 - base_metalness;
+        let roughness = coated_roughness(params);
+        let mut thin = ThinOptics::new(params, roughness, ior);
+        let subsurface_weight = if params.geometry_thin_walled {
+            params.subsurface_weight
+        } else {
+            0.0
+        };
         let metal = scale_color(base_color, base_weight);
         let diffuse_weight = positive_product(
             positive_product(dielectric, base_weight),
-            1.0 - transmission_weight,
+            (1.0 - transmission_weight) * (1.0 - subsurface_weight),
         );
         let metal_weight = positive_product(base_metalness, specular_weight.min(1.0));
         let transmission_tint = Rgb::from_array(transmission_color);
@@ -312,23 +337,44 @@ impl OpenPbrBsdf {
             transmission_tint,
             f64::from(dielectric) * f64::from(transmission_weight),
         ));
-        let roughness = coated_roughness(params);
         let smooth = roughness <= DELTA_ROUGHNESS;
         let ggx = Ggx::new(roughness, specular_roughness_anisotropy);
 
-        let reflection_weight = ior.map(|n| if n == 1.0 { 0.0 } else { dielectric });
+        let reflection_weight = ior.map(|n| {
+            if n == 1.0 && thin.as_ref().is_none_or(|optics| optics.film.is_none()) {
+                0.0
+            } else {
+                dielectric
+            }
+        });
+        let diffuse_importance = f64::from(diffuse_weight) * precise_luminance(base_color);
+        let subsurface_importance = thin
+            .as_ref()
+            .map_or(0.0, |optics| precise_luminance(optics.subsurface));
+        let diffuse_fraction = if subsurface_importance > 0.0 {
+            group_probabilities(
+                [diffuse_importance, subsurface_importance],
+                [diffuse_importance > 0.0, true],
+            )[0]
+        } else {
+            1.0
+        };
         let mixture = std::array::from_fn(|index| {
-            let tint = [specular, Rgb::ONE][index];
+            let tint = if params.geometry_thin_walled {
+                specular
+            } else {
+                [specular, Rgb::ONE][index]
+            };
             let reflection_weight = reflection_weight[index];
             group_probabilities(
                 [
-                    f64::from(diffuse_weight) * precise_luminance(base_color),
+                    diffuse_importance + subsurface_importance,
                     f64::from(metal_weight),
                     f64::from(reflection_weight) * precise_luminance(tint)
                         + precise_luminance(transmission),
                 ],
                 [
-                    diffuse_weight > 0.0 && base_color != Rgb::ZERO,
+                    diffuse_importance > 0.0 || subsurface_importance > 0.0,
                     metal_weight > 0.0,
                     (reflection_weight > 0.0 && tint != Rgb::ZERO) || transmission != Rgb::ZERO,
                 ],
@@ -341,14 +387,66 @@ impl OpenPbrBsdf {
                 (table, scale)
             })
         };
-        let (conductor_energy, dielectric_energy) =
-            if !smooth && reflection_weight.into_iter().any(|w| w > 0.0) {
-                let (conductor, dielectric) =
-                    DielectricEnergy::new(ggx, [ior[0], ior[1].recip()], conductor, lanes);
-                (conductor, Some(dielectric))
-            } else {
-                (conductor(lanes), None)
+        let (conductor_energy, dielectric_energy) = if let Some(optics) = &mut thin {
+            let build = |index| {
+                let side = Side(index == 1 && !optics.thin_walled);
+                let eta = side.eta(ior[side.index()]);
+                (reflection_weight[side.index()] > 0.0 && optics.reflection_continuous > 0.0).then(
+                    || {
+                        DirectionalTable::new(ggx, Interface::critical_cosine(eta), |cos| {
+                            optics.coefficients(cos, eta, side.0).0
+                        })
+                    },
+                )
             };
+            let build_metal = || {
+                (!smooth && metal_weight > 0.0).then(|| {
+                    DirectionalTable::new(ggx, None, |cos| {
+                        optics.metal_fresnel(cos as f32, metal, specular)
+                    })
+                })
+            };
+            let build_transmission = || {
+                (optics.thin_walled
+                    && transmission != Rgb::ZERO
+                    && optics.transmission_continuous > 0.0)
+                    .then(|| {
+                        DirectionalTable::new(
+                            optics.transmission_ggx,
+                            Interface::critical_cosine(ior[0]),
+                            |cos| optics.coefficients(cos, ior[0], false).1,
+                        )
+                    })
+            };
+            let (front, back, metal, through) = std::thread::scope(|scope| {
+                let other = (lanes > 1 && !optics.thin_walled).then(|| scope.spawn(|| build(1)));
+                let metal = (lanes > 2).then(|| scope.spawn(build_metal));
+                let through =
+                    (lanes > 1 && optics.thin_walled).then(|| scope.spawn(build_transmission));
+                let front = build(0);
+                let back = if optics.thin_walled {
+                    None
+                } else {
+                    other.map_or_else(|| build(1), |w| w.join().unwrap())
+                };
+                (
+                    front,
+                    back,
+                    metal.map_or_else(build_metal, |w| w.join().unwrap()),
+                    through.map_or_else(build_transmission, |w| w.join().unwrap()),
+                )
+            });
+            optics.dielectric = [front, back];
+            optics.metal = metal;
+            optics.sheet_transmission = through;
+            (None, None)
+        } else if !smooth && reflection_weight.into_iter().any(|w| w > 0.0) {
+            let (conductor, dielectric) =
+                DielectricEnergy::new(ggx, [ior[0], ior[1].recip()], conductor, lanes);
+            (conductor, Some(dielectric))
+        } else {
+            (conductor(lanes), None)
+        };
         let mut bsdf = Self {
             base_color,
             diffuse_roughness: base_diffuse_roughness,
@@ -370,9 +468,12 @@ impl OpenPbrBsdf {
             diffuse_layer: None,
             coat: None,
             fuzz: None,
-            thin_walled: params.geometry_thin_walled,
+            thin: thin.map(Box::new),
+            diffuse_fraction,
+            layered: false,
         };
-        if diffuse_weight > 0.0 && base_color != Rgb::ZERO && ior != [1.0; 2] {
+        if bsdf.thin.is_none() && diffuse_weight > 0.0 && base_color != Rgb::ZERO && ior != [1.0; 2]
+        {
             let anisotropic = bsdf.is_anisotropic();
             bsdf.diffuse_layer = Some([Side(false), Side(true)].map(|side| {
                 let eta = side.eta(ior[side.index()]);
@@ -429,7 +530,7 @@ impl OpenPbrBsdf {
         };
         let side = Side::new(wo);
         let [diffuse, metal, dielectric] = self.mixture[side.index()];
-        let exterior = !side.0
+        let exterior = self.has_exterior_layers(side)
             && (self
                 .coat
                 .as_ref()
@@ -439,6 +540,13 @@ impl OpenPbrBsdf {
                     .is_some_and(|fuzz| fuzz.probability(fuzz.energy(wo.z)) > 0.0));
         exterior
             || diffuse > 0.0
+            || self.thin.as_ref().is_some_and(|optics| {
+                (metal > 0.0 && !self.smooth)
+                    || (dielectric > 0.0
+                        && ((self.reflection_weight[side.index()] > 0.0
+                            && optics.reflection_continuous > 0.0)
+                            || (self.transmits() && optics.transmission_continuous > 0.0)))
+            })
             || (metal > 0.0 && self.conductor_energy.is_some())
             || (dielectric > 0.0
                 && self.dielectric_energy.is_some()
@@ -494,25 +602,32 @@ impl OpenPbrBsdf {
     }
 
     fn evaluate_local(&self, side: Side, wo: Vec3, wi: Vec3, mode: TransportMode) -> LobeValues {
-        let mut lobes = LobeValues::from(self.evaluate_base(side, wo, wi, mode));
+        let mut lobes = LobeValues::from(if let Some(optics) = &self.thin {
+            self.evaluate_thin(optics, side, wo, wi, mode)
+        } else {
+            self.evaluate_base(side, wo, wi, mode)
+        });
         if let Some(coat) = &self.coat {
             let attenuation = self.coat_attenuation(coat, side, wo, wi);
             lobes.diffuse = multiply_color(lobes.diffuse, attenuation);
+            lobes.subsurface = multiply_color(lobes.subsurface, attenuation);
             lobes.specular = multiply_color(lobes.specular, attenuation);
             lobes.metallic = multiply_color(lobes.metallic, attenuation);
             lobes.transmission = multiply_color(lobes.transmission, attenuation);
-            if !side.0 && wi.z > 0.0 {
+            if self.has_exterior_layers(side) && wi.z > 0.0 {
                 lobes.coat = Rgb::from_array([coat.eval(wo, wi); 3]);
             }
         }
-        if !side.0
-            && let Some(fuzz) = self.fuzz
-        {
-            let energy = fuzz.energy(wo.z);
-            lobes = lobes.scaled(1.0 - energy);
-            if wi.z > 0.0 && energy > 0.0 {
-                let density = fuzz.ltc(wo).pdf_over_cosine(wi);
-                lobes.fuzz = scale_color(fuzz.color, positive_float(f64::from(energy) * density));
+        if let Some(fuzz) = self.fuzz {
+            lobes = lobes.scaled(self.fuzz_attenuation(side, wo, wi));
+            if self.has_exterior_layers(side) && wi.z > 0.0 {
+                let value =
+                    |wo: Vec3, wi| f64::from(fuzz.energy(wo.z)) * fuzz.ltc(wo).pdf_over_cosine(wi);
+                let mut reflection = value(wo, wi);
+                if self.thin.is_some() {
+                    reflection = reflection.min(value(wi, wo));
+                }
+                lobes.fuzz = scale_color(fuzz.color, positive_float(reflection));
             }
         }
         lobes
@@ -524,7 +639,7 @@ impl OpenPbrBsdf {
                 multiply_color(coat.leg_transmission(wo), coat.leg_transmission(wi)),
                 coat.darkening[side.index()],
             )
-        } else if self.thin_walled {
+        } else if self.is_thin_walled() {
             multiply_color(coat.leg_transmission(wo), coat.leg_transmission(wi))
         } else {
             // Only the exterior leg of a solid transmission traverses the coat.
@@ -560,8 +675,25 @@ impl OpenPbrBsdf {
         })
     }
 
+    fn is_thin_walled(&self) -> bool {
+        self.thin.as_ref().is_some_and(|optics| optics.thin_walled)
+    }
+
+    fn has_exterior_layers(&self, side: Side) -> bool {
+        !side.0 || self.is_thin_walled()
+    }
+
+    fn fuzz_attenuation(&self, side: Side, wo: Vec3, wi: Vec3) -> f32 {
+        if self.thin.is_none() {
+            return self.fuzz_survival(side, wo);
+        }
+        let outgoing = self.fuzz_survival(side, wo);
+        let incoming_side = if wi.z < 0.0 { Side(!side.0) } else { side };
+        outgoing.min(self.fuzz_survival(incoming_side, wi_z(wi)))
+    }
+
     fn fuzz_survival(&self, side: Side, wo: Vec3) -> f32 {
-        if side.0 {
+        if !self.has_exterior_layers(side) {
             1.0
         } else {
             self.fuzz.map_or(1.0, |fuzz| 1.0 - fuzz.energy(wo.z))
@@ -656,6 +788,354 @@ impl OpenPbrBsdf {
                 self.transmitted_value(single + multiple, transmission_scale(mode, eta));
         }
         lobes
+    }
+
+    fn thin_side(optics: &ThinOptics, side: Side) -> Side {
+        Side(side.0 && !optics.thin_walled)
+    }
+
+    fn thin_eta(&self, optics: &ThinOptics, side: Side) -> f64 {
+        let side = Self::thin_side(optics, side);
+        side.eta(self.ior[side.index()])
+    }
+
+    fn thin_coefficients(&self, optics: &ThinOptics, side: Side, cosine: f64) -> (Rgb, Rgb) {
+        let side = Self::thin_side(optics, side);
+        let (r, t) = optics.coefficients(cosine, self.thin_eta(optics, side), side.0);
+        let transmission = if optics.thin_walled {
+            t * (optics.dielectric_weight * optics.transmission_weight)
+        } else {
+            multiply_color(self.transmission, t)
+        };
+        (
+            r * self.dielectric_tint(side) * self.reflection_weight[side.index()],
+            transmission,
+        )
+    }
+
+    fn thin_albedo(&self, optics: &ThinOptics, side: Side, w: Vec3) -> Rgb {
+        let side = Self::thin_side(optics, side);
+        if self.reflection_weight[side.index()] == 0.0 {
+            return Rgb::ZERO;
+        }
+        let table = &optics.dielectric[side.index()];
+        let continuous = optics.reflection_continuous;
+        let mut result = Rgb::ZERO;
+        if continuous < 1.0 {
+            result = optics
+                .coefficients(f64::from(w.z.abs()), self.thin_eta(optics, side), side.0)
+                .0
+                * (1.0 - continuous);
+        }
+        if let Some(table) = table {
+            let a = table.at(w);
+            result += (a.single + if self.multiscatter { a.loss } else { Rgb::ZERO }) * continuous;
+        }
+        unit(result)
+    }
+
+    fn sheet_guard(&self, optics: &ThinOptics, side: Side, wo: Vec3, wi: Vec3) -> Rgb {
+        let Some(table) = &optics.sheet_transmission else {
+            return Rgb::ONE;
+        };
+        let scale = |w: Vec3| {
+            let available = (Rgb::ONE - self.thin_albedo(optics, side, w)).to_array();
+            let continuous = optics.transmission_continuous;
+            let mut through = table.at(w).single * continuous;
+            if continuous < 1.0 {
+                through += optics
+                    .coefficients(f64::from(w.z.abs()), self.ior[0], false)
+                    .1
+                    * (1.0 - continuous);
+            }
+            Rgb::from_array(std::array::from_fn(|c| {
+                (available[c] / through.to_array()[c].max(f32::MIN_POSITIVE)).min(1.0)
+            }))
+        };
+        minimum(scale(wo), scale(wi))
+    }
+
+    fn directional_return(&self, table: Option<&DirectionalTable>, wo: Vec3, wi: Vec3) -> Rgb {
+        if !self.multiscatter {
+            return Rgb::ZERO;
+        }
+        let Some(table) = table else { return Rgb::ZERO };
+        let left = table.at(wo).loss.to_array();
+        let right = table.at(wi).loss.to_array();
+        let mean = table.mean_loss.to_array();
+        Rgb::from_array(std::array::from_fn(|c| {
+            if mean[c] > 0.0 {
+                left[c] * right[c] / (PI * mean[c])
+            } else {
+                0.0
+            }
+        }))
+    }
+
+    fn evaluate_thin(
+        &self,
+        optics: &ThinOptics,
+        side: Side,
+        wo: Vec3,
+        wi: Vec3,
+        mode: TransportMode,
+    ) -> BaseLobes {
+        let side = Self::thin_side(optics, side);
+        let eta = self.thin_eta(optics, side);
+        let mut lobes = BaseLobes::default();
+        let reflected = wi.z > 0.0;
+        if (reflected && self.diffuse_weight > 0.0) || optics.subsurface != Rgb::ZERO {
+            let incoming_side = if reflected || optics.thin_walled {
+                side
+            } else {
+                Side(!side.0)
+            };
+            let survival = (Rgb::ONE - self.thin_albedo(optics, side, wo))
+                * (Rgb::ONE - self.thin_albedo(optics, incoming_side, wi));
+            if reflected {
+                lobes.diffuse = eon(
+                    self.base_color,
+                    self.diffuse_roughness,
+                    wo,
+                    wi,
+                    self.multiscatter,
+                ) * self.diffuse_weight
+                    * survival;
+            }
+            let fraction = if reflected {
+                1.0 - optics.forward
+            } else {
+                optics.forward
+            };
+            lobes.subsurface = optics.subsurface * (fraction / PI) * survival;
+        }
+        if reflected {
+            if let Some((h, cos)) = reflection_half(wo, wi) {
+                let single = self.ggx.density(h) * self.ggx.geometry_over_cosines(wo, wi) * 0.25;
+                if optics.reflection_continuous > 0.0 && self.reflection_weight[side.index()] > 0.0
+                {
+                    let (r, _) = self.thin_coefficients(optics, side, cos);
+                    let multiple =
+                        self.directional_return(optics.dielectric[side.index()].as_ref(), wo, wi);
+                    lobes.specular = (r * single
+                        + multiple
+                            * self.dielectric_tint(side)
+                            * self.reflection_weight[side.index()])
+                        * optics.reflection_continuous;
+                }
+                if let Some(table) = &optics.metal {
+                    lobes.metallic = (optics.metal_fresnel(cos as f32, self.metal, self.specular)
+                        * single
+                        + self.directional_return(Some(table), wo, wi))
+                        * self.metal_weight;
+                }
+            }
+        } else if self.transmits() && optics.transmission_continuous > 0.0 {
+            if optics.thin_walled {
+                let ggx = optics.transmission_ggx;
+                let virtual_wi = flip_z(wi);
+                if let Some((h, cos)) = reflection_half(wo, virtual_wi) {
+                    let single = ggx.density(h) * ggx.geometry_over_cosines(wo, virtual_wi) * 0.25;
+                    let (_, t) = self.thin_coefficients(optics, side, cos);
+                    lobes.transmission = t
+                        * (single * optics.transmission_continuous)
+                        * self.sheet_guard(optics, side, wo, wi);
+                }
+            } else if let Some(event) =
+                Refraction::new(wo, wi, side.indices(self.ior[side.index()]))
+            {
+                let single = self.ggx.density(event.half)
+                    * self.ggx.geometry_over_cosines(wo, wi)
+                    * event.cos_out
+                    * event.jacobian;
+                let (_, t) = self.thin_coefficients(optics, side, f64::from(event.cos_out));
+                lobes.transmission = t * (single * transmission_scale(mode, eta));
+            }
+        }
+        lobes
+    }
+
+    // Index-matched solid glass and thin sheets can have simultaneous discrete
+    // and continuous components. Reserve support even at an angular zero.
+    fn thin_events(&self, optics: &ThinOptics, side: Side, wo: Vec3) -> [f32; 4] {
+        let side = Self::thin_side(optics, side);
+        if !optics.thin_walled
+            && optics.reflection_continuous == 1.0
+            && optics.transmission_continuous == 1.0
+        {
+            return [0.0, 0.0, 1.0, 0.0];
+        }
+        let (r, t) = self.thin_coefficients(optics, side, f64::from(wo.z));
+        let reflection = f64::from(optics.reflection_continuous);
+        let transmission = f64::from(optics.transmission_continuous);
+        let can_reflect =
+            self.reflection_weight[side.index()] > 0.0 && self.dielectric_tint(side) != Rgb::ZERO;
+        let weights = [
+            precise_luminance(r) * (1.0 - reflection),
+            precise_luminance(t) * (1.0 - transmission),
+            precise_luminance(r).max(0.02) * reflection,
+            precise_luminance(t).max(0.02) * transmission,
+        ];
+        // A zero-valued impulse can still own the dielectric group (for instance
+        // an anti-reflective film at one angle with no transmission lobe).
+        let active = [
+            can_reflect && reflection < 1.0,
+            t != Rgb::ZERO && transmission < 1.0,
+            can_reflect && reflection > 0.0,
+            self.transmits() && transmission > 0.0,
+        ];
+        group_probabilities(
+            std::array::from_fn(|i| if active[i] { weights[i] } else { 0.0 }),
+            active,
+        )
+    }
+
+    fn thin_solid_choice(&self, f: f32) -> f32 {
+        if !self.transmits() || f == 1.0 {
+            0.0
+        } else {
+            (1.0 - f).clamp(0.02, 0.98)
+        }
+    }
+
+    fn pdf_thin(
+        &self,
+        optics: &ThinOptics,
+        side: Side,
+        wo: Vec3,
+        wi: Vec3,
+        [diffuse, metal, dielectric]: [f32; 3],
+    ) -> f32 {
+        let side = Self::thin_side(optics, side);
+        let reflected = wi.z > 0.0;
+        let subsurface_fraction = if reflected {
+            1.0 - optics.forward
+        } else {
+            optics.forward
+        };
+        let diffuse_pdf = diffuse
+            * ((1.0 - self.diffuse_fraction) * subsurface_fraction
+                + if reflected {
+                    self.diffuse_fraction
+                } else {
+                    0.0
+                })
+            * wi.z.abs()
+            / PI;
+        let glossy = |ggx: Ggx| {
+            [wi, flip_z(wi)]
+                .into_iter()
+                .filter_map(|w| reflection_half(wo, w))
+                .map(|(h, _)| ggx.reflection_pdf(wo, h))
+                .sum::<f32>()
+        };
+        let mut pdf = diffuse_pdf;
+        if reflected && !self.smooth && metal > 0.0 {
+            pdf += metal * glossy(self.ggx);
+        }
+        if dielectric == 0.0 {
+            return pdf;
+        }
+        let eta = self.thin_eta(optics, side);
+        if !optics.thin_walled && optics.transmission_continuous == 1.0 {
+            let density: f32 = if reflected {
+                [wi, flip_z(wi)]
+                    .into_iter()
+                    .filter_map(|w| reflection_half(wo, w))
+                    .map(|(h, cos)| {
+                        self.ggx.reflection_pdf(wo, h)
+                            * (1.0 - self.thin_solid_choice(Interface::new(cos, eta).reflectance))
+                    })
+                    .sum()
+            } else {
+                [wi, flip_z(wi)]
+                    .into_iter()
+                    .filter_map(|w| Refraction::new(wo, w, side.indices(self.ior[side.index()])))
+                    .map(|e| {
+                        self.ggx.visible_pdf(wo, e.half, e.cos_out)
+                            * e.jacobian
+                            * self.thin_solid_choice(e.fresnel)
+                    })
+                    .sum()
+            };
+            pdf + dielectric * density
+        } else {
+            let [_, _, r, t] = self.thin_events(optics, side, wo);
+            pdf + dielectric
+                * if reflected {
+                    r * glossy(self.ggx)
+                } else {
+                    t * glossy(optics.transmission_ggx)
+                }
+        }
+    }
+
+    fn propose_thin(
+        &self,
+        optics: &ThinOptics,
+        side: Side,
+        wo: Vec3,
+        group: Group,
+        [u, v]: [f32; 2],
+    ) -> Option<(Option<Vec3>, LobeKind)> {
+        let side = Self::thin_side(optics, side);
+        let eta = self.thin_eta(optics, side);
+        let event = match group {
+            Group::Diffuse if u < self.diffuse_fraction => (
+                Some(cosine_sample([remap(u, self.diffuse_fraction), v])),
+                LobeKind::Diffuse,
+            ),
+            Group::Diffuse => {
+                let u = remap(u - self.diffuse_fraction, 1.0 - self.diffuse_fraction);
+                let reflect = 1.0 - optics.forward;
+                let wi = if u < reflect {
+                    cosine_sample([remap(u, reflect), v])
+                } else {
+                    flip_z(cosine_sample([remap(u - reflect, optics.forward), v]))
+                };
+                (Some(wi), LobeKind::Subsurface)
+            }
+            Group::Metal(_) if self.smooth => (None, LobeKind::Metallic),
+            Group::Metal(_) => {
+                let h = self.ggx.sample_visible(wo, [u, v]);
+                (Some(wi_z(reflect(wo, h))), LobeKind::Metallic)
+            }
+            Group::Dielectric(component)
+                if !optics.thin_walled && optics.transmission_continuous == 1.0 =>
+            {
+                let h = self.ggx.sample_visible(wo, [u, v]);
+                let interface = Interface::new(f64::from(wo.dot(h)), eta);
+                if component < self.thin_solid_choice(interface.reflectance) {
+                    (
+                        Some(flip_z(wi_z(interface.refract(wo, h, eta)))),
+                        LobeKind::DielectricTransmission,
+                    )
+                } else {
+                    (Some(wi_z(reflect(wo, h))), LobeKind::SpecularReflection)
+                }
+            }
+            Group::Dielectric(component) => {
+                let [rd, td, rc, tc] = self.thin_events(optics, side, wo);
+                if rd > 0.0 && component < rd {
+                    (None, LobeKind::SpecularReflection)
+                } else if td > 0.0 && (component < rd + td || rc + tc == 0.0) {
+                    (None, LobeKind::DielectricTransmission)
+                } else if rc > 0.0 && (component < rd + td + rc || tc == 0.0) {
+                    let h = self.ggx.sample_visible(wo, [u, v]);
+                    (Some(wi_z(reflect(wo, h))), LobeKind::SpecularReflection)
+                } else if tc > 0.0 {
+                    let h = optics.transmission_ggx.sample_visible(wo, [u, v]);
+                    (
+                        Some(flip_z(wi_z(reflect(wo, h)))),
+                        LobeKind::DielectricTransmission,
+                    )
+                } else {
+                    return None;
+                }
+            }
+            Group::Coat(_) | Group::Fuzz => unreachable!(),
+        };
+        Some(event)
     }
 
     fn reflected_albedo(&self, side: Side, w: Vec3) -> f32 {
@@ -774,7 +1254,7 @@ impl OpenPbrBsdf {
     }
 
     fn has_layers(&self) -> bool {
-        self.coat.is_some() || self.fuzz.is_some()
+        self.layered
     }
 
     fn pdf_local(&self, side: Side, wo: Vec3, wi: Vec3) -> f32 {
@@ -792,7 +1272,12 @@ impl OpenPbrBsdf {
         wi: Vec3,
         [diffuse, metal, dielectric, coat, fuzz]: [f32; 5],
     ) -> f32 {
-        let mut pdf = self.pdf_base(side, wo, wi, [diffuse, metal, dielectric]);
+        let base = [diffuse, metal, dielectric];
+        let mut pdf = if let Some(optics) = &self.thin {
+            self.pdf_thin(optics, side, wo, wi, base)
+        } else {
+            self.pdf_base(side, wo, wi, base)
+        };
         if coat > 0.0 {
             pdf += coat * self.coat.as_ref().unwrap().pdf(wo, wi);
         }
@@ -908,7 +1393,11 @@ impl OpenPbrBsdf {
             }
             Group::Fuzz => (self.fuzz?.ltc(wo).sample(u_dir), LobeKind::Fuzz),
             _ => {
-                let (wi, lobe) = self.propose_base(side, wo, group, u_dir)?;
+                let (wi, lobe) = if let Some(optics) = &self.thin {
+                    self.propose_thin(optics, side, wo, group, u_dir)?
+                } else {
+                    self.propose_base(side, wo, group, u_dir)?
+                };
                 let Some(wi) = wi else {
                     return self.delta(side, wo, lobe, mode, probabilities);
                 };
@@ -916,7 +1405,7 @@ impl OpenPbrBsdf {
             }
         };
         let normalized = direction(wi)?;
-        let eta = if wi.z < 0.0 {
+        let eta = if wi.z < 0.0 && !self.is_thin_walled() {
             side.eta(self.ior[side.index()])
         } else {
             1.0
@@ -1075,7 +1564,7 @@ impl OpenPbrBsdf {
 
     fn sampling_probabilities(&self, side: Side, wo: Vec3) -> [f32; 5] {
         let [diffuse, metal, dielectric] = self.mixture[side.index()];
-        if side.0 || !self.has_layers() {
+        if !self.has_exterior_layers(side) || !self.has_layers() {
             return [diffuse, metal, dielectric, 0.0, 0.0];
         }
         let coat = self.coat.as_ref().map_or(0.0, |coat| coat.probability(wo));
@@ -1172,12 +1661,23 @@ impl OpenPbrBsdf {
         let incident = side.orient(incident).as_dvec3().normalize();
         let eta = side.eta(self.ior[side.index()]);
         let dielectric = !self.smooth && eta != 1.0 && self.dielectric_energy.is_some();
-        let reflection = self.conductor_energy.is_some() || dielectric;
-        let transmission = self.transmission != Rgb::ZERO && dielectric;
+        let reflection = self.conductor_energy.is_some()
+            || dielectric
+            || self
+                .thin
+                .as_ref()
+                .is_some_and(|o| o.reflection_continuous > 0.0 || o.metal.is_some());
+        let transmission = self.transmits()
+            && (dielectric
+                || self
+                    .thin
+                    .as_ref()
+                    .is_some_and(|o| o.transmission_continuous > 0.0));
+        let sheet = self.thin.as_ref().filter(|o| o.thin_walled);
         let coat = self
             .coat
             .as_ref()
-            .filter(|coat| !side.0 && !coat.smooth && coat.eta != 1.0);
+            .filter(|coat| self.has_exterior_layers(side) && !coat.smooth && coat.eta != 1.0);
         if !reflection && !transmission && coat.is_none() {
             return;
         }
@@ -1194,7 +1694,7 @@ impl OpenPbrBsdf {
                     .normalize();
                 let reflected = 2.0 * incident.dot(half) * half - incident;
                 if incident.dot(half) > 0.0 && reflected.z >= 1e-7 {
-                    visit(reflected.as_vec3());
+                    visit(side.orient(reflected.as_vec3()));
                 }
             }
             let half = DVec3::new(offset * alpha, 0.0, 1.0).normalize();
@@ -1207,6 +1707,19 @@ impl OpenPbrBsdf {
                 visit(side.orient(reflected.as_vec3()));
             }
             if transmission {
+                if let Some(sheet) = sheet {
+                    let h = DVec3::new(
+                        offset * f64::from(sheet.transmission_ggx.plane_alpha(axis)),
+                        0.0,
+                        1.0,
+                    )
+                    .normalize();
+                    let reflected = 2.0 * incident.dot(h) * h - incident;
+                    if reflected.z >= 1e-7 {
+                        visit(side.orient(flip_z(reflected.as_vec3())));
+                    }
+                    continue;
+                }
                 // Project onto the in-plane tangent directly. Recovering sine
                 // from 1 - cosine² loses small tilts that low IORs amplify.
                 let tangent = DVec3::new(half.z, 0.0, -half.x);
@@ -1226,20 +1739,35 @@ impl OpenPbrBsdf {
     fn delta_values(&self, side: Side, wo: Vec3, wi: Vec3, f: f32, scale: f32) -> LobeValues {
         let mut values = LobeValues::default();
         if wi.z > 0.0 {
-            if self.smooth {
+            if self.thin.is_none() && self.smooth {
                 [values.metallic, values.specular] = self.mirror_weights(side, wo.z, f);
                 if self.has_layers() && self.metal_weight > 0.0 {
                     let support = conductor_fresnel(self.metal, self.specular, wo.z);
                     values.metallic = preserve_positive_channels(values.metallic, support);
                 }
             }
-            if !side.0
+            if self.has_exterior_layers(side)
                 && let Some(coat) = self.coat.as_ref().filter(|coat| coat.smooth)
             {
                 values.coat = Rgb::from_array([coat.mirror(wo); 3]);
             }
-        } else {
+        } else if self.thin.is_none() {
             values.transmission = self.transmitted_value(1.0 - f, scale);
+        }
+        if let Some(optics) = &self.thin {
+            let (r, t) = self.thin_coefficients(optics, side, f64::from(wo.z));
+            if wi.z > 0.0 {
+                values.specular = r * (1.0 - optics.reflection_continuous);
+                if self.smooth && self.metal_weight > 0.0 {
+                    values.metallic =
+                        optics.metal_fresnel(wo.z, self.metal, self.specular) * self.metal_weight;
+                }
+            } else {
+                values.transmission = t * (scale * (1.0 - optics.transmission_continuous));
+                if optics.thin_walled {
+                    values.transmission *= self.sheet_guard(optics, side, wo, wi);
+                }
+            }
         }
         if let Some(coat) = &self.coat {
             let attenuation = self.coat_attenuation(coat, side, wo, wi);
@@ -1247,8 +1775,8 @@ impl OpenPbrBsdf {
             values.specular = multiply_color(values.specular, attenuation);
             values.transmission = multiply_color(values.transmission, attenuation);
         }
-        if !side.0 && self.fuzz.is_some() {
-            values = values.scaled(self.fuzz_survival(side, wo));
+        if self.fuzz.is_some() {
+            values = values.scaled(self.fuzz_attenuation(side, wo, wi));
         }
         values
     }
@@ -1264,7 +1792,14 @@ impl OpenPbrBsdf {
         let wo = side.orient(wo);
         let eta = side.eta(self.ior[side.index()]);
         let interface = Interface::new(f64::from(wo.z), eta);
-        if self.smooth || (!side.0 && self.coat.as_ref().is_some_and(|coat| coat.smooth)) {
+        if self.smooth
+            || self
+                .thin
+                .as_ref()
+                .is_some_and(|o| o.reflection_continuous < 1.0)
+            || (self.has_exterior_layers(side)
+                && self.coat.as_ref().is_some_and(|coat| coat.smooth))
+        {
             let reflected = reflect(wo, Vec3::Z);
             let values = self.delta_values(side, wo, reflected, interface.reflectance, 1.0);
             if let Some(reflected) = direction(reflected) {
@@ -1284,8 +1819,18 @@ impl OpenPbrBsdf {
                 }
             }
         }
-        if (self.smooth || eta == 1.0) && self.transmits() && interface.reflectance < 1.0 {
-            let refracted = interface.refract(wo, Vec3::Z, eta);
+        let delta_transmission = self.thin.as_ref().map_or(self.smooth || eta == 1.0, |o| {
+            o.transmission_continuous < 1.0
+        });
+        if delta_transmission
+            && self.transmits()
+            && (self.is_thin_walled() || interface.reflectance < 1.0)
+        {
+            let refracted = if self.is_thin_walled() {
+                -wo
+            } else {
+                interface.refract(wo, Vec3::Z, eta)
+            };
             let weight = self
                 .delta_values(side, wo, refracted, interface.reflectance, 1.0)
                 .transmission;
@@ -1340,8 +1885,28 @@ impl OpenPbrBsdf {
         } else {
             0.0
         };
-        let (wi, pdf, eta, fresnel) =
-            self.delta_geometry(side, wo, lobe, [metal, dielectric, coat]);
+        let (wi, pdf, eta, fresnel) = if let Some(optics) = &self.thin {
+            let eta = self.thin_eta(optics, side);
+            let interface = Interface::new(f64::from(wo.z), eta);
+            let [r, t, ..] = self.thin_events(optics, side, wo);
+            if lobe == LobeKind::DielectricTransmission {
+                let (wi, eta) = if optics.thin_walled {
+                    (-wo, 1.0)
+                } else {
+                    (interface.refract(wo, Vec3::Z, eta), eta)
+                };
+                (wi, dielectric * t, eta, interface.reflectance)
+            } else {
+                (
+                    reflect(wo, Vec3::Z),
+                    if self.smooth { metal } else { 0.0 } + dielectric * r + coat,
+                    1.0,
+                    interface.reflectance,
+                )
+            }
+        } else {
+            self.delta_geometry(side, wo, lobe, [metal, dielectric, coat])
+        };
         let values = self.delta_values(side, wo, wi, fresnel, transmission_scale(mode, eta));
         Some((
             BsdfSample {

@@ -23,7 +23,7 @@ pub(crate) struct Furnace {
     /// Native JSON file containing one OpenPBR material.
     #[arg(long, conflicts_with = "sweep")]
     material: Option<PathBuf>,
-    /// Evaluate the canonical base, coat, and fuzz roughness matrix.
+    /// Evaluate base, coat, fuzz, thin-film, and thin-walled material cases.
     #[arg(long)]
     sweep: bool,
     /// Monte Carlo trials per angle.
@@ -134,14 +134,26 @@ type SweepCase = (
     OpenPbrParams,
 );
 
-fn sweep_cases() -> [SweepCase; 12] {
+fn sweep_cases() -> [SweepCase; 18] {
     const SPECULAR: &[f32] = &[0.01, 0.25, 0.5, 0.8];
+    const SHEET: &[f32] = &[0.0, 0.005, 0.25, 0.5, 0.8];
+    const FILM: &[f32] = &[0.0, 0.25, 0.5, 0.8];
     const COAT: &[f32] = &[0.0, 0.25, 0.6];
     const FUZZ: &[f32] = &[0.0, 0.5, 1.0];
     let white = OpenPbrParams {
         base_color: [1.0; 3],
         specular_ior: 1.5,
         ..OpenPbrParams::default()
+    };
+    let film = OpenPbrParams {
+        thin_film_weight: 1.0,
+        thin_film_ior: 1.35,
+        thin_film_thickness: 0.38,
+        ..white.clone()
+    };
+    let sheet = OpenPbrParams {
+        geometry_thin_walled: true,
+        ..white.clone()
     };
     let coat = OpenPbrParams {
         coat_weight: 0.8,
@@ -258,6 +270,68 @@ fn sweep_cases() -> [SweepCase; 12] {
                 ..coat
             },
         ),
+        ("film_dielectric", FILM, &BOTH_SIDES, specular, film.clone()),
+        (
+            "film_conductor",
+            FILM,
+            EXTERIOR,
+            specular,
+            OpenPbrParams {
+                base_color: [0.92, 0.66, 0.28],
+                base_metalness: 1.0,
+                ..film.clone()
+            },
+        ),
+        (
+            "film_coat_fuzz",
+            FILM,
+            EXTERIOR,
+            specular,
+            OpenPbrParams {
+                coat_weight: 0.8,
+                coat_roughness: 0.25,
+                fuzz_weight: 0.65,
+                base_metalness: 0.45,
+                specular_roughness_anisotropy: 0.75,
+                ..film.clone()
+            },
+        ),
+        (
+            "film_glass",
+            FILM,
+            &BOTH_SIDES,
+            specular,
+            OpenPbrParams {
+                transmission_weight: 1.0,
+                ..film
+            },
+        ),
+        (
+            "thin_sheet",
+            SHEET,
+            &BOTH_SIDES,
+            specular,
+            OpenPbrParams {
+                transmission_weight: 1.0,
+                ..sheet.clone()
+            },
+        ),
+        (
+            "thin_subsurface",
+            SHEET,
+            &BOTH_SIDES,
+            specular,
+            OpenPbrParams {
+                subsurface_weight: 0.8,
+                subsurface_color: [1.0; 3],
+                subsurface_scatter_anisotropy: 0.65,
+                transmission_weight: 0.15,
+                thin_film_weight: 0.75,
+                coat_weight: 0.6,
+                fuzz_weight: 0.5,
+                ..sheet
+            },
+        ),
     ]
 }
 
@@ -275,6 +349,7 @@ fn report_json(angles: &[f32], report: &FurnaceReport) -> Value {
                     "transmission": lobes.transmission,
                     "coat": lobes.coat,
                     "fuzz": lobes.fuzz,
+                    "subsurface": lobes.subsurface,
                 },
                 "angle_degrees": angle,
                 "outgoing": sample.outgoing,

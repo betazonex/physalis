@@ -7,6 +7,7 @@ mod energy;
 mod layers;
 mod microfacet;
 mod surface;
+mod thin;
 
 pub use surface::{
     BsdfEval, BsdfOptions, BsdfSample, InvalidMaterial, LobeKind, LobeValues, OpenPbrBsdf,

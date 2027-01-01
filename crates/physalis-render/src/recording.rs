@@ -377,6 +377,7 @@ fn serialize_ray<S: Serializer>(ray: &Ray, serializer: S) -> Result<S::Ok, S::Er
 fn serialize_lobe<S: Serializer>(lobe: &LobeKind, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(match lobe {
         LobeKind::Diffuse => "diffuse",
+        LobeKind::Subsurface => "subsurface",
         LobeKind::SpecularReflection => "specular_reflection",
         LobeKind::Metallic => "metallic",
         LobeKind::DielectricTransmission => "dielectric_transmission",

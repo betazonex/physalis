@@ -143,6 +143,7 @@ impl SceneLines {
 pub(crate) fn lobe_color(lobe: LobeKind) -> [f32; 3] {
     match lobe {
         LobeKind::Diffuse => [0.28, 0.78, 0.47],
+        LobeKind::Subsurface => [0.31, 0.86, 0.83],
         LobeKind::SpecularReflection => [0.38, 0.71, 1.0],
         LobeKind::Metallic => [1.0, 0.53, 0.28],
         LobeKind::DielectricTransmission => [0.92, 0.50, 0.96],

@@ -33,7 +33,7 @@ pub struct LobeSample {
     pub outgoing: Vec3,
     /// Total continuous radiance BSDF in linear RGB.
     pub value: Rgb,
-    /// Continuous radiance BSDF, including its six lobe values.
+    /// Continuous radiance BSDF, including its lobe values.
     pub breakdown: BsdfEval,
     /// The same values multiplied by the absolute incident cosine.
     pub cosine_weighted: BsdfEval,
@@ -339,7 +339,7 @@ fn furnace_at<const LUMINANCE: bool>(
     let mut mean = [0.0; 3];
     let mut m2 = [0.0; 3];
     let mut radiance = [0.0; 3];
-    let mut lobe_means = [[0.0; 3]; 6];
+    let mut lobe_means = [[0.0; 3]; 7];
     let mut luminance_mean = 0.0;
     let mut luminance_m2 = 0.0;
     for i in 0..sample_count {
@@ -380,6 +380,7 @@ fn furnace_at<const LUMINANCE: bool>(
             lobes.transmission,
             lobes.coat,
             lobes.fuzz,
+            lobes.subsurface,
         ]) {
             for (channel, value) in mean.iter_mut().zip(lobe.to_array()) {
                 *channel += (f64::from(value) * weight - *channel) / n;
@@ -403,7 +404,15 @@ fn furnace_at<const LUMINANCE: bool>(
     let n = f64::from(sample_count);
     let rgb = |v: [f64; 3]| Rgb::from_array(v.map(|x| x as f32));
     let standard_error = |v: f64| (v / ((n - 1.0) * n)).max(0.0).sqrt();
-    let [diffuse, specular, metallic, transmission, coat, fuzz] = lobe_means.map(rgb);
+    let [
+        diffuse,
+        specular,
+        metallic,
+        transmission,
+        coat,
+        fuzz,
+        subsurface,
+    ] = lobe_means.map(rgb);
     let sample = FurnaceSample {
         outgoing,
         radiance: rgb(radiance),
@@ -415,6 +424,7 @@ fn furnace_at<const LUMINANCE: bool>(
             transmission,
             coat,
             fuzz,
+            subsurface,
         },
         standard_error: rgb(m2.map(standard_error)),
         sample_count,

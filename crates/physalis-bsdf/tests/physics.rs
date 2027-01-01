@@ -2052,7 +2052,12 @@ fn coat_transmission_uses_covered_path_and_exterior_leg() {
         ..params.clone()
     });
     let expected = Rgb::ONE * (1.0 - weight) + Rgb::new(0.0, 0.25, 1.0) * (weight * 0.96 * 0.96);
-    close(entering(&thin).value, bare.value * expected, 1e-6);
+    let thin_transmission = delta_events(&thin, 0.0)
+        .into_iter()
+        .find(|event| event.lobe == LobeKind::DielectricTransmission)
+        .unwrap();
+    close(thin_transmission.weight, expected * (24.0 / 26.0), 1e-6);
+    assert_eq!(thin_transmission.direction, -Vec3::Z);
 
     let tir = material(OpenPbrParams {
         coat_ior: 0.7,
@@ -2371,6 +2376,8 @@ fn inactive_layers_preserve_substrate_queries_bit_for_bit() {
         coat_roughness_anisotropy: 1.0,
         fuzz_roughness: 0.0,
         fuzz_color: [0.1, 0.3, 0.7],
+        thin_film_ior: 2.4,
+        thin_film_thickness: 3.0,
         ..base
     });
     for i in 0..4096 {
@@ -2543,4 +2550,216 @@ fn layered_compilation_budget() {
         }
     }
     assert!(slow.is_empty(), "{slow:?}");
+}
+
+#[test]
+fn thin_sheet_impulses_and_subsurface_split() {
+    let normal = Vec3::Z;
+    let sheet = material(OpenPbrParams {
+        geometry_thin_walled: true,
+        ..glass(0.0)
+    });
+    for wo in [normal, -normal] {
+        let events = delta_events(&sheet, wo.z.acos());
+        assert_eq!(events.len(), 2);
+        let reflection = events
+            .iter()
+            .find(|event| event.lobe == LobeKind::SpecularReflection)
+            .unwrap();
+        let transmission = events
+            .iter()
+            .find(|event| event.lobe == LobeKind::DielectricTransmission)
+            .unwrap();
+        assert!((reflection.weight.to_array()[0] - 2.0 / 26.0).abs() < 1e-7);
+        assert!((transmission.weight.to_array()[0] - 24.0 / 26.0).abs() < 1e-7);
+        let sample = sheet.sample(wo, 0.5, [0.5; 2]).unwrap();
+        assert_eq!(sample.eta, 1.0);
+        assert_eq!(sample.wi, -wo);
+        assert!(sample.is_delta);
+    }
+
+    for g in [-1.0, -0.4, 0.0, 0.65, 1.0] {
+        let subsurface = material(OpenPbrParams {
+            geometry_thin_walled: true,
+            subsurface_weight: 1.0,
+            subsurface_scatter_anisotropy: g,
+            subsurface_color: [1.0; 3],
+            specular_weight: 0.0,
+            ..OpenPbrParams::default()
+        });
+        for wo in [normal, -normal] {
+            assert!(subsurface.has_continuous_lobe(wo));
+            for (wi, weight) in [(wo, (1.0 - g) * 0.5), (-wo, (1.0 + g) * 0.5)] {
+                let result = subsurface.eval_lobes(wo, wi).lobes.unwrap().subsurface;
+                assert_eq!(result, Rgb::from_array([weight / PI; 3]));
+                assert_eq!(subsurface.pdf(wo, wi), weight / PI);
+            }
+            let sample = subsurface.sample(wo, 0.5, [0.5; 2]).unwrap();
+            assert_eq!(sample.lobe, LobeKind::Subsurface);
+            assert_eq!(sample.eta, 1.0);
+        }
+    }
+}
+
+fn thin_physics_cases() -> [OpenPbrParams; 7] {
+    let film = OpenPbrParams {
+        base_color: [1.0; 3],
+        thin_film_weight: 1.0,
+        thin_film_thickness: 0.38,
+        thin_film_ior: 1.35,
+        specular_roughness: 0.47,
+        ..OpenPbrParams::default()
+    };
+    let layers = OpenPbrParams {
+        coat_weight: 0.75,
+        coat_roughness: 0.25,
+        fuzz_weight: 0.6,
+        specular_roughness_anisotropy: 0.7,
+        ..film.clone()
+    };
+    [
+        film.clone(),
+        OpenPbrParams {
+            base_metalness: 1.0,
+            ..film.clone()
+        },
+        OpenPbrParams {
+            base_metalness: 0.4,
+            ..layers.clone()
+        },
+        OpenPbrParams {
+            transmission_weight: 1.0,
+            ..film
+        },
+        OpenPbrParams {
+            geometry_thin_walled: true,
+            ..glass(0.005)
+        },
+        OpenPbrParams {
+            geometry_thin_walled: true,
+            ..glass(0.65)
+        },
+        OpenPbrParams {
+            geometry_thin_walled: true,
+            transmission_weight: 0.15,
+            subsurface_weight: 0.8,
+            subsurface_color: [1.0; 3],
+            subsurface_scatter_anisotropy: 0.65,
+            ..layers
+        },
+    ]
+}
+
+#[test]
+fn thin_film_and_sheet_furnace_sampling_and_reciprocity() {
+    let mut max_excess = 0.0_f32;
+    let mut max_pdf_error = 0.0_f32;
+    let mut max_reciprocity_error = 0.0_f32;
+    for (case, params) in thin_physics_cases().into_iter().enumerate() {
+        let bsdf = material(params);
+        let report = furnace(&bsdf, &[0.0, 0.64, 1.3, 1.49, 1.67, 1.85, 2.5, PI]);
+        println!(
+            "Thin case {case}: albedos {:?}, excess {}",
+            albedos(&report),
+            report.max_excess
+        );
+        max_excess = max_excess.max(report.max_excess);
+        for i in 0..4096 {
+            let mut sampler = SobolSampler::new([0, 0], i, SEED);
+            let dir = |[u, v]: [f32; 2]| {
+                let mu = 2.0 * u - 1.0;
+                let (sin, cos) = (TAU * v).sin_cos();
+                let radius = (1.0 - mu * mu).sqrt();
+                Vec3::new(radius * cos, radius * sin, mu)
+            };
+            let wo = dir(sampler.next_2d());
+            let wi = dir(sampler.next_2d());
+            let forward = bsdf.eval_with_mode(wo, wi, TransportMode::Radiance);
+            let reverse = bsdf.eval_with_mode(wi, wo, TransportMode::Importance);
+            for (a, b) in forward.to_array().into_iter().zip(reverse.to_array()) {
+                max_reciprocity_error =
+                    max_reciprocity_error.max((a - b).abs() / a.max(b).max(1.0));
+            }
+            if let Some(sample) = bsdf.sample(wo, sampler.next_1d(), sampler.next_2d())
+                && !sample.is_delta
+            {
+                let pdf = bsdf.pdf(wo, sample.wi);
+                max_pdf_error = max_pdf_error.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf));
+                assert_eq!(sample.value, bsdf.eval(wo, sample.wi));
+            }
+        }
+    }
+    println!(
+        "Thin furnace max excess {max_excess:.8}, PDF relative error {max_pdf_error:.8}, adjoint error {max_reciprocity_error:.8}"
+    );
+    assert!(max_excess <= 0.01);
+    assert!(max_pdf_error <= 1e-6);
+    assert!(max_reciprocity_error <= 2e-4);
+}
+
+#[test]
+fn thin_walled_pdf_integrates_on_both_sides() {
+    let mut maximum = 0.0_f64;
+    for params in thin_physics_cases().into_iter().skip(5) {
+        let bsdf = material(params);
+        for wo in [Vec3::Z, Vec3::new(0.8, 0.0, -0.6)] {
+            const RESOLUTION: u32 = 768;
+            const TRIALS: u32 = 65_536;
+            let mut mass = [0.0; 2];
+            for y in 0..RESOLUTION {
+                let z = (y as f32 + 0.5) * (2.0 / RESOLUTION as f32) - 1.0;
+                let radius = (1.0 - z * z).sqrt();
+                for x in 0..RESOLUTION {
+                    let phi = (x as f32 + 0.5) * (TAU / RESOLUTION as f32);
+                    let (sin, cos) = phi.sin_cos();
+                    let wi = Vec3::new(radius * cos, radius * sin, z);
+                    mass[usize::from(z > 0.0)] += f64::from(bsdf.pdf(wo, wi));
+                }
+            }
+            let integrated = mass
+                .map(|sum| sum * (4.0 * std::f64::consts::PI / f64::from(RESOLUTION * RESOLUTION)));
+            maximum = maximum.max((integrated.iter().sum::<f64>() - 1.0).abs());
+            let mut positive = 0;
+            for i in 0..TRIALS {
+                let mut sampler = SobolSampler::new([0, 0], i, SEED);
+                let sample = bsdf
+                    .sample(wo, sampler.next_1d(), sampler.next_2d())
+                    .unwrap();
+                assert!(!sample.is_delta);
+                positive += u32::from(sample.wi.z > 0.0);
+            }
+            let observed = f64::from(positive) / f64::from(TRIALS);
+            maximum = maximum.max((integrated[1] - observed).abs());
+        }
+    }
+    println!("Thin-walled PDF mass and hemisphere frequency max error {maximum:.8}");
+    assert!(maximum < 0.003);
+}
+
+#[test]
+#[ignore = "Run in release mode in isolation to measure material construction"]
+fn thin_layer_compile_latency() {
+    use std::time::Instant;
+
+    let params = thin_physics_cases()[2].clone();
+    let mut durations = Vec::new();
+    for i in 0..42 {
+        let mut p = params.clone();
+        p.specular_roughness = [0.03, 0.3, 0.65][i % 3];
+        p.specular_roughness_anisotropy = [0.0, 0.75][i / 3 % 2];
+        p.thin_film_thickness = [0.12, 0.7][i / 6 % 2];
+        let time = Instant::now();
+        std::hint::black_box(material(p));
+        if i >= 6 {
+            durations.push(time.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    durations.sort_by(f64::total_cmp);
+    let median = (durations[17] + durations[18]) * 0.5;
+    let maximum = durations[35];
+    println!(
+        "Thin film + coat + fuzz build: {} samples, median {median:.3} ms, max {maximum:.3} ms",
+        durations.len()
+    );
+    assert!(maximum < 30.0);
 }
