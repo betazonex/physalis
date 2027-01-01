@@ -615,18 +615,179 @@ impl DirectionalTable {
         a + (b - a) * t
     }
 
-    /// Caps each node's stored loss by an external direction-dependent budget
-    /// and rebuilds the loss mean and importance-sampling CDFs.
-    pub fn cap_loss(&mut self, scale: f32, budget: impl Fn(Vec3, Rgb) -> Rgb) {
+    /// Replaces each node's stored loss with the unabsorbed residual after
+    /// guarded single-scattering transmission and rebuilds the loss CDFs.
+    pub fn restore_sheet_residual(
+        &mut self,
+        ggx: Ggx,
+        optics_eval: impl Fn(f64) -> Rgb,
+        continuous: f32,
+        available_fn: impl Fn(Vec3) -> Rgb,
+        survival_fn: impl Fn(Vec3) -> Rgb,
+        critical: Vec<f64>,
+    ) {
         let columns = self.azimuths.len();
+        let mut available_grid = Vec::with_capacity(self.nodes.len());
+        let mut smooth_t_grid = Vec::with_capacity(self.nodes.len());
+        let mut scale_grid = Vec::with_capacity(self.nodes.len());
+        let mut needs_guard_pass = false;
+
         for (i, &mu) in self.cosines.iter().enumerate() {
             let radius = (1.0 - mu * mu).sqrt();
+            let smooth_t = if continuous < 1.0 {
+                optics_eval(f64::from(mu))
+            } else {
+                Rgb::ZERO
+            };
             for (j, &phi) in self.azimuths.iter().enumerate() {
                 let (sin, cos) = phi.sin_cos();
                 let w = Vec3::new(radius * cos, radius * sin, mu);
-                let node = &mut self.nodes[i * columns + j];
-                let limit = budget(w, node.single);
-                node.loss = minimum(node.loss * scale, limit).clamped_non_negative();
+                let avail = available_fn(w);
+                let node = self.nodes[i * columns + j];
+                let through = node.single * continuous + smooth_t * (1.0 - continuous);
+                let scale = Rgb::from_array(std::array::from_fn(|c| {
+                    let s = (avail.to_array()[c] / through.to_array()[c].max(f32::MIN_POSITIVE))
+                        .min(1.0);
+                    if s < 1.0 {
+                        needs_guard_pass = true;
+                    }
+                    s
+                }));
+                available_grid.push(avail);
+                smooth_t_grid.push(smooth_t);
+                scale_grid.push(scale);
+            }
+        }
+
+        let guarded_single: Vec<Rgb> = if needs_guard_pass && continuous > 0.0 {
+            let scale_at = |w: Vec3| -> Rgb {
+                let mu = w.z.abs();
+                let upper = self
+                    .cosines
+                    .partition_point(|&x| x < mu)
+                    .clamp(1, self.cosines.len() - 1);
+                let lower = upper - 1;
+                let t = ((mu - self.cosines[lower]) / (self.cosines[upper] - self.cosines[lower]))
+                    .clamp(0.0, 1.0);
+                if columns == 1 {
+                    return scale_grid[lower] + (scale_grid[upper] - scale_grid[lower]) * t;
+                }
+                let phi = w.y.abs().atan2(w.x.abs());
+                let j = self
+                    .azimuths
+                    .partition_point(|&x| x < phi)
+                    .clamp(1, columns - 1)
+                    - 1;
+                let fraction = ((phi - self.azimuths[j])
+                    / (self.azimuths[j + 1] - self.azimuths[j]))
+                    .clamp(0.0, 1.0);
+                let row = |idx: usize| {
+                    let offset = idx * columns + j;
+                    scale_grid[offset] + (scale_grid[offset + 1] - scale_grid[offset]) * fraction
+                };
+                let a = row(lower);
+                let b = row(upper);
+                a + (b - a) * t
+            };
+
+            let mut crit = critical;
+            crit.retain(|&mu| (mu as f32) > 0.0 && (mu as f32) < 1.0);
+            crit.sort_unstable_by(f64::total_cmp);
+            crit.dedup_by(|a, b| *a as f32 == *b as f32);
+            let mut boundaries = vec![0.0];
+            boundaries.extend(crit);
+            boundaries.push(1.0);
+            const FRESNEL_INTERVALS: usize = 512;
+            let lookup: Vec<_> = boundaries
+                .windows(2)
+                .map(|ends| {
+                    let [lo, hi] = [ends[0], ends[1]];
+                    let intervals =
+                        (((hi - lo) * FRESNEL_INTERVALS as f64).ceil() as usize).max(16);
+                    let edge = (lo as f32).next_up();
+                    let samples = (0..=intervals)
+                        .map(|i| {
+                            let t = i as f64 / intervals as f64;
+                            let u = if lo == 0.0 { t } else { t * t };
+                            let x = if i == 0 && lo != 0.0 {
+                                f64::from(edge)
+                            } else if i == intervals && hi != 1.0 {
+                                hi.next_down()
+                            } else {
+                                lo + (hi - lo) * u
+                            };
+                            optics_eval(x)
+                        })
+                        .collect::<Vec<_>>();
+                    (lo as f32, (hi as f32 - lo as f32).recip(), samples)
+                })
+                .collect();
+
+            let aspect = ggx.narrow_alpha() / ggx.wide_alpha();
+            let disk_count = if aspect < 0.02 {
+                256
+            } else if aspect < 0.2 {
+                384
+            } else {
+                512
+            };
+            let disks = &visible_disks()[..disk_count];
+            let axes: Vec<_> = self.azimuths.iter().map(|phi| phi.sin_cos()).collect();
+            let mut result = Vec::with_capacity(self.nodes.len());
+            for (i, &mu) in self.cosines.iter().enumerate() {
+                let radius = (1.0 - mu * mu).sqrt();
+                for (j, &(sin, cos)) in axes.iter().enumerate() {
+                    let wo = Vec3::new(radius * cos, radius * sin, mu);
+                    let scale_wo = scale_grid[i * columns + j];
+                    let sampler = ggx.visible_sampler(wo);
+                    let masking = ggx.outgoing_masking(wo);
+                    let mut sum = Rgb::ZERO;
+                    for disk in disks {
+                        let half = sampler.sample_disk(disk);
+                        let dot = wo.dot(half);
+                        let wi = 2.0 * dot * half - wo;
+                        if wi.z <= 0.0 {
+                            continue;
+                        }
+                        let g = masking.ratio(wi);
+                        if g <= 0.0 {
+                            continue;
+                        }
+                        let cosine = dot.clamp(0.0, 1.0);
+                        let (lo, inverse_width, samples) = if lookup.len() == 1 {
+                            &lookup[0]
+                        } else {
+                            let segment = lookup
+                                .partition_point(|&(lo, _, _)| lo < cosine)
+                                .saturating_sub(1);
+                            &lookup[segment]
+                        };
+                        let t = ((cosine - lo) * inverse_width).clamp(0.0, 1.0);
+                        let t = if *lo == 0.0 { t } else { t.sqrt() };
+                        let position = t * (samples.len() - 1) as f32;
+                        let index = (position as usize).min(samples.len() - 2);
+                        let f = samples[index]
+                            + (samples[index + 1] - samples[index]) * (position - index as f32);
+                        sum += f * (g * minimum(scale_wo, scale_at(wi)));
+                    }
+                    result.push(sum / disk_count as f32);
+                }
+            }
+            result
+        } else {
+            self.nodes.iter().map(|n| n.single).collect()
+        };
+
+        for (i, &mu) in self.cosines.iter().enumerate() {
+            let radius = (1.0 - mu * mu).sqrt();
+            for (j, &phi) in self.azimuths.iter().enumerate() {
+                let idx = i * columns + j;
+                let (sin, cos) = phi.sin_cos();
+                let w = Vec3::new(radius * cos, radius * sin, mu);
+                let budget = available_grid[idx] * survival_fn(w);
+                let actual_single = guarded_single[idx] * continuous
+                    + smooth_t_grid[idx] * scale_grid[idx] * (1.0 - continuous);
+                self.nodes[idx].loss = (budget - actual_single).clamped_non_negative();
             }
         }
         self.rebuild_loss_tables();
@@ -875,6 +1036,10 @@ impl ThinOptics {
         if film.is_none() && !params.geometry_thin_walled {
             return None;
         }
+        // An active thin film explicitly models ambient/coat optics on top of
+        // the absolute substrate index, so its transport IOR must stay
+        // independent of the legacy opaque coat IOR adjustment.
+        let eta = if film.is_some() { substrate_ior } else { eta };
         let anisotropy = params.specular_roughness_anisotropy;
         let reciprocal_eta = eta.min(eta.recip());
         let scale = (3.4 * (1.0 - reciprocal_eta) * (1.0 - 0.5 * reciprocal_eta).powi(2)) as f32;
@@ -998,6 +1163,31 @@ impl ThinOptics {
             }
         }));
         unit(airy * tint)
+    }
+
+    pub fn sheet_survival(&self, cos: f64, eta: f64) -> Rgb {
+        if self.transmission_color == Rgb::ONE {
+            return Rgb::ONE;
+        }
+        if self.transmission_color == Rgb::ZERO {
+            return Rgb::ZERO;
+        }
+        let f = self.dielectric_fresnel(cos, eta, false);
+        let (r, t) = sheet(cos, eta, self.transmission_color, self.film.map(|_| f));
+        let color = self.transmission_color.to_array();
+        let r = r.to_array();
+        let t = t.to_array();
+        Rgb::from_array(std::array::from_fn(|c| {
+            if color[c] == 1.0 {
+                1.0
+            } else if color[c] == 0.0 {
+                0.0
+            } else if r[c] < 1.0 {
+                (t[c] / (1.0 - r[c])).clamp(0.0, 1.0)
+            } else {
+                color[c]
+            }
+        }))
     }
 
     pub fn coefficients(&self, cos: f64, eta: f64, inside: bool) -> (Rgb, Rgb) {

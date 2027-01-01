@@ -3722,3 +3722,128 @@ fn thin_walled_rough_transmission_restores_multiscatter_energy() {
         assert!(max_recip_err < 1e-6);
     }
 }
+
+#[test]
+fn thin_walled_low_ior_full_film_restores_guarded_residual() {
+    let bsdf = material(OpenPbrParams {
+        geometry_thin_walled: true,
+        base_color: [1.0; 3],
+        base_weight: 0.0,
+        transmission_weight: 1.0,
+        specular_ior: 1.1,
+        specular_roughness: 1.0,
+        thin_film_weight: 1.0,
+        thin_film_ior: 1.35,
+        thin_film_thickness: 0.38,
+        ..OpenPbrParams::default()
+    });
+    let angles = [60.0_f32.to_radians(), 80.0_f32.to_radians()];
+    let report = white_furnace(&bsdf, &angles, 262_144, 0).unwrap();
+    let at_60 = report.samples[0].directional_albedo.to_array();
+    let at_80 = report.samples[1].directional_albedo.to_array();
+    let mut max_pdf_err = 0.0_f32;
+    let mut max_recip_err = 0.0_f32;
+    for i in 0..4096 {
+        let mut rng = SobolSampler::new([0, 0], i, SEED);
+        let wo = sphere(rng.next_2d());
+        let wi = sphere(rng.next_2d());
+        let fwd = bsdf.eval(wo, wi);
+        let rev = bsdf.eval(wi, wo);
+        for (x, y) in fwd.to_array().into_iter().zip(rev.to_array()) {
+            max_recip_err = max_recip_err.max((x - y).abs() / x.max(y).max(1.0));
+        }
+        if let Some(s) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+            && !s.is_delta
+        {
+            let pdf = bsdf.pdf(wo, s.wi);
+            max_pdf_err = max_pdf_err.max((s.pdf - pdf).abs() / s.pdf.max(pdf));
+            assert_eq!(s.value, bsdf.eval(wo, s.wi));
+        }
+    }
+    println!(
+        "Thin-walled ior=1.1 full film (262144 spp, seed 0): 60deg {at_60:?}, 80deg {at_80:?}, excess {:.6}, pdf_err {max_pdf_err:.2e}, recip_err {max_recip_err:.2e}",
+        report.max_excess
+    );
+    assert!(report.conserves_energy(0.01), "{report:?}");
+    for channel in at_60.into_iter().chain(at_80) {
+        assert!((0.98..=1.01).contains(&channel), "{report:?}");
+    }
+    assert!(max_pdf_err < 1e-6);
+    assert!(max_recip_err < 1e-6);
+}
+
+#[test]
+fn thin_film_coated_transmission_weight_is_continuous() {
+    let angles = [0.0, 100.0_f32.to_radians()];
+    let base = OpenPbrParams {
+        base_weight: 0.0,
+        specular_roughness: 1.0,
+        specular_ior: 1.5,
+        thin_film_weight: 1.0,
+        thin_film_ior: 1.35,
+        thin_film_thickness: 0.38,
+        transmission_color: [0.0; 3],
+        coat_weight: 1.0,
+        coat_ior: 1.5,
+        coat_darkening: 0.0,
+        ..OpenPbrParams::default()
+    };
+    let mut results = Vec::new();
+    for tw in [0.0, 1e-6, 0.5, 1.0] {
+        let bsdf = material(OpenPbrParams {
+            transmission_weight: tw,
+            ..base.clone()
+        });
+        let report = white_furnace(&bsdf, &angles, 131_072, 0).unwrap();
+        let a0 = report.samples[0].directional_albedo.to_array()[0];
+        let a100 = report.samples[1].directional_albedo.to_array()[0];
+        println!(
+            "Coated black trans film tw={tw}: 0deg={a0:.6}, 100deg={a100:.6}, excess {:.6}",
+            report.max_excess
+        );
+        assert!(report.conserves_energy(0.01), "{report:?}");
+        results.push((a0, a100));
+    }
+    for &(a0, a100) in &results[1..] {
+        assert!((a0 - results[0].0).abs() < 1e-5, "{results:?}");
+        assert!((a100 - results[0].1).abs() < 1e-5, "{results:?}");
+    }
+}
+
+#[test]
+fn metallic_coat_darkening_respects_metal_weight_when_specular_zero() {
+    for thin_film_weight in [0.0, 1.0] {
+        let base = OpenPbrParams {
+            geometry_thin_walled: true,
+            coat_weight: 1.0,
+            coat_darkening: 1.0,
+            base_metalness: 0.5,
+            specular_weight: 0.0,
+            subsurface_weight: 1.0,
+            subsurface_color: [1.0; 3],
+            thin_film_weight,
+            thin_film_ior: 1.35,
+            thin_film_thickness: 0.38,
+            ..OpenPbrParams::default()
+        };
+        let black = material(OpenPbrParams {
+            base_color: [0.0; 3],
+            ..base.clone()
+        });
+        let white = material(OpenPbrParams {
+            base_color: [1.0; 3],
+            ..base
+        });
+        let r_black = white_furnace(&black, &[0.0], 131_072, 0).unwrap();
+        let r_white = white_furnace(&white, &[0.0], 131_072, 0).unwrap();
+        let a_black = r_black.samples[0].directional_albedo.to_array();
+        let a_white = r_white.samples[0].directional_albedo.to_array();
+        println!(
+            "Coated subsurface spec=0 film={thin_film_weight}: black base {a_black:?}, white base {a_white:?}"
+        );
+        assert_eq!(a_black, a_white);
+        for wi in [Vec3::Z, -Vec3::Z, Vec3::new(0.6, 0.0, 0.8).normalize()] {
+            assert_eq!(black.eval(Vec3::Z, wi), white.eval(Vec3::Z, wi));
+        }
+    }
+}

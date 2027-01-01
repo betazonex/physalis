@@ -356,7 +356,16 @@ impl OpenPbrBsdf {
         let specular = Rgb::from_array(specular_color);
         let dielectric = 1.0 - base_metalness;
         let roughness = coated_roughness(params);
-        let mut thin = ThinOptics::new(params, roughness, ior[0], absolute_substrate_ior(params));
+        let substrate_ior = absolute_substrate_ior(params);
+        let mut thin = ThinOptics::new(params, roughness, ior[0], substrate_ior);
+        // An active thin film explicitly models ambient/coat optics on top of
+        // the absolute substrate index, keeping transport IOR and cross-scatter
+        // continuous at transmission_weight = 0 under Coat.
+        let ior = if thin.as_ref().is_some_and(|optics| optics.film.is_some()) {
+            [substrate_ior; 2]
+        } else {
+            ior
+        };
         let subsurface_weight = if params.geometry_thin_walled {
             params.subsurface_weight
         } else {
@@ -584,16 +593,14 @@ impl OpenPbrBsdf {
                 let optics = bsdf.thin.as_deref().unwrap();
                 let continuous = optics.transmission_continuous;
                 let eta = bsdf.thin_eta(optics, Side(false));
-                through.cap_loss(continuous, |w, single| {
-                    let available = unit(Rgb::ONE - bsdf.thin_albedo(optics, Side(false), w));
-                    let mut through_single = single * continuous;
-                    if continuous < 1.0 {
-                        through_single += optics.coefficients(f64::from(w.z.abs()), eta, false).1
-                            * (1.0 - continuous);
-                    }
-                    let guarded = minimum(available, through_single);
-                    (available - guarded).clamped_non_negative()
-                });
+                through.restore_sheet_residual(
+                    optics.transmission_ggx,
+                    |cos| optics.coefficients(cos, eta, false).1,
+                    continuous,
+                    |w| unit(Rgb::ONE - bsdf.thin_albedo(optics, Side(false), w)),
+                    |w| optics.sheet_survival(f64::from(w.z.abs()), eta),
+                    optics.critical_cosines(eta, false),
+                );
             }
             bsdf.thin.as_mut().unwrap().sheet_transmission = Some(through);
         }
@@ -862,14 +869,14 @@ impl OpenPbrBsdf {
                     + multiply_color(Rgb::ONE - fresnel, substrate);
                 let metallic = optics.metal_fresnel(1.0, self.metal, self.specular);
                 (
-                    dielectric * (1.0 - metalness) + metallic * metalness,
+                    dielectric * (1.0 - metalness) + metallic * self.metal_weight,
                     fresnel.luminance().clamp(0.0, 1.0),
                 )
             } else {
                 let dielectric = self.dielectric_tint(side) * f;
                 let substrate = self.metal * ((1.0 - f) * (1.0 - params.transmission_weight));
                 (
-                    (dielectric + substrate) * (1.0 - metalness) + metallic * metalness,
+                    (dielectric + substrate) * (1.0 - metalness) + metallic * self.metal_weight,
                     f,
                 )
             };
@@ -1974,10 +1981,11 @@ impl OpenPbrBsdf {
     /// For a continuous event use value times |wi.z| divided by pdf. For a
     /// discrete event use value divided by its probability mass. Bare ideal
     /// solid glass selects reflection or transmission with `u_dir[0]`.
-    /// Film-covered ideal solid glass and smooth thin sheets select those
-    /// events with `u_lobe`, even when `u_dir` is held fixed (partial film
-    /// coverage uses `u_lobe` on the covered branch and `u_dir[0]` on the bare
-    /// branch).
+    /// Film-covered ideal solid glass selects those events with `u_lobe` (so
+    /// partial film coverage on ideal solid glass uses `u_lobe` on the covered
+    /// branch and `u_dir[0]` on the bare branch). Smooth thin sheets always
+    /// select reflection or transmission with `u_lobe` on both bare and
+    /// covered regions, even when `u_dir` is held fixed.
     #[must_use]
     pub fn sample_with_mode(
         &self,
