@@ -57,7 +57,7 @@ impl Coat {
         )
     }
 
-    fn reflectance(&self, w: Vec3) -> f32 {
+    pub(crate) fn reflectance(&self, w: Vec3) -> f32 {
         self.energy.as_ref().map_or_else(
             || Interface::new(f64::from(w.z.abs()), self.eta).reflectance,
             |table| {
@@ -65,6 +65,21 @@ impl Coat {
                 (albedo.reflection + self.return_factor * albedo.loss).clamp(0.0, 1.0)
             },
         )
+    }
+
+    pub(crate) fn leg_absorption(&self, w: Vec3) -> Rgb {
+        let cosine = Interface::new(f64::from(w.z.abs()), self.eta).transmitted_cosine;
+        if cosine <= 0.0 {
+            return Rgb::ZERO;
+        }
+        let exponent = 0.5 / cosine;
+        Rgb::from_array(self.color.to_array().map(|channel| {
+            if channel == 0.0 {
+                0.0
+            } else {
+                positive_float(f64::from(channel).powf(exponent)).max(f32::from_bits(1))
+            }
+        }))
     }
 
     pub fn leg_transmission(&self, w: Vec3) -> Rgb {

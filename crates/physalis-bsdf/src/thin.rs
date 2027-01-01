@@ -7,6 +7,7 @@ use physalis_math::{Rgb, Vec3};
 use crate::energy::visible_disks;
 use crate::layers::Fuzz;
 use crate::microfacet::{Ggx, Interface, cosine_sample};
+use crate::surface::{positive_product, scale_color};
 
 const CENTERS: [f64; 4] = [1.6810e6, 1.7953e6, 2.2084e6, 2.2399e6];
 const VARIANCES: [f64; 4] = [4.3278e9, 9.3046e9, 6.6121e9, 4.5282e9];
@@ -995,6 +996,7 @@ pub(crate) struct ThinOptics {
     ambient: f64,
     coat_weight: f32,
     substrate_ior: f64,
+    pub opaque_ior: f64,
     pub thin_walled: bool,
     pub transmission_weight: f32,
     pub dielectric_weight: f32,
@@ -1006,6 +1008,7 @@ pub(crate) struct ThinOptics {
     pub reflection_continuous: f32,
     pub transmission_continuous: f32,
     pub dielectric: [Option<DirectionalTable>; 2],
+    pub opaque_dielectric: Option<DirectionalTable>,
     pub metal: Option<DirectionalTable>,
     pub cross_scatter: [Rgb; 2],
     pub sheet_transmission: Option<DirectionalTable>,
@@ -1015,7 +1018,7 @@ impl ThinOptics {
     pub fn new(
         params: &crate::OpenPbrParams,
         roughness: f32,
-        eta: f64,
+        opaque_ior: f64,
         substrate_ior: f64,
     ) -> Option<Self> {
         let ambient = f64::from(params.coat_ior);
@@ -1037,9 +1040,15 @@ impl ThinOptics {
             return None;
         }
         // An active thin film explicitly models ambient/coat optics on top of
-        // the absolute substrate index, so its transport IOR must stay
-        // independent of the legacy opaque coat IOR adjustment.
-        let eta = if film.is_some() { substrate_ior } else { eta };
+        // the absolute substrate index, so both opaque and transmissive paths
+        // use the absolute substrate IOR. Unfilmed thin sheets use `opaque_ior`
+        // for the opaque branch and `substrate_ior` for the sheet branch.
+        let opaque_ior = if film.is_some() {
+            substrate_ior
+        } else {
+            opaque_ior
+        };
+        let eta = substrate_ior;
         let anisotropy = params.specular_roughness_anisotropy;
         let reciprocal_eta = eta.min(eta.recip());
         let scale = (3.4 * (1.0 - reciprocal_eta) * (1.0 - 0.5 * reciprocal_eta).powi(2)) as f32;
@@ -1052,10 +1061,14 @@ impl ThinOptics {
             ((alpha - threshold) / (1e-4 - threshold)).clamp(0.0_f32, 1.0_f32)
         };
         let subsurface = if sheet {
-            Rgb::from_array(params.subsurface_color)
-                * ((1.0 - params.base_metalness)
-                    * (1.0 - params.transmission_weight)
-                    * params.subsurface_weight)
+            let weight = positive_product(
+                positive_product(
+                    1.0 - params.base_metalness,
+                    1.0 - params.transmission_weight,
+                ),
+                params.subsurface_weight,
+            );
+            scale_color(Rgb::from_array(params.subsurface_color), weight)
         } else {
             Rgb::ZERO
         };
@@ -1064,6 +1077,7 @@ impl ThinOptics {
             film,
             ambient,
             substrate_ior,
+            opaque_ior,
             coat_weight: params.coat_weight,
             thin_walled: sheet,
             transmission_weight: params.transmission_weight,
@@ -1084,6 +1098,7 @@ impl ThinOptics {
                 f32::from(!smooth && eta != 1.0)
             },
             dielectric: [None, None],
+            opaque_dielectric: None,
             metal: None,
             cross_scatter: [Rgb::ZERO; 2],
             sheet_transmission: None,
@@ -1190,12 +1205,25 @@ impl ThinOptics {
         }))
     }
 
+    pub fn opaque_fresnel(&self, cos: f64, inside: bool) -> Rgb {
+        self.dielectric_fresnel(cos, self.opaque_ior, inside)
+    }
+
+    pub fn sheet_coefficients(&self, cos: f64, eta: f64) -> (Rgb, Rgb) {
+        let f = self.dielectric_fresnel(cos, eta, false);
+        sheet(cos, eta, self.transmission_color, self.film.map(|_| f))
+    }
+
     pub fn coefficients(&self, cos: f64, eta: f64, inside: bool) -> (Rgb, Rgb) {
-        let f = self.dielectric_fresnel(cos, eta, inside);
-        if self.thin_walled && self.transmission_weight != 0.0 {
-            let (r, t) = sheet(cos, eta, self.transmission_color, self.film.map(|_| f));
-            (f + (r - f) * self.transmission_weight, t)
+        if self.thin_walled {
+            let opaque = self.opaque_fresnel(cos, false);
+            if self.transmission_weight == 0.0 {
+                return (opaque, Rgb::ONE - opaque);
+            }
+            let (r, t) = self.sheet_coefficients(cos, eta);
+            (opaque + (r - opaque) * self.transmission_weight, t)
         } else {
+            let f = self.dielectric_fresnel(cos, eta, inside);
             (f, Rgb::ONE - f)
         }
     }
