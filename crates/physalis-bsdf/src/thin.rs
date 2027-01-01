@@ -1,10 +1,11 @@
+use std::f32::consts::{FRAC_PI_2, PI, TAU as TAU32};
 use std::f64::consts::TAU;
 use std::sync::OnceLock;
 
 use physalis_math::{Rgb, Vec3};
 
 use crate::energy::visible_disks;
-use crate::microfacet::{Ggx, Interface};
+use crate::microfacet::{Ggx, Interface, cosine_sample};
 
 const CENTERS: [f64; 4] = [1.6810e6, 1.7953e6, 2.2084e6, 2.2399e6];
 const VARIANCES: [f64; 4] = [4.3278e9, 9.3046e9, 6.6121e9, 4.5282e9];
@@ -230,16 +231,39 @@ impl Directional {
     }
 }
 
+fn scalar_loss(loss: Rgb) -> f32 {
+    let [r, g, b] = loss.to_array();
+    (r + g + b) / 3.0
+}
+
+fn integrated_segment(a: f32, left: f32, b: f32, right: f32) -> f64 {
+    let (a, left, b, right) = (
+        f64::from(a),
+        f64::from(left),
+        f64::from(b),
+        f64::from(right),
+    );
+    (b - a) * ((2.0 * a + b) * left + (a + 2.0 * b) * right) / 3.0
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct DirectionalTable {
     cosines: Vec<f32>,
     nodes: Vec<Directional>,
     azimuths: Vec<f32>,
     pub mean_loss: Rgb,
+    row_loss: Vec<f32>,
+    row_cdfs: Vec<f64>,
+    cosine_cdf: Vec<f64>,
 }
 
 impl DirectionalTable {
-    pub fn new(ggx: Ggx, mut critical: Vec<f64>, fresnel: impl Fn(f64) -> Rgb) -> Self {
+    pub fn new(
+        ggx: Ggx,
+        mut critical: Vec<f64>,
+        eta: Option<f64>,
+        fresnel: impl Fn(f64) -> Rgb,
+    ) -> Self {
         // The angle lookup amortizes the Airy Fourier transform across all VNDF rows.
         const FRESNEL_INTERVALS: usize = 1536;
         const ELEVATIONS: usize = 48;
@@ -303,6 +327,8 @@ impl DirectionalTable {
             cosines.push(grazing);
             grazing *= 1.65;
         }
+        let has_critical = !critical.is_empty();
+        let growth = if ggx.is_anisotropic() { 1.6 } else { 1.35 };
         for mu in critical {
             let mu = mu as f32;
             let width = ggx.narrow_alpha() * (1.0 - mu * mu).sqrt();
@@ -310,7 +336,7 @@ impl DirectionalTable {
             cosines.push(mu);
             while offset < 0.06 {
                 cosines.extend([(mu - offset).max(1e-7), (mu + offset).min(1.0)]);
-                offset *= 2.0;
+                offset *= growth;
             }
         }
         cosines.sort_unstable_by(f32::total_cmp);
@@ -325,6 +351,8 @@ impl DirectionalTable {
             SAMPLES / 2
         } else if ggx.is_anisotropic() {
             3 * SAMPLES / 4
+        } else if has_critical {
+            2 * SAMPLES
         } else {
             SAMPLES
         };
@@ -358,6 +386,18 @@ impl DirectionalTable {
                     let g = if wi.z > 0.0 { masking.ratio(wi) } else { 0.0 };
                     row.single += f * g;
                     row.loss += f * (1.0 - g);
+                    if let Some(eta) = eta {
+                        let interface = Interface::new(f64::from(cosine), eta);
+                        if interface.transmitted_cosine > 0.0 {
+                            let through = interface.refract(wo, half, eta);
+                            let g = if through.z < 0.0 {
+                                masking.ratio(through)
+                            } else {
+                                0.0
+                            };
+                            row.loss += (Rgb::ONE - f) * (1.0 - g);
+                        }
+                    }
                 }
                 row.single /= disk_count as f32;
                 row.loss /= disk_count as f32;
@@ -366,7 +406,7 @@ impl DirectionalTable {
         }
         let mut mean_loss = Rgb::ZERO;
         for (i, pair) in cosines.windows(2).enumerate() {
-            let interval = pair[1] * pair[1] - pair[0] * pair[0];
+            let [a, b] = [pair[0], pair[1]];
             for j in 0..columns {
                 let azimuth_weight = if columns == 1 {
                     1.0
@@ -374,16 +414,215 @@ impl DirectionalTable {
                     (azimuths[(j + 1).min(columns - 1)] - azimuths[j.saturating_sub(1)])
                         / (2.0 * quadrant)
                 };
-                mean_loss += (nodes[i * columns + j].loss + nodes[(i + 1) * columns + j].loss)
-                    * (0.5 * interval * azimuth_weight);
+                mean_loss += (nodes[i * columns + j].loss * (2.0 * a + b)
+                    + nodes[(i + 1) * columns + j].loss * (a + 2.0 * b))
+                    * ((b - a) * azimuth_weight / 3.0);
             }
+        }
+        let mut row_loss = Vec::with_capacity(cosines.len());
+        let mut row_cdfs = if columns > 1 {
+            Vec::with_capacity(cosines.len() * columns)
+        } else {
+            Vec::new()
+        };
+        for i in 0..cosines.len() {
+            if columns == 1 {
+                row_loss.push(scalar_loss(nodes[i].loss));
+            } else {
+                let offset = i * columns;
+                let mut sum = 0.0_f64;
+                row_cdfs.push(0.0);
+                for j in 0..columns - 1 {
+                    let a = scalar_loss(nodes[offset + j].loss);
+                    let b = scalar_loss(nodes[offset + j + 1].loss);
+                    sum += 0.5 * f64::from(azimuths[j + 1] - azimuths[j]) * f64::from(a + b);
+                    row_cdfs.push(sum);
+                }
+                row_loss.push((sum / f64::from(quadrant)) as f32);
+            }
+        }
+        let mut cosine_cdf = Vec::with_capacity(cosines.len());
+        let mut total = 0.0_f64;
+        cosine_cdf.push(0.0);
+        for (i, pair) in cosines.windows(2).enumerate() {
+            total += integrated_segment(pair[0], row_loss[i], pair[1], row_loss[i + 1]);
+            cosine_cdf.push(total);
         }
         Self {
             cosines,
             nodes,
             azimuths,
             mean_loss,
+            row_loss,
+            row_cdfs,
+            cosine_cdf,
         }
+    }
+
+    pub fn cosines(&self) -> &[f32] {
+        &self.cosines
+    }
+
+    pub fn is_anisotropic(&self) -> bool {
+        self.azimuths.len() > 1
+    }
+
+    pub fn reflection_moments<const N: usize>(
+        &self,
+        cross_scatter: Rgb,
+        multiscatter: bool,
+    ) -> Vec<(f32, [Rgb; N])> {
+        let columns = self.azimuths.len();
+        let kept = Rgb::ONE - cross_scatter;
+        let albedo = |d: Directional| {
+            unit(
+                d.single
+                    + if multiscatter {
+                        d.loss * kept
+                    } else {
+                        Rgb::ZERO
+                    },
+            )
+        };
+        self.cosines
+            .iter()
+            .enumerate()
+            .map(|(i, &cosine)| {
+                let offset = i * columns;
+                let mut moments = [Rgb::ZERO; N];
+                if columns == 1 {
+                    moments[0] = albedo(self.nodes[offset]);
+                    return (cosine, moments);
+                }
+                for j in 0..columns - 1 {
+                    let left = self.azimuths[j];
+                    let right = self.azimuths[j + 1];
+                    let center = left.midpoint(right);
+                    let radius = 0.5 * (right - left);
+                    let ar = albedo(self.nodes[offset + j]);
+                    let br = albedo(self.nodes[offset + j + 1]);
+                    let mean = (ar + br) * 0.5;
+                    let difference = (br - ar) * 0.5;
+                    moments[0] += mean * (2.0 * radius / FRAC_PI_2);
+                    for (n, moment) in moments.iter_mut().enumerate().skip(1) {
+                        let frequency = 2.0 * n as f32;
+                        let (sine, cos) = (frequency * center).sin_cos();
+                        let x = frequency * radius;
+                        let (sinc, first_moment) = if x < 0.1 {
+                            let x2 = x * x;
+                            (1.0 - x2 / 6.0, x * (1.0 / 3.0 - x2 / 30.0))
+                        } else {
+                            let (sin, cos) = x.sin_cos();
+                            (sin / x, (sin - x * cos) / (x * x))
+                        };
+                        *moment += (mean * (cos * sinc) - difference * (sine * first_moment))
+                            * (2.0 * radius / FRAC_PI_2);
+                    }
+                }
+                (cosine, moments)
+            })
+            .collect()
+    }
+
+    pub fn loss_pdf(&self, wi: Vec3) -> f32 {
+        let mu = wi.z.abs();
+        let mean = *self.cosine_cdf.last().unwrap_or(&0.0) as f32;
+        if mean > 0.0 {
+            mu * scalar_loss(self.at(wi).loss) / (PI * mean)
+        } else {
+            mu / PI
+        }
+    }
+
+    pub fn sample_loss(&self, [u, v]: [f32; 2]) -> Vec3 {
+        let total = *self.cosine_cdf.last().unwrap_or(&0.0);
+        if total <= 0.0 {
+            return cosine_sample([u, v]);
+        }
+        let mass = (f64::from(u) * total).min(total.next_down());
+        let upper = self
+            .cosine_cdf
+            .partition_point(|&cdf| cdf <= mass)
+            .clamp(1, self.cosine_cdf.len() - 1);
+        let lower = upper - 1;
+        let target = mass - self.cosine_cdf[lower];
+        let a = self.cosines[lower];
+        let b = self.cosines[upper];
+        let left = self.row_loss[lower];
+        let right = self.row_loss[upper];
+        let mut low = a;
+        let mut high = b;
+        for _ in 0..24 {
+            let mid = low + 0.5 * (high - low);
+            let loss = left + (mid - a) / (b - a) * (right - left);
+            if integrated_segment(a, left, mid, loss) < target {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        let mu = (low + 0.5 * (high - low)).clamp(self.cosines[0], 1.0);
+        let columns = self.azimuths.len();
+        if columns == 1 {
+            let (sin, cos) = (TAU32 * v).sin_cos();
+            let radius = (1.0 - mu * mu).sqrt();
+            return Vec3::new(radius * cos, radius * sin, mu);
+        }
+        let t = ((mu - a) / (b - a)).clamp(0.0, 1.0);
+        let sectors = f64::from(v) * 4.0;
+        let quadrant = (sectors as usize).min(3);
+        let l = f64::from((1.0 - t) * left);
+        let r = f64::from(t * right);
+        let frac = sectors.fract();
+        let phi = if l + r > 0.0 {
+            let chosen = frac * (l + r);
+            if chosen < l {
+                self.sample_row(lower, chosen / l)
+            } else {
+                self.sample_row(upper, (chosen - l) / r)
+            }
+        } else {
+            frac as f32 * FRAC_PI_2
+        };
+        let (sin, cos) = phi.sin_cos();
+        let radius = (1.0 - mu * mu).sqrt();
+        let x = radius * cos;
+        let y = radius * sin;
+        Vec3::new(
+            if quadrant & 1 == 0 { x } else { -x },
+            if quadrant & 2 == 0 { y } else { -y },
+            mu,
+        )
+    }
+
+    fn sample_row(&self, row: usize, u: f64) -> f32 {
+        let columns = self.azimuths.len();
+        let offset = row * columns;
+        let cdf = &self.row_cdfs[offset..offset + columns];
+        let total = cdf[columns - 1];
+        if total <= 0.0 {
+            return (u as f32) * FRAC_PI_2;
+        }
+        let mass = (u * total).min(total.next_down());
+        let upper = cdf
+            .partition_point(|&cut| cut <= mass)
+            .clamp(1, columns - 1);
+        let lower = upper - 1;
+        let a = f64::from(scalar_loss(self.nodes[offset + lower].loss));
+        let b = f64::from(scalar_loss(self.nodes[offset + upper].loss));
+        let span = cdf[upper] - cdf[lower];
+        let fraction = if span > 0.0 {
+            ((mass - cdf[lower]) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let height = (a * a + fraction * (b * b - a * a)).max(0.0).sqrt();
+        let t = if a + height > 0.0 {
+            fraction * (a + b) / (a + height)
+        } else {
+            0.0
+        };
+        self.azimuths[lower] + t as f32 * (self.azimuths[upper] - self.azimuths[lower])
     }
 
     pub fn at(&self, w: Vec3) -> Directional {
@@ -427,12 +666,14 @@ pub(crate) struct ThinOptics {
     pub dielectric_weight: f32,
     pub transmission_color: Rgb,
     pub subsurface: Rgb,
+    pub subsurface_color: Rgb,
     pub forward: f32,
     pub transmission_ggx: Ggx,
     pub reflection_continuous: f32,
     pub transmission_continuous: f32,
     pub dielectric: [Option<DirectionalTable>; 2],
     pub metal: Option<DirectionalTable>,
+    pub cross_scatter: [Rgb; 2],
     pub sheet_transmission: Option<DirectionalTable>,
 }
 
@@ -443,9 +684,19 @@ impl ThinOptics {
         eta: f64,
         substrate_ior: f64,
     ) -> Option<Self> {
-        let film =
-            (params.thin_film_weight > 0.0 && params.thin_film_thickness > 0.0).then_some(Film {
-                ior: f64::from(params.thin_film_ior),
+        let ambient = f64::from(params.coat_ior);
+        let film_ior = f64::from(params.thin_film_ior);
+        // The film reduces to the original interface when no participating
+        // interface introduces an index step on one of its boundaries.
+        let matched = |incident: f64| {
+            (film_ior - incident).abs() <= 1e-7
+                || (params.base_metalness == 0.0 && (film_ior - substrate_ior).abs() <= 1e-7)
+        };
+        let inactive = (params.coat_weight == 1.0 || matched(1.0))
+            && (params.coat_weight == 0.0 || matched(ambient));
+        let film = (params.thin_film_weight > 0.0 && params.thin_film_thickness > 0.0 && !inactive)
+            .then_some(Film {
+                ior: film_ior,
                 thickness: f64::from(params.thin_film_thickness),
             });
         if film.is_none() && !params.geometry_thin_walled {
@@ -473,7 +724,7 @@ impl ThinOptics {
         let smooth = roughness <= crate::layers::DELTA_ROUGHNESS;
         Some(Self {
             film,
-            ambient: f64::from(params.coat_ior),
+            ambient,
             substrate_ior,
             coat_weight: params.coat_weight,
             thin_walled: sheet,
@@ -481,6 +732,7 @@ impl ThinOptics {
             dielectric_weight: 1.0 - params.base_metalness,
             transmission_color: Rgb::from_array(params.transmission_color),
             subsurface,
+            subsurface_color: Rgb::from_array(params.subsurface_color),
             forward: (1.0 + params.subsurface_scatter_anisotropy) * 0.5,
             transmission_ggx: Ggx::new(roughness * scale.sqrt(), anisotropy),
             reflection_continuous: if sheet {
@@ -495,6 +747,7 @@ impl ThinOptics {
             },
             dielectric: [None, None],
             metal: None,
+            cross_scatter: [Rgb::ZERO; 2],
             sheet_transmission: None,
         })
     }

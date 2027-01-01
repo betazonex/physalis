@@ -3,8 +3,8 @@
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use physalis_bsdf::diagnostics::{
-    FurnaceReport, adaptive_lobe_cross_section, delta_events, lobe_cross_section, white_furnace,
-    white_furnace_at_azimuth,
+    FURNACE_SEED, FurnaceReport, adaptive_lobe_cross_section, delta_events, lobe_cross_section,
+    white_furnace, white_furnace_at_azimuth,
 };
 use physalis_bsdf::{LobeKind, OpenPbrBsdf, OpenPbrParams, TransportMode};
 use physalis_math::{Rgb, Sampler, SobolSampler, Vec3};
@@ -3122,4 +3122,332 @@ fn thin_layer_compile_latency() {
         extreme[1]
     );
     assert!(maximum.max(cold) < 30.0);
+}
+
+#[test]
+fn thin_walled_subsurface_uses_eon_diffuse_roughness_on_both_sides() {
+    let wo = Vec3::new(0.85, 0.0, 0.526_782_7).normalize();
+    let wi_retro = wo;
+    let wi_opp = Vec3::new(-wo.x, 0.0, wo.z);
+    let lambert = 0.5 / PI;
+    let base_params = OpenPbrParams {
+        geometry_thin_walled: true,
+        subsurface_weight: 1.0,
+        subsurface_color: [1.0; 3],
+        subsurface_scatter_anisotropy: 0.0,
+        specular_weight: 0.0,
+        ..OpenPbrParams::default()
+    };
+    let smooth = material(OpenPbrParams {
+        base_diffuse_roughness: 0.0,
+        ..base_params.clone()
+    });
+    let rough = material(OpenPbrParams {
+        base_diffuse_roughness: 1.0,
+        ..base_params.clone()
+    });
+    let ref_eon = material(diffuse(1.0));
+
+    for (label, wi_r, wi_t) in [
+        ("retro/forward", wi_retro, -wi_retro),
+        ("opposite", wi_opp, -wi_opp),
+    ] {
+        let s_refl = smooth.eval(wo, wi_r).to_array()[0];
+        let s_trans = smooth.eval(wo, wi_t).to_array()[0];
+        let r_refl = rough.eval(wo, wi_r).to_array()[0];
+        let r_trans = rough.eval(wo, wi_t).to_array()[0];
+        let expected = 0.5 * ref_eon.eval(wo, wi_r).to_array()[0];
+        println!(
+            "Thin subsurface EON ({label}): r=0 refl={s_refl:.6} trans={s_trans:.6}, r=1 refl={r_refl:.6} trans={r_trans:.6} (expected {expected:.6})"
+        );
+        assert!((s_refl - lambert).abs() < 1e-6);
+        assert!((s_trans - lambert).abs() < 1e-6);
+        assert!((r_refl - expected).abs() < 1e-6);
+        assert!((r_trans - expected).abs() < 1e-6);
+        assert!((r_refl - s_refl).abs() > 0.02);
+        assert!((r_trans - s_trans).abs() > 0.02);
+        close(rough.eval(wo, wi_r), rough.eval(wi_r, wo), 1e-6);
+        close(rough.eval(wo, wi_t), rough.eval(wi_t, wo), 1e-6);
+    }
+
+    for g in [-0.5, 0.0, 0.65] {
+        let bsdf = material(OpenPbrParams {
+            base_diffuse_roughness: 1.0,
+            subsurface_scatter_anisotropy: g,
+            ..base_params.clone()
+        });
+        let report = furnace(&bsdf, &[0.0, 0.65, 1.3, PI - 1.3, PI]);
+        println!(
+            "Thin subsurface EON r=1 g={g}: albedos {:?}, excess {:.6}",
+            albedos(&report),
+            report.max_excess
+        );
+        assert_lossless(&report, 0.01);
+        for i in 0..2048 {
+            let mut rng = SobolSampler::new([0, 0], i, SEED);
+            let a = sphere(rng.next_2d());
+            let b = sphere(rng.next_2d());
+            close(bsdf.eval(a, b), bsdf.eval(b, a), 1e-6);
+            if let Some(sample) = bsdf.sample(a, rng.next_1d(), rng.next_2d()) {
+                assert!(!sample.is_delta);
+                assert!((sample.pdf - bsdf.pdf(a, sample.wi)).abs() <= 1e-6 * sample.pdf);
+                assert_eq!(sample.value, bsdf.eval(a, sample.wi));
+            }
+        }
+    }
+}
+
+#[test]
+fn thin_film_matched_and_covered_diffuse_energy_return() {
+    let base = OpenPbrParams {
+        base_color: [1.0; 3],
+        specular_roughness: 0.0,
+        specular_ior: 1.5,
+        thin_film_thickness: 0.38,
+        ..OpenPbrParams::default()
+    };
+
+    // Matched film (thin_film_ior == 1.0 and thin_film_ior == specular_ior)
+    // must preserve bare transport and unit white furnace on both normals.
+    let bare = material(OpenPbrParams {
+        thin_film_weight: 0.0,
+        thin_film_ior: 1.0,
+        ..base.clone()
+    });
+    for film_ior in [1.0, 1.5] {
+        for weight in [0.0, 0.5, 1.0] {
+            let bsdf = material(OpenPbrParams {
+                thin_film_ior: film_ior,
+                thin_film_weight: weight,
+                ..base.clone()
+            });
+            let report = white_furnace(&bsdf, &[0.0, PI], 262_144, SEED).unwrap();
+            let front = report.samples[0].directional_albedo.to_array();
+            let back = report.samples[1].directional_albedo.to_array();
+            println!(
+                "Matched film ior={film_ior} weight={weight}: front {front:?}, back {back:?}, excess {:.6}",
+                report.max_excess
+            );
+            assert!(report.conserves_energy(0.01), "{report:?}");
+            for channel in front.into_iter().chain(back) {
+                assert!(
+                    (channel - 1.0).abs() < 0.006,
+                    "ior={film_ior} w={weight}: {report:?}"
+                );
+            }
+            for wo in [Vec3::Z, -Vec3::Z] {
+                let wi = Vec3::new(0.3, -0.4, wo.z.signum() * 0.866).normalize();
+                assert_eq!(bsdf.eval(wo, wi), bare.eval(wo, wi));
+            }
+        }
+    }
+
+    // Non-matched film must also compensate substrate diffuse energy return
+    // on covered regions without deficit or excess on both normals.
+    for specular_roughness in [0.0, 0.47] {
+        for diffuse_roughness in [0.0, 1.0] {
+            for weight in [0.0, 0.5, 1.0] {
+                let bsdf = material(OpenPbrParams {
+                    specular_roughness,
+                    base_diffuse_roughness: diffuse_roughness,
+                    thin_film_ior: 1.35,
+                    thin_film_weight: weight,
+                    ..base.clone()
+                });
+                let report = white_furnace(&bsdf, &[0.0, PI], 65_536, SEED).unwrap();
+                let front = report.samples[0].directional_albedo.to_array();
+                let back = report.samples[1].directional_albedo.to_array();
+                println!(
+                    "Covered film sr={specular_roughness} dr={diffuse_roughness} w={weight}: front {front:?}, back {back:?}, excess {:.6}",
+                    report.max_excess
+                );
+                assert!(report.conserves_energy(0.01), "{report:?}");
+                for channel in front.into_iter().chain(back) {
+                    assert!(
+                        (0.985..=1.01).contains(&channel),
+                        "sr={specular_roughness} dr={diffuse_roughness} w={weight}: {report:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fuzz_white_furnace_and_reciprocity_across_thin_film_coverages() {
+    let a = Vec3::new(0.98, 0.0, 0.199).normalize();
+    let b = Vec3::Z;
+
+    // Exact repro: white base, specular_weight = 0.0, white fuzz_weight = 1.0, fuzz_roughness = 1.0
+    for weight in [0.0, 0.5, 1.0] {
+        let bsdf = material(OpenPbrParams {
+            base_color: [1.0; 3],
+            specular_weight: 0.0,
+            fuzz_weight: 1.0,
+            fuzz_roughness: 1.0,
+            thin_film_weight: weight,
+            thin_film_ior: 1.35,
+            thin_film_thickness: 0.38,
+            ..OpenPbrParams::default()
+        });
+        let report = white_furnace(&bsdf, &[0.0, 0.65, 1.3], 65_536, SEED).unwrap();
+        let ab = bsdf.eval(a, b);
+        let ba = bsdf.eval(b, a);
+        let recip_err = (ab - ba)
+            .to_array()
+            .into_iter()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        println!(
+            "Fuzz no-spec w={weight}: albedos {:?}, excess {:.6}, recip_err {:.2e}",
+            albedos(&report),
+            report.max_excess,
+            recip_err
+        );
+        assert!(report.conserves_energy(0.01), "{report:?}");
+        for channel in report.samples[0].directional_albedo.to_array() {
+            assert!(
+                (channel - 1.0).abs() < 0.005,
+                "fuzz no-spec normal w={weight}: {:?}",
+                report.samples[0]
+            );
+        }
+        for sample in &report.samples {
+            for channel in sample.directional_albedo.to_array() {
+                assert!(
+                    (0.985..=1.01).contains(&channel),
+                    "fuzz no-spec w={weight}: {sample:?}"
+                );
+            }
+        }
+        assert!(recip_err < 1e-6, "ab={ab:?} ba={ba:?}");
+    }
+
+    // With dielectric interface + thin film + fuzz (and varying diffuse/fuzz roughness)
+    for weight in [0.0, 0.5, 1.0] {
+        let bsdf = material(OpenPbrParams {
+            base_color: [1.0; 3],
+            specular_weight: 1.0,
+            specular_ior: 1.5,
+            specular_roughness: 0.0,
+            fuzz_weight: 1.0,
+            fuzz_roughness: 1.0,
+            thin_film_weight: weight,
+            thin_film_ior: 1.35,
+            thin_film_thickness: 0.38,
+            ..OpenPbrParams::default()
+        });
+        let report = white_furnace(&bsdf, &[0.0, 0.65, 1.3], 65_536, SEED).unwrap();
+        let ab = bsdf.eval(a, b);
+        let ba = bsdf.eval(b, a);
+        let recip_err = (ab - ba)
+            .to_array()
+            .into_iter()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        println!(
+            "Fuzz with-film w={weight}: normal {:?}, excess {:.6}, recip_err {:.2e}",
+            report.samples[0].directional_albedo.to_array(),
+            report.max_excess,
+            recip_err
+        );
+        assert!(report.conserves_energy(0.01), "{report:?}");
+        for channel in report.samples[0].directional_albedo.to_array() {
+            assert!(
+                (channel - 1.0).abs() < 0.005,
+                "fuzz with-film normal w={weight}: {:?}",
+                report.samples[0]
+            );
+        }
+        for sample in &report.samples {
+            for channel in sample.directional_albedo.to_array() {
+                assert!(
+                    (0.985..=1.01).contains(&channel),
+                    "fuzz with-film w={weight}: {sample:?}"
+                );
+            }
+        }
+        assert!(recip_err < 1e-6, "ab={ab:?} ba={ba:?}");
+    }
+}
+
+#[test]
+fn thin_film_anisotropic_glass_loss_sampling_variance_regression() {
+    let bsdf = material(OpenPbrParams {
+        base_weight: 0.0,
+        transmission_weight: 1.0,
+        specular_ior: 1.5,
+        specular_roughness: 0.8,
+        specular_roughness_anisotropy: 0.99,
+        thin_film_weight: 1.0,
+        thin_film_ior: 1.35,
+        thin_film_thickness: 0.38,
+        ..OpenPbrParams::default()
+    });
+    let angle_150 = 150.0_f32.to_radians();
+    let report = white_furnace(&bsdf, &[angle_150], 8192, FURNACE_SEED).unwrap();
+    let sample = &report.samples[0];
+    let rgb = sample.directional_albedo.to_array();
+    let se = sample.standard_error.to_array();
+    println!(
+        "Film aniso=0.99 r=0.8 150deg (8192 spp): RGB {rgb:?}, SE {se:?}, excess {:.6}",
+        report.max_excess
+    );
+    assert!(report.conserves_energy(0.01), "{report:?}");
+    for (&mean, &err) in rgb.iter().zip(&se) {
+        assert!((0.95..=1.01).contains(&mean), "{sample:?}");
+        assert!(err < 0.02, "high standard error {err}: {sample:?}");
+    }
+
+    // Verify PDF consistency and adjoint reciprocity on the same material.
+    let mut max_pdf_err = 0.0_f32;
+    let mut max_recip_err = 0.0_f32;
+    for i in 0..4096 {
+        let mut rng = SobolSampler::new([0, 0], i, SEED);
+        let wo = sphere(rng.next_2d());
+        let wi = sphere(rng.next_2d());
+        let forward = bsdf.eval_with_mode(wo, wi, TransportMode::Radiance);
+        let reverse = bsdf.eval_with_mode(wi, wo, TransportMode::Importance);
+        for (x, y) in forward.to_array().into_iter().zip(reverse.to_array()) {
+            max_recip_err = max_recip_err.max((x - y).abs() / x.max(y).max(1.0));
+        }
+        if let Some(s) = bsdf.sample(wo, rng.next_1d(), rng.next_2d()) {
+            assert!(!s.is_delta);
+            let pdf = bsdf.pdf(wo, s.wi);
+            max_pdf_err = max_pdf_err.max((s.pdf - pdf).abs() / s.pdf.max(pdf));
+            assert_eq!(s.value, bsdf.eval(wo, s.wi));
+        }
+    }
+    println!("Film aniso=0.99 glass: PDF err {max_pdf_err:.8}, adjoint err {max_recip_err:.8}");
+    assert!(max_pdf_err < 1e-6);
+    assert!(max_recip_err < 2e-4);
+
+    // Also verify covered rough anisotropic conductor has low variance and unit furnace.
+    let metal = material(OpenPbrParams {
+        base_metalness: 1.0,
+        base_color: [1.0; 3],
+        specular_roughness: 0.8,
+        specular_roughness_anisotropy: 0.99,
+        thin_film_weight: 1.0,
+        thin_film_ior: 1.35,
+        thin_film_thickness: 0.38,
+        ..OpenPbrParams::default()
+    });
+    let metal_report = white_furnace(&metal, &[0.0, 0.7, 1.3], 65_536, FURNACE_SEED).unwrap();
+    println!(
+        "Film aniso=0.99 metal (65536 spp): albedos {:?}, SE {:?}, excess {:.6}",
+        albedos(&metal_report),
+        metal_report
+            .samples
+            .iter()
+            .map(|s| s.standard_error.to_array()[0])
+            .collect::<Vec<_>>(),
+        metal_report.max_excess
+    );
+    for s in &metal_report.samples {
+        for err in s.standard_error.to_array() {
+            assert!(err < 0.01, "high metal SE: {s:?}");
+        }
+    }
+    assert!(metal_report.conserves_energy(0.01), "{metal_report:?}");
 }

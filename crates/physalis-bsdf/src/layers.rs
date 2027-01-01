@@ -1,7 +1,8 @@
 use std::f32::consts::PI;
 use std::f64::consts::{PI as PI64, TAU};
+use std::sync::OnceLock;
 
-use physalis_math::{Rgb, Vec3};
+use physalis_math::{Rgb, Sampler, SobolSampler, Vec3};
 
 use crate::OpenPbrParams;
 use crate::energy::{AlbedoTable, loss_shape};
@@ -158,25 +159,113 @@ pub(crate) fn average_fresnel(eta: f64) -> f64 {
             .sum::<f64>()
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Fuzz {
     pub color: Rgb,
     pub weight: f32,
     pub roughness: f64,
+    cosines: Box<[f32]>,
+    deficit: Box<[f32]>,
+    mean_deficit: f64,
+}
+
+fn fuzz_unit_samples() -> &'static [(f64, f64, f64)] {
+    // Precompute LTC disk coordinates for a 256-point Sobol sequence.
+    static SAMPLES: OnceLock<Box<[(f64, f64, f64)]>> = OnceLock::new();
+    SAMPLES.get_or_init(|| {
+        (0..256_u32)
+            .map(|i| {
+                let [u, v] = SobolSampler::new([0, 0], i, 0x5f37).next_2d();
+                let (sin, cos) = (TAU * f64::from(u)).sin_cos();
+                let radius = f64::from(v).sqrt();
+                let z = (1.0 - f64::from(v)).sqrt();
+                (radius * cos, radius * sin, z)
+            })
+            .collect()
+    })
 }
 
 impl Fuzz {
     pub fn new(params: &OpenPbrParams) -> Self {
-        Self {
+        let roughness = f64::from(params.fuzz_roughness).clamp(0.01, 1.0);
+        let s = roughness * (0.0206607 + 1.58491 * roughness)
+            / (0.0379424 + roughness * (1.32227 + roughness));
+        const NODES: usize = 32;
+        let mut cosines: Vec<f32> = (0..=NODES)
+            .map(|i| (i as f32 / NODES as f32).powi(2).max(1e-7))
+            .collect();
+        // Resolve the narrow grazing Gaussian peak at small fuzz roughness.
+        let mut knot = (s * 0.25) as f32;
+        while knot < 0.15 {
+            if knot > 1e-7 {
+                cosines.push(knot);
+            }
+            knot *= 1.8;
+        }
+        cosines.sort_unstable_by(f32::total_cmp);
+        cosines.dedup();
+        let mut fuzz = Self {
             color: Rgb::from_array(params.fuzz_color),
             weight: params.fuzz_weight,
-            roughness: f64::from(params.fuzz_roughness).clamp(0.01, 1.0),
-        }
+            roughness,
+            cosines: cosines.into_boxed_slice(),
+            deficit: Box::default(),
+            mean_deficit: 0.0,
+        };
+        let samples = fuzz_unit_samples();
+        let inv_n = (samples.len() as f64).recip();
+        let deficit: Box<[f32]> = fuzz
+            .cosines
+            .iter()
+            .map(|&mu| {
+                let e_o = fuzz.unit_energy(mu);
+                if e_o <= 0.0 {
+                    return 0.0;
+                }
+                let wo = Vec3::new((1.0 - mu * mu).sqrt(), 0.0, mu);
+                let ltc_o = fuzz.ltc(wo);
+                let mut sum = 0.0_f64;
+                for &(rx, ry, rz) in samples {
+                    let x = rx - ltc_o.b * rz;
+                    let y = ry;
+                    let z = ltc_o.a * rz;
+                    let inv_len = (x * x + y * y + z * z).sqrt().recip();
+                    let wi = ltc_o.x * (x * inv_len) as f32
+                        + ltc_o.y * (y * inv_len) as f32
+                        + Vec3::Z * (z * inv_len) as f32;
+                    if wi.z <= 1e-7 {
+                        sum += 1.0;
+                        continue;
+                    }
+                    let g_o = e_o * ltc_o.pdf_over_cosine(wi);
+                    if g_o > 0.0 {
+                        let g_i = fuzz.unit_energy(wi.z) * fuzz.ltc(wi).pdf_over_cosine(wo);
+                        if g_i < g_o {
+                            sum += 1.0 - g_i / g_o;
+                        }
+                    }
+                }
+                (e_o * sum * inv_n).clamp(0.0, e_o) as f32
+            })
+            .collect();
+        let mean_deficit = fuzz
+            .cosines
+            .windows(2)
+            .enumerate()
+            .map(|(i, pair)| {
+                let [a, b] = [f64::from(pair[0]), f64::from(pair[1])];
+                let [left, right] = [f64::from(deficit[i]), f64::from(deficit[i + 1])];
+                (b - a) * ((2.0 * a + b) * left + (a + 2.0 * b) * right) / 3.0
+            })
+            .sum::<f64>();
+        fuzz.deficit = deficit;
+        fuzz.mean_deficit = mean_deficit;
+        fuzz
     }
 
     // Zeltner et al. (2022) analytic sheen fit from MaterialX v1.39.4
     // (Apache-2.0). Use double precision for the narrow grazing lobes.
-    pub fn energy(self, cosine: f32) -> f32 {
+    pub fn unit_energy(&self, cosine: f32) -> f64 {
         let x = f64::from(cosine).clamp(0.0, 1.0);
         let r = self.roughness;
         let s = r * (0.0206607 + 1.58491 * r) / (0.0379424 + r * (1.32227 + r));
@@ -184,10 +273,69 @@ impl Fuzz {
         let o =
             r * (0.000654023 + (-0.0207818 + 0.119681 * r) * r) / (1.26264 + r * (-1.92021 + r));
         let e = (-0.5 * ((x - m) / s).powi(2)).exp() / (s * (2.0 * PI64).sqrt()) + o;
-        positive_float(f64::from(self.weight) * e.clamp(0.0, 1.0))
+        e.clamp(0.0, 1.0)
     }
 
-    pub fn probability(self, energy: f32) -> f32 {
+    pub fn energy(&self, cosine: f32) -> f32 {
+        positive_float(f64::from(self.weight) * self.unit_energy(cosine))
+    }
+
+    fn deficit_at(&self, cosine: f32) -> f64 {
+        let mu = cosine.clamp(0.0, 1.0);
+        let upper = self
+            .cosines
+            .partition_point(|&x| x < mu)
+            .clamp(1, self.cosines.len() - 1);
+        let lower = upper - 1;
+        let t = ((mu - self.cosines[lower]) / (self.cosines[upper] - self.cosines[lower]))
+            .clamp(0.0, 1.0);
+        f64::from(self.deficit[lower] + (self.deficit[upper] - self.deficit[lower]) * t)
+    }
+
+    fn return_probability(&self, cosine: f32) -> f32 {
+        if self.mean_deficit <= 0.0 {
+            return 0.0;
+        }
+        let d = self.deficit_at(cosine);
+        let e = self.unit_energy(cosine);
+        if d > 0.0 && e > 0.0 {
+            ((d / e) as f32).clamp(0.02, 0.8)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn eval_white(&self, wo: Vec3, wi: Vec3) -> f64 {
+        if wo.z <= 0.0 || wi.z <= 0.0 {
+            return 0.0;
+        }
+        let g = |a: Vec3, b: Vec3| self.unit_energy(a.z) * self.ltc(a).pdf_over_cosine(b);
+        let single = g(wo, wi).min(g(wi, wo));
+        let multiple = if self.mean_deficit > 0.0 {
+            self.deficit_at(wo.z) * self.deficit_at(wi.z) / (PI64 * self.mean_deficit)
+        } else {
+            0.0
+        };
+        f64::from(self.weight) * (single + multiple)
+    }
+
+    pub fn pdf(&self, wo: Vec3, wi: Vec3) -> f32 {
+        if wi.z <= 0.0 {
+            return 0.0;
+        }
+        let p = self.return_probability(wo.z);
+        (1.0 - p) * self.ltc(wo).pdf(wi) + p * (wi.z / PI)
+    }
+
+    pub fn sample(&self, wo: Vec3, u: f32, u_dir: [f32; 2]) -> Vec3 {
+        if u < self.return_probability(wo.z) {
+            cosine_sample(u_dir)
+        } else {
+            self.ltc(wo).sample(u_dir)
+        }
+    }
+
+    pub fn probability(&self, energy: f32) -> f32 {
         let strength = energy * self.color.to_array().into_iter().fold(0.0, f32::max);
         if energy > 0.0 && self.color != Rgb::ZERO {
             strength.clamp(0.01, 0.95)
@@ -196,7 +344,7 @@ impl Fuzz {
         }
     }
 
-    pub fn ltc(self, wo: Vec3) -> FuzzLtc {
+    pub fn ltc(&self, wo: Vec3) -> FuzzLtc {
         let c = f64::from(wo.z).clamp(0.0, 1.0);
         let r = self.roughness;
         let a = (2.58126 * c + 0.813703 * r) * r / (1.0 + 0.310327 * c * c + 2.60994 * c * r);
