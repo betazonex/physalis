@@ -5134,3 +5134,131 @@ fn coated_thin_sheet_smooth_to_rough_threshold_is_continuous() {
         );
     }
 }
+
+#[test]
+fn coated_thin_sheet_film_critical_angle_caps_cavity_return() {
+    let angles = [60.0_f32.to_radians(), 120.0_f32.to_radians()];
+    let spp = 262_144_u32;
+    for film_ior in [0.866_f32, 0.86605] {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: true,
+            base_color: [1.0; 3],
+            subsurface_color: [1.0; 3],
+            subsurface_weight: 1.0,
+            specular_roughness: 0.0,
+            coat_weight: 1.0,
+            coat_ior: 1.5,
+            coat_roughness: 0.0,
+            coat_darkening: 0.0,
+            thin_film_weight: 1.0,
+            thin_film_ior: film_ior,
+            thin_film_thickness: 0.01,
+            ..OpenPbrParams::default()
+        });
+        let report = white_furnace(&bsdf, &angles, spp, 0).unwrap();
+        let a60 = report.samples[0].directional_albedo.to_array();
+        let se60 = report.samples[0].standard_error.to_array();
+        let a120 = report.samples[1].directional_albedo.to_array();
+        let se120 = report.samples[1].standard_error.to_array();
+        let mut max_recip = 0.0_f32;
+        let mut max_pdf_err = 0.0_f32;
+        for i in 0..2048_u32 {
+            let mut rng = SobolSampler::new([23, 24], i, 0);
+            let wo = sphere(rng.next_2d());
+            let wi = sphere(rng.next_2d());
+            let fwd = bsdf.eval(wo, wi).to_array();
+            let rev = bsdf.eval(wi, wo).to_array();
+            for c in 0..3 {
+                max_recip = max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+            }
+            if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                && !sample.is_delta
+            {
+                let pdf = bsdf.pdf(wo, sample.wi);
+                max_pdf_err =
+                    max_pdf_err.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf).max(1.0));
+            }
+        }
+        println!(
+            "Coated thin sheet film critical angle (film_ior={film_ior}, spp={spp}): 60deg={a60:?} (SE {se60:?}), 120deg={a120:?} (SE {se120:?}), excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+            report.max_excess
+        );
+        assert!(
+            report.conserves_energy(0.01),
+            "film_ior={film_ior}: {report:?}"
+        );
+        for ch in a60.into_iter().chain(a120) {
+            assert!(
+                (0.99..=1.01).contains(&ch),
+                "film_ior={film_ior} out of [0.99, 1.01]: 60deg={a60:?}, 120deg={a120:?}"
+            );
+        }
+        assert!(
+            max_recip < 1e-5,
+            "film_ior={film_ior} reciprocity error {max_recip}"
+        );
+        assert!(
+            max_pdf_err < 1e-5,
+            "film_ior={film_ior} PDF mismatch {max_pdf_err}"
+        );
+    }
+}
+
+#[test]
+fn coated_thin_sheet_film_critical_angle_with_fuzz_caps_return() {
+    let angles = [30.0_f32.to_radians(), 150.0_f32.to_radians()];
+    let spp = 262_144_u32;
+    let bsdf = material(OpenPbrParams {
+        geometry_thin_walled: true,
+        base_color: [1.0; 3],
+        subsurface_color: [1.0; 3],
+        subsurface_weight: 1.0,
+        specular_roughness: 0.0,
+        coat_weight: 1.0,
+        coat_ior: 1.5,
+        coat_roughness: 0.0,
+        coat_darkening: 0.0,
+        thin_film_weight: 1.0,
+        thin_film_ior: 0.4999,
+        thin_film_thickness: 0.01,
+        fuzz_weight: 1.0,
+        fuzz_roughness: 0.5,
+        ..OpenPbrParams::default()
+    });
+    let report = white_furnace(&bsdf, &angles, spp, 0).unwrap();
+    let a30 = report.samples[0].directional_albedo.to_array();
+    let se30 = report.samples[0].standard_error.to_array();
+    let a150 = report.samples[1].directional_albedo.to_array();
+    let se150 = report.samples[1].standard_error.to_array();
+    let mut max_recip = 0.0_f32;
+    let mut max_pdf_err = 0.0_f32;
+    for i in 0..2048_u32 {
+        let mut rng = SobolSampler::new([25, 26], i, 0);
+        let wo = sphere(rng.next_2d());
+        let wi = sphere(rng.next_2d());
+        let fwd = bsdf.eval(wo, wi).to_array();
+        let rev = bsdf.eval(wi, wo).to_array();
+        for c in 0..3 {
+            max_recip = max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+        }
+        if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+            && !sample.is_delta
+        {
+            let pdf = bsdf.pdf(wo, sample.wi);
+            max_pdf_err = max_pdf_err.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf).max(1.0));
+        }
+    }
+    println!(
+        "Coated thin sheet film critical angle with fuzz (film_ior=0.4999, spp={spp}): 30deg={a30:?} (SE {se30:?}), 150deg={a150:?} (SE {se150:?}), excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+        report.max_excess
+    );
+    assert!(report.conserves_energy(0.01), "{report:?}");
+    for ch in a30.into_iter().chain(a150) {
+        assert!(
+            (0.99..=1.01).contains(&ch),
+            "out of [0.99, 1.01]: 30deg={a30:?}, 150deg={a150:?}"
+        );
+    }
+    assert!(max_recip < 1e-5, "reciprocity error {max_recip}");
+    assert!(max_pdf_err < 1e-5, "PDF mismatch {max_pdf_err}");
+}

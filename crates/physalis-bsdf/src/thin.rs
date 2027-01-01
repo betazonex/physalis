@@ -86,6 +86,13 @@ impl Film {
         }
 
         let phase = TAU * 2.0 * q1 * self.thickness * 1e-6;
+        let max_g = products
+            .into_iter()
+            .flatten()
+            .fold(0.0_f64, |acc, g| acc.max(g.abs()));
+        if max_g > 0.9 && max_g.powi(256) * (-VARIANCES[0] * (256.0 * phase).powi(2)).exp() > 1e-6 {
+            return Self::spectral(phase, first, interfaces);
+        }
         let base = CENTERS.map(|x| (x * phase).cos());
         let mut previous = [1.0; 4];
         let mut current = base;
@@ -129,39 +136,68 @@ impl Film {
         // Integrate the exact intensity in Gaussian coordinates. The squared
         // terms avoid subtracting nearly equal intensities at a resonance.
         const STEPS: usize = 96;
+        static GAUSS: OnceLock<[f64; STEPS]> = OnceLock::new();
+        let gauss = GAUSS.get_or_init(|| {
+            let mut raw = [0.0; STEPS];
+            let mut norm = 0.0;
+            for (i, slot) in raw.iter_mut().enumerate() {
+                let z = (i as f64 + 0.5) * (18.0 / STEPS as f64) - 9.0;
+                let g = (-0.5 * z * z).exp();
+                *slot = g;
+                norm += g;
+            }
+            raw.map(|g| g / norm)
+        });
+        let eval_interface = |second: Option<[f64; 2]>, sin: f64, cos: f64| -> f64 {
+            second.map_or(1.0, |s| {
+                let mut total = 0.0;
+                for p in 0..2 {
+                    let r = first[p];
+                    let sp = s[p];
+                    let product = r * sp;
+                    let (difference, interference) = if product < 0.0 {
+                        (r + sp, -4.0 * product * sin * sin)
+                    } else {
+                        (r - sp, 4.0 * product * cos * cos)
+                    };
+                    total += (difference * difference + interference)
+                        / ((1.0 - product.abs()).powi(2) + interference);
+                }
+                total * 0.5
+            })
+        };
+        let uniform = interfaces[0] == interfaces[1] && interfaces[1] == interfaces[2];
         let mut rgb = [0.0; 3];
         for (j, weights) in sensitivity_weights().iter().enumerate() {
-            let mut sum = [0.0; 3];
-            let mut norm = 0.0;
-            for i in 0..STEPS {
-                let z = (i as f64 + 0.5) * (18.0 / STEPS as f64) - 9.0;
-                let wave = CENTERS[j] + (2.0 * VARIANCES[j]).sqrt() * z;
-                let (sin, cos) = (0.5 * phase * wave).sin_cos();
-                let g = (-0.5 * z * z).exp();
-                norm += g;
-                for (value, second) in sum.iter_mut().zip(interfaces) {
-                    let intensity = second.map_or(1.0, |s| {
-                        first
-                            .iter()
-                            .zip(s)
-                            .map(|(&r, s)| {
-                                let product = r * s;
-                                let (difference, interference) = if product < 0.0 {
-                                    (r + s, -4.0 * product * sin * sin)
-                                } else {
-                                    (r - s, 4.0 * product * cos * cos)
-                                };
-                                (difference * difference + interference)
-                                    / ((1.0 - product.abs()).powi(2) + interference)
-                            })
-                            .sum::<f64>()
-                            * 0.5
-                    });
-                    *value += g * intensity;
+            let sigma = (2.0 * VARIANCES[j]).sqrt();
+            let step_wave = sigma * (18.0 / STEPS as f64);
+            let start_wave = CENTERS[j] + sigma * (0.5 * (18.0 / STEPS as f64) - 9.0);
+            let (mut sin, mut cos) = (0.5 * phase * start_wave).sin_cos();
+            let (ds, dc) = (0.5 * phase * step_wave).sin_cos();
+            if uniform {
+                let mut sum = 0.0;
+                for &g in gauss {
+                    sum += g * eval_interface(interfaces[0], sin, cos);
+                    let next_sin = sin * dc + cos * ds;
+                    cos = cos * dc - sin * ds;
+                    sin = next_sin;
                 }
-            }
-            for c in 0..3 {
-                rgb[c] += weights[c] * sum[c] / norm;
+                for c in 0..3 {
+                    rgb[c] += weights[c] * sum;
+                }
+            } else {
+                let mut sum = [0.0; 3];
+                for &g in gauss {
+                    for (value, second) in sum.iter_mut().zip(interfaces) {
+                        *value += g * eval_interface(second, sin, cos);
+                    }
+                    let next_sin = sin * dc + cos * ds;
+                    cos = cos * dc - sin * ds;
+                    sin = next_sin;
+                }
+                for c in 0..3 {
+                    rgb[c] += weights[c] * sum[c];
+                }
             }
         }
         Rgb::from_array(rgb.map(|x| x.clamp(0.0, 1.0) as f32))
@@ -251,7 +287,7 @@ fn integrated_segment(a: f32, left: f32, b: f32, right: f32) -> f64 {
     (b - a) * ((2.0 * a + b) * left + (a + 2.0 * b) * right) / 3.0
 }
 
-fn critical_brackets(mut critical: Vec<f64>) -> Vec<(f64, f32, f32)> {
+pub(crate) fn critical_brackets(mut critical: Vec<f64>) -> Vec<(f64, f32, f32)> {
     critical.retain(|&mu| (mu as f32) > 1e-7 && (mu as f32) < 1.0);
     critical.sort_unstable_by(f64::total_cmp);
     critical.dedup_by(|a, b| *a as f32 == *b as f32);
