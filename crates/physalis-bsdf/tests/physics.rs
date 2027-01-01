@@ -2698,6 +2698,210 @@ fn thin_film_and_sheet_furnace_sampling_and_reciprocity() {
 }
 
 #[test]
+fn thin_film_critical_angle_furnace_regression() {
+    let bsdf = material(OpenPbrParams {
+        base_color: [1.0; 3],
+        thin_film_weight: 1.0,
+        thin_film_ior: 0.8657,
+        thin_film_thickness: 0.1,
+        specular_roughness: 0.02,
+        ..OpenPbrParams::default()
+    });
+    let report = white_furnace(&bsdf, &[PI / 3.0], 262_144, SEED).unwrap();
+    let sample = &report.samples[0];
+    println!(
+        "Film critical angle: RGB {:?}, red diffuse {:.8}, red specular {:.8}, excess {:.8}",
+        sample.directional_albedo.to_array(),
+        sample.directional_albedo_lobes.diffuse.to_array()[0],
+        sample.directional_albedo_lobes.specular.to_array()[0],
+        report.max_excess
+    );
+    assert!(report.conserves_energy(0.01), "{report:?}");
+}
+
+#[test]
+fn thin_film_near_critical_smooth_reflection_regression() {
+    let bsdf = material(OpenPbrParams {
+        base_weight: 0.0,
+        specular_roughness: 0.0,
+        specular_ior: 1.0,
+        thin_film_weight: 1.0,
+        thin_film_ior: 0.500_000_06,
+        thin_film_thickness: 0.01,
+        ..OpenPbrParams::default()
+    });
+    let events = delta_events(&bsdf, PI / 6.0);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].lobe, LobeKind::SpecularReflection);
+    let rgb = events[0].weight.to_array();
+    println!("Near-critical smooth-film repro: RGB {rgb:?}");
+    assert!((rgb[0] - 0.000_930_609).abs() < 1e-6);
+}
+
+#[test]
+fn thin_film_matched_delta_furnace_regression() {
+    for sheet in [false, true] {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: sheet,
+            specular_ior: 1.0,
+            thin_film_weight: 1.0,
+            thin_film_ior: 2.2,
+            thin_film_thickness: 0.125,
+            ..glass(0.6)
+        });
+        let report = white_furnace(&bsdf, &[0.0, PI], 262_144, SEED).unwrap();
+        let mut reciprocity = 0.0_f32;
+        for front in [0.0, 0.4, 1.2] {
+            let weights = [front, PI - front].map(|theta| {
+                delta_events(&bsdf, theta)
+                    .into_iter()
+                    .find(|event| event.lobe == LobeKind::DielectricTransmission)
+                    .unwrap()
+                    .weight
+            });
+            for error in (weights[0] - weights[1]).to_array() {
+                reciprocity = reciprocity.max(error.abs());
+            }
+        }
+        println!(
+            "Matched film sheet={sheet}: RGB {:?}, excess {:.8}, delta reciprocity error {reciprocity:.8}",
+            report
+                .samples
+                .iter()
+                .map(|s| s.directional_albedo.to_array())
+                .collect::<Vec<_>>(),
+            report.max_excess
+        );
+        assert!(reciprocity < 2e-6);
+        assert!(report.conserves_energy(0.01), "{report:?}");
+    }
+}
+
+#[test]
+fn thin_sheet_coated_back_face_mis_regression() {
+    let bsdf = material(OpenPbrParams {
+        geometry_thin_walled: true,
+        base_weight: 0.0,
+        specular_ior: 1.0,
+        specular_roughness: 0.3,
+        coat_weight: 1.0,
+        coat_ior: 1.6,
+        coat_roughness: 0.0,
+        coat_darkening: 0.0,
+        ..OpenPbrParams::default()
+    });
+    let report = white_furnace(&bsdf, &[0.0, PI], 262_144, SEED).unwrap();
+    let mut reciprocity = 0.0_f32;
+    let mut pdf_error = 0.0_f32;
+    let mut continuous = 0;
+    for sign in [-1.0, 1.0] {
+        let wo = Vec3::Z * sign;
+        assert!(bsdf.has_continuous_lobe(wo));
+        for i in 0..4096 {
+            let mut rng = SobolSampler::new([0, 0], i, SEED);
+            let sample = bsdf.sample(wo, rng.next_1d(), rng.next_2d()).unwrap();
+            if !sample.is_delta {
+                continuous += 1;
+                let pdf = bsdf.pdf(wo, sample.wi);
+                assert!(pdf > 0.0);
+                pdf_error = pdf_error.max((sample.pdf - pdf).abs() / pdf);
+                assert_eq!(pdf, bsdf.pdf(-wo, -sample.wi));
+                assert_eq!(sample.value, bsdf.eval(-wo, -sample.wi));
+                for error in (sample.value - bsdf.eval(sample.wi, wo)).to_array() {
+                    reciprocity = reciprocity.max(error.abs());
+                }
+            }
+        }
+    }
+    let red = albedos(&report);
+    println!(
+        "Coated sheet: red {red:?}, continuous draws {continuous}, PDF error {pdf_error:.8}, reciprocity error {reciprocity:.8}"
+    );
+    assert!(continuous > 0 && pdf_error < 1e-6 && reciprocity < 1e-6);
+    assert!((red[0] - red[1]).abs() < 0.001 && red[1] > 0.09);
+}
+
+#[test]
+fn thin_film_coverage_is_continuous() {
+    let params = OpenPbrParams {
+        base_color: [1.0; 3],
+        ..OpenPbrParams::default()
+    };
+    let measure = |weight| {
+        let bsdf = material(OpenPbrParams {
+            thin_film_weight: weight,
+            ..params.clone()
+        });
+        let report = white_furnace(&bsdf, &[0.0, PI], 262_144, SEED).unwrap();
+        println!(
+            "Film coverage {weight:.8}: RGB {:?}",
+            report
+                .samples
+                .iter()
+                .map(|s| s.directional_albedo.to_array())
+                .collect::<Vec<_>>()
+        );
+        assert!(report.conserves_energy(0.01), "{report:?}");
+        report
+            .samples
+            .iter()
+            .map(|s| s.directional_albedo)
+            .collect::<Vec<_>>()
+    };
+    let bare = measure(0.0);
+    let coated = measure(1.0);
+    for weight in [1e-8, 1e-4, 0.5] {
+        let covered = measure(weight);
+        for ((bare, coated), actual) in bare.iter().zip(&coated).zip(covered) {
+            let expected = *bare * (1.0 - weight) + *coated * weight;
+            let tolerance = if weight <= 1e-4 { 0.0005 } else { 0.003 };
+            assert!(
+                (expected - actual)
+                    .to_array()
+                    .iter()
+                    .all(|x| x.abs() < tolerance)
+            );
+        }
+    }
+}
+
+#[test]
+fn thin_film_coverage_blends_delta_mass_and_continuous_pdf() {
+    let params = OpenPbrParams {
+        specular_ior: 1.0,
+        thin_film_ior: 2.2,
+        thin_film_thickness: 0.125,
+        ..glass(0.6)
+    };
+    let [bare, coated, mixed] = [0.0, 1.0, 0.5].map(|thin_film_weight| {
+        material(OpenPbrParams {
+            thin_film_weight,
+            ..params.clone()
+        })
+    });
+    for wo in [Vec3::Z, -Vec3::Z] {
+        let bare_delta = bare.sample(wo, 0.6, [0.99, 0.4]).unwrap();
+        let coated_delta = coated.sample(wo, 0.6, [0.99, 0.4]).unwrap();
+        assert!(bare_delta.is_delta && coated_delta.is_delta);
+        for u in [0.3, 0.8] {
+            let sample = mixed.sample(wo, u, [0.99, 0.4]).unwrap();
+            assert!(sample.is_delta);
+            assert_eq!(sample.wi, -wo);
+            assert_eq!(sample.pdf, (bare_delta.pdf + coated_delta.pdf) * 0.5);
+            assert_eq!(sample.value, (bare_delta.value + coated_delta.value) * 0.5);
+        }
+        let sample = mixed.sample(wo, 0.49, [0.3, 0.4]).unwrap();
+        assert!(!sample.is_delta);
+        assert_eq!(sample.pdf, mixed.pdf(wo, sample.wi));
+        assert_eq!(
+            sample.pdf,
+            (bare.pdf(wo, sample.wi) + coated.pdf(wo, sample.wi)) * 0.5
+        );
+        assert_eq!(sample.value, mixed.eval(wo, sample.wi));
+    }
+}
+
+#[test]
 fn thin_walled_pdf_integrates_on_both_sides() {
     let mut maximum = 0.0_f64;
     for params in thin_physics_cases().into_iter().skip(5) {
@@ -2742,24 +2946,39 @@ fn thin_layer_compile_latency() {
     use std::time::Instant;
 
     let params = thin_physics_cases()[2].clone();
-    let mut durations = Vec::new();
-    for i in 0..42 {
-        let mut p = params.clone();
-        p.specular_roughness = [0.03, 0.3, 0.65][i % 3];
-        p.specular_roughness_anisotropy = [0.0, 0.75][i / 3 % 2];
-        p.thin_film_thickness = [0.12, 0.7][i / 6 % 2];
+    let configs: Vec<_> = (0..36)
+        .map(|i| {
+            let mut p = params.clone();
+            p.specular_roughness = [0.03, 0.3, 0.65][i % 3];
+            p.specular_roughness_anisotropy = [0.0, 0.75][i / 3 % 2];
+            (p.thin_film_ior, p.thin_film_thickness) =
+                [(1.35, 0.12), (1.35, 0.7), (0.8657, 0.01)][i / 6 % 3];
+            p.thin_film_weight = [1.0, 0.5][i / 18];
+            p
+        })
+        .collect();
+    let build = |p: &OpenPbrParams| {
         let time = Instant::now();
-        std::hint::black_box(material(p));
-        if i >= 6 {
-            durations.push(time.elapsed().as_secs_f64() * 1000.0);
-        }
-    }
-    durations.sort_by(f64::total_cmp);
-    let median = (durations[17] + durations[18]) * 0.5;
-    let maximum = durations[35];
+        let bsdf = std::hint::black_box(OpenPbrBsdf::new(p).unwrap());
+        let elapsed = time.elapsed().as_secs_f64() * 1000.0;
+        drop(bsdf);
+        elapsed
+    };
+    let cold = build(&configs[17]);
+    configs.iter().for_each(|p| {
+        build(p);
+    });
+    let mut durations: Vec<_> = configs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (build(p), i))
+        .collect();
+    durations.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let median = (durations[17].0 + durations[18].0) * 0.5;
+    let (maximum, worst) = durations[35];
     println!(
-        "Thin film + coat + fuzz build: {} samples, median {median:.3} ms, max {maximum:.3} ms",
+        "Thin film + coat + fuzz build: {} samples, cold {cold:.3} ms, median {median:.3} ms, max {maximum:.3} ms (configuration {worst})",
         durations.len()
     );
-    assert!(maximum < 30.0);
+    assert!(maximum.max(cold) < 30.0);
 }

@@ -51,6 +51,20 @@ pub struct LobeValues {
 }
 
 impl LobeValues {
+    fn blend(self, other: Self, weight: f32) -> Self {
+        let a = self.scaled(1.0 - weight);
+        let b = other.scaled(weight);
+        Self {
+            diffuse: a.diffuse + b.diffuse,
+            subsurface: a.subsurface + b.subsurface,
+            specular: a.specular + b.specular,
+            metallic: a.metallic + b.metallic,
+            transmission: a.transmission + b.transmission,
+            coat: a.coat + b.coat,
+            fuzz: a.fuzz + b.fuzz,
+        }
+    }
+
     /// Returns the value for the specified lobe.
     #[must_use]
     pub fn get(self, lobe: LobeKind) -> Rgb {
@@ -220,6 +234,7 @@ pub struct OpenPbrBsdf {
     coat: Option<Box<Coat>>,
     fuzz: Option<Fuzz>,
     thin: Option<Box<ThinOptics>>,
+    bare_mix: Option<(Box<Self>, f32)>,
     diffuse_fraction: f32,
     layered: bool,
 }
@@ -284,6 +299,24 @@ impl OpenPbrBsdf {
         });
         bsdf.fuzz = (params.fuzz_weight > 0.0).then(|| Fuzz::new(params));
         bsdf.layered = bsdf.coat.is_some() || bsdf.fuzz.is_some() || bsdf.thin.is_some();
+        if bsdf
+            .thin
+            .as_ref()
+            .is_some_and(|optics| optics.film.is_some())
+            && params.thin_film_weight < 1.0
+        {
+            // Weight describes coverage. Mix complete paths, including the
+            // diffuse and transmitted multiple scattering of the bare region.
+            let bare_params = OpenPbrParams {
+                thin_film_weight: 0.0,
+                ..params.clone()
+            };
+            let mut bare = Self::build_base(&bare_params, options, ior, lanes);
+            bare.coat = bsdf.coat.clone();
+            bare.fuzz = bsdf.fuzz;
+            bare.layered = bare.coat.is_some() || bare.fuzz.is_some() || bare.thin.is_some();
+            bsdf.bare_mix = Some((Box::new(bare), params.thin_film_weight));
+        }
         Ok(bsdf)
     }
 
@@ -393,7 +426,7 @@ impl OpenPbrBsdf {
                 let eta = side.eta(ior[side.index()]);
                 (reflection_weight[side.index()] > 0.0 && optics.reflection_continuous > 0.0).then(
                     || {
-                        DirectionalTable::new(ggx, Interface::critical_cosine(eta), |cos| {
+                        DirectionalTable::new(ggx, optics.critical_cosines(eta, side.0), |cos| {
                             optics.coefficients(cos, eta, side.0).0
                         })
                     },
@@ -401,7 +434,7 @@ impl OpenPbrBsdf {
             };
             let build_metal = || {
                 (!smooth && metal_weight > 0.0).then(|| {
-                    DirectionalTable::new(ggx, None, |cos| {
+                    DirectionalTable::new(ggx, optics.critical_cosines(1.0, false), |cos| {
                         optics.metal_fresnel(cos as f32, metal, specular)
                     })
                 })
@@ -413,16 +446,20 @@ impl OpenPbrBsdf {
                     .then(|| {
                         DirectionalTable::new(
                             optics.transmission_ggx,
-                            Interface::critical_cosine(ior[0]),
+                            optics.critical_cosines(ior[0], false),
                             |cos| optics.coefficients(cos, ior[0], false).1,
                         )
                     })
             };
             let (front, back, metal, through) = std::thread::scope(|scope| {
                 let other = (lanes > 1 && !optics.thin_walled).then(|| scope.spawn(|| build(1)));
-                let metal = (lanes > 2).then(|| scope.spawn(build_metal));
-                let through =
-                    (lanes > 1 && optics.thin_walled).then(|| scope.spawn(build_transmission));
+                let metal =
+                    (lanes > 2 && !smooth && metal_weight > 0.0).then(|| scope.spawn(build_metal));
+                let through = (lanes > 1
+                    && optics.thin_walled
+                    && transmission != Rgb::ZERO
+                    && optics.transmission_continuous > 0.0)
+                    .then(|| scope.spawn(build_transmission));
                 let front = build(0);
                 let back = if optics.thin_walled {
                     None
@@ -469,6 +506,7 @@ impl OpenPbrBsdf {
             coat: None,
             fuzz: None,
             thin: thin.map(Box::new),
+            bare_mix: None,
             diffuse_fraction,
             layered: false,
         };
@@ -525,6 +563,13 @@ impl OpenPbrBsdf {
     /// Returns whether the outgoing direction has a diffuse or rough lobe.
     #[must_use]
     pub fn has_continuous_lobe(&self, wo: Vec3) -> bool {
+        if self
+            .bare_mix
+            .as_ref()
+            .is_some_and(|(bare, _)| bare.has_continuous_lobe(wo))
+        {
+            return true;
+        }
         let Some(wo) = direction(wo) else {
             return false;
         };
@@ -602,6 +647,14 @@ impl OpenPbrBsdf {
     }
 
     fn evaluate_local(&self, side: Side, wo: Vec3, wi: Vec3, mode: TransportMode) -> LobeValues {
+        let covered = self.evaluate_region(side, wo, wi, mode);
+        self.bare_mix.as_ref().map_or(covered, |(bare, weight)| {
+            bare.evaluate_region(side, wo, wi, mode)
+                .blend(covered, *weight)
+        })
+    }
+
+    fn evaluate_region(&self, side: Side, wo: Vec3, wi: Vec3, mode: TransportMode) -> LobeValues {
         let mut lobes = LobeValues::from(if let Some(optics) = &self.thin {
             self.evaluate_thin(optics, side, wo, wi, mode)
         } else {
@@ -659,6 +712,7 @@ impl OpenPbrBsdf {
         let roughness = coated_roughness(params);
         let metalness = params.base_metalness;
         [Side(false), Side(true)].map(|side| {
+            let side = Side(side.0 && !self.is_thin_walled());
             let f = Interface::new(1.0, side.eta(self.ior[side.index()])).reflectance;
             let dielectric = self.dielectric_tint(side) * f;
             let metallic = conductor_fresnel(self.metal, self.specular, 1.0);
@@ -834,17 +888,17 @@ impl OpenPbrBsdf {
         unit(result)
     }
 
-    fn sheet_guard(&self, optics: &ThinOptics, side: Side, wo: Vec3, wi: Vec3) -> Rgb {
-        let Some(table) = &optics.sheet_transmission else {
-            return Rgb::ONE;
-        };
-        let scale = |w: Vec3| {
+    fn transmission_guard(&self, optics: &ThinOptics, side: Side, wo: Vec3, wi: Vec3) -> Rgb {
+        let scale = |side, w: Vec3| {
             let available = (Rgb::ONE - self.thin_albedo(optics, side, w)).to_array();
             let continuous = optics.transmission_continuous;
-            let mut through = table.at(w).single * continuous;
+            let mut through = optics
+                .sheet_transmission
+                .as_ref()
+                .map_or(Rgb::ZERO, |table| table.at(w).single * continuous);
             if continuous < 1.0 {
                 through += optics
-                    .coefficients(f64::from(w.z.abs()), self.ior[0], false)
+                    .coefficients(f64::from(w.z.abs()), self.thin_eta(optics, side), side.0)
                     .1
                     * (1.0 - continuous);
             }
@@ -852,7 +906,10 @@ impl OpenPbrBsdf {
                 (available[c] / through.to_array()[c].max(f32::MIN_POSITIVE)).min(1.0)
             }))
         };
-        minimum(scale(wo), scale(wi))
+        minimum(
+            scale(side, wo),
+            scale(Side(!side.0 && !optics.thin_walled), wi),
+        )
     }
 
     fn directional_return(&self, table: Option<&DirectionalTable>, wo: Vec3, wi: Vec3) -> Rgb {
@@ -939,7 +996,7 @@ impl OpenPbrBsdf {
                     let (_, t) = self.thin_coefficients(optics, side, cos);
                     lobes.transmission = t
                         * (single * optics.transmission_continuous)
-                        * self.sheet_guard(optics, side, wo, wi);
+                        * self.transmission_guard(optics, side, wo, wi);
                 }
             } else if let Some(event) =
                 Refraction::new(wo, wi, side.indices(self.ior[side.index()]))
@@ -1258,6 +1315,13 @@ impl OpenPbrBsdf {
     }
 
     fn pdf_local(&self, side: Side, wo: Vec3, wi: Vec3) -> f32 {
+        let covered = self.pdf_region(side, wo, wi);
+        self.bare_mix.as_ref().map_or(covered, |(bare, weight)| {
+            (1.0 - weight) * bare.pdf_region(side, wo, wi) + weight * covered
+        })
+    }
+
+    fn pdf_region(&self, side: Side, wo: Vec3, wi: Vec3) -> f32 {
         if self.has_layers() {
             self.pdf_layers(side, wo, wi, self.sampling_probabilities(side, wo))
         } else {
@@ -1380,6 +1444,50 @@ impl OpenPbrBsdf {
         u_dir: [f32; 2],
         mode: TransportMode,
     ) -> Option<(BsdfSample, LobeValues)> {
+        if let Some((bare, weight)) = &self.bare_mix {
+            let weight = *weight;
+            let (side, local) = sample_input(wo, u_lobe, u_dir)?;
+            let (mut sample, _) = if u_lobe < weight {
+                self.sample_region(wo, remap(u_lobe, weight), u_dir, mode)?
+            } else {
+                bare.sample_region(wo, remap(u_lobe - weight, 1.0 - weight), u_dir, mode)?
+            };
+            let values = if sample.is_delta {
+                let event = |bsdf: &Self| {
+                    bsdf.delta(
+                        side,
+                        local,
+                        sample.lobe,
+                        mode,
+                        bsdf.sampling_probabilities(side, local),
+                    )
+                    .filter(|(candidate, _)| candidate.pdf > 0.0 && candidate.wi == sample.wi)
+                    .map_or((0.0, LobeValues::default()), |(candidate, values)| {
+                        (candidate.pdf, values)
+                    })
+                };
+                let (bare_pdf, bare_values) = event(bare);
+                let (covered_pdf, covered_values) = event(self);
+                sample.pdf = (1.0 - weight) * bare_pdf + weight * covered_pdf;
+                bare_values.blend(covered_values, weight)
+            } else {
+                let wi = side.orient(direction(sample.wi)?);
+                sample.pdf = self.pdf_local(side, local, wi);
+                self.evaluate_local(side, local, wi, mode)
+            };
+            sample.value = values.total();
+            return Some((sample, values));
+        }
+        self.sample_region(wo, u_lobe, u_dir, mode)
+    }
+
+    fn sample_region(
+        &self,
+        wo: Vec3,
+        u_lobe: f32,
+        u_dir: [f32; 2],
+        mode: TransportMode,
+    ) -> Option<(BsdfSample, LobeValues)> {
         let (side, wo) = sample_input(wo, u_lobe, u_dir)?;
         let probabilities = self.sampling_probabilities(side, wo);
         let group = Self::select(probabilities, u_lobe)?;
@@ -1414,7 +1522,7 @@ impl OpenPbrBsdf {
         if pdf <= 0.0 {
             return None;
         }
-        let lobes = self.evaluate_local(side, wo, normalized, mode);
+        let lobes = self.evaluate_region(side, wo, normalized, mode);
         Some((
             BsdfSample {
                 wi: side.orient(wi),
@@ -1764,8 +1872,8 @@ impl OpenPbrBsdf {
                 }
             } else {
                 values.transmission = t * (scale * (1.0 - optics.transmission_continuous));
-                if optics.thin_walled {
-                    values.transmission *= self.sheet_guard(optics, side, wo, wi);
+                if optics.thin_walled || optics.reflection_continuous > 0.0 {
+                    values.transmission *= self.transmission_guard(optics, side, wo, wi);
                 }
             }
         }
@@ -1782,6 +1890,26 @@ impl OpenPbrBsdf {
     }
 
     pub(crate) fn ideal_events(&self, wo: Vec3) -> Vec<crate::diagnostics::DeltaEvent> {
+        let mut covered = self.ideal_region(wo);
+        if let Some((bare, weight)) = &self.bare_mix {
+            for event in &mut covered {
+                event.weight = scale_color(event.weight, *weight);
+            }
+            for mut event in bare.ideal_region(wo) {
+                event.weight = scale_color(event.weight, 1.0 - weight);
+                if let Some(existing) = covered.iter_mut().find(|existing| {
+                    existing.direction == event.direction && existing.lobe == event.lobe
+                }) {
+                    existing.weight += event.weight;
+                } else {
+                    covered.push(event);
+                }
+            }
+        }
+        covered
+    }
+
+    fn ideal_region(&self, wo: Vec3) -> Vec<crate::diagnostics::DeltaEvent> {
         use crate::diagnostics::DeltaEvent;
 
         let mut events = Vec::new();
@@ -1988,7 +2116,14 @@ fn effective_base_ior(params: &OpenPbrParams) -> [f64; 2] {
     } else {
         modulate(nominal)
     };
-    [outside, modulate(nominal)]
+    [
+        outside,
+        if params.geometry_thin_walled {
+            outside
+        } else {
+            modulate(nominal)
+        },
+    ]
 }
 
 fn coated_roughness(params: &OpenPbrParams) -> f32 {

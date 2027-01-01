@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use physalis_math::{Rgb, Vec3};
 
 use crate::energy::visible_disks;
-use crate::microfacet::{Ggx, Interface, reflect};
+use crate::microfacet::{Ggx, Interface};
 
 const CENTERS: [f64; 4] = [1.6810e6, 1.7953e6, 2.2084e6, 2.2399e6];
 const VARIANCES: [f64; 4] = [4.3278e9, 9.3046e9, 6.6121e9, 4.5282e9];
@@ -32,7 +32,6 @@ fn sensitivity_weights() -> &'static [[f64; 3]; 4] {
 pub(crate) struct Film {
     pub ior: f64,
     pub thickness: f64,
-    pub weight: f32,
 }
 
 fn amplitudes(n0: f64, n1: f64, q0: f64, q1: f64) -> [f64; 2] {
@@ -61,6 +60,7 @@ impl Film {
         let mut dc = [0.0; 3];
         let mut coefficients = [[0.0; 2]; 3];
         let mut products = [[0.0; 2]; 3];
+        let mut interfaces = [None; 3];
         for (c, n2) in substrate.into_iter().enumerate() {
             let q2_squared = n2 * n2 - transverse;
             if q2_squared <= 0.0 {
@@ -68,6 +68,7 @@ impl Film {
                 continue;
             }
             let second = amplitudes(n1, n2, q1, q2_squared.sqrt());
+            interfaces[c] = Some(second);
             for (p, (&r, s)) in first.iter().zip(second).enumerate() {
                 let t = 1.0 - r * r;
                 let g = -r * s;
@@ -111,10 +112,53 @@ impl Film {
                 dc[c] += amplitude * sensitivity[c];
             }
             if tail * envelope.into_iter().fold(0.0, f64::max) < 1e-9 {
-                break;
+                return Rgb::from_array(dc.map(|x| x.clamp(0.0, 1.0) as f32));
             }
         }
-        Rgb::from_array(dc.map(|x| x.clamp(0.0, 1.0) as f32))
+        Self::spectral(phase, first, interfaces)
+    }
+
+    fn spectral(phase: f64, first: [f64; 2], interfaces: [Option<[f64; 2]>; 3]) -> Rgb {
+        // On the slow-converging branch the Gaussian band covers little phase.
+        // Integrate the exact intensity in Gaussian coordinates. The squared
+        // terms avoid subtracting nearly equal intensities at a resonance.
+        const STEPS: usize = 96;
+        let mut rgb = [0.0; 3];
+        for (j, weights) in sensitivity_weights().iter().enumerate() {
+            let mut sum = [0.0; 3];
+            let mut norm = 0.0;
+            for i in 0..STEPS {
+                let z = (i as f64 + 0.5) * (18.0 / STEPS as f64) - 9.0;
+                let wave = CENTERS[j] + (2.0 * VARIANCES[j]).sqrt() * z;
+                let (sin, cos) = (0.5 * phase * wave).sin_cos();
+                let g = (-0.5 * z * z).exp();
+                norm += g;
+                for (value, second) in sum.iter_mut().zip(interfaces) {
+                    let intensity = second.map_or(1.0, |s| {
+                        first
+                            .iter()
+                            .zip(s)
+                            .map(|(&r, s)| {
+                                let product = r * s;
+                                let (difference, interference) = if product < 0.0 {
+                                    (r + s, -4.0 * product * sin * sin)
+                                } else {
+                                    (r - s, 4.0 * product * cos * cos)
+                                };
+                                (difference * difference + interference)
+                                    / ((1.0 - product.abs()).powi(2) + interference)
+                            })
+                            .sum::<f64>()
+                            * 0.5
+                    });
+                    *value += g * intensity;
+                }
+            }
+            for c in 0..3 {
+                rgb[c] += weights[c] * sum[c] / norm;
+            }
+        }
+        Rgb::from_array(rgb.map(|x| x.clamp(0.0, 1.0) as f32))
     }
 }
 
@@ -195,13 +239,42 @@ pub(crate) struct DirectionalTable {
 }
 
 impl DirectionalTable {
-    pub fn new(ggx: Ggx, critical: Option<f64>, fresnel: impl Fn(f64) -> Rgb) -> Self {
+    pub fn new(ggx: Ggx, mut critical: Vec<f64>, fresnel: impl Fn(f64) -> Rgb) -> Self {
         // The angle lookup amortizes the Airy Fourier transform across all VNDF rows.
-        const FRESNEL_INTERVALS: usize = 2048;
+        const FRESNEL_INTERVALS: usize = 1536;
         const ELEVATIONS: usize = 48;
         const SAMPLES: usize = 1024;
-        let lookup: Vec<_> = (0..=FRESNEL_INTERVALS)
-            .map(|i| fresnel(i as f64 / FRESNEL_INTERVALS as f64))
+        critical.retain(|&mu| (mu as f32) > 0.0 && (mu as f32) < 1.0);
+        critical.sort_unstable_by(f64::total_cmp);
+        critical.dedup_by(|a, b| *a as f32 == *b as f32);
+        let mut boundaries = vec![0.0];
+        boundaries.extend(critical.iter().copied());
+        boundaries.push(1.0);
+        // Segment the lookup at each optical transition. Quadratic spacing
+        // resolves the square-root variation on the propagating side.
+        let lookup: Vec<_> = boundaries
+            .windows(2)
+            .map(|ends| {
+                let [lo, hi] = [ends[0], ends[1]];
+                let intervals = (((hi - lo) * FRESNEL_INTERVALS as f64).ceil() as usize).max(16);
+                let edge = (lo as f32).next_up();
+                let samples = (0..=intervals)
+                    .map(|i| {
+                        let t = i as f64 / intervals as f64;
+                        let u = if lo == 0.0 { t } else { t * t };
+                        // Adjacent segments take their own one-sided limits.
+                        let x = if i == 0 && lo != 0.0 {
+                            f64::from(edge)
+                        } else if i == intervals && hi != 1.0 {
+                            hi.next_down()
+                        } else {
+                            lo + (hi - lo) * u
+                        };
+                        fresnel(x)
+                    })
+                    .collect::<Vec<_>>();
+                (lo as f32, (hi as f32 - lo as f32).recip(), samples)
+            })
             .collect();
         let azimuths = if ggx.is_anisotropic() { 9 } else { 1 };
         let mut cosines: Vec<_> = (0..=ELEVATIONS)
@@ -212,28 +285,52 @@ impl DirectionalTable {
             cosines.push(grazing);
             grazing *= 1.65;
         }
-        if let Some(mu) = critical {
-            cosines.push(mu as f32);
+        for mu in critical {
+            let mu = mu as f32;
+            let width = ggx.narrow_alpha() * (1.0 - mu * mu).sqrt();
+            let mut offset = width * 0.125;
+            cosines.push(mu);
+            while offset < 0.06 {
+                cosines.extend([(mu - offset).max(1e-7), (mu + offset).min(1.0)]);
+                offset *= 2.0;
+            }
         }
-        cosines.sort_by(f32::total_cmp);
+        cosines.sort_unstable_by(f32::total_cmp);
         cosines.dedup();
         let mut nodes = Vec::with_capacity(cosines.len() * azimuths);
-        for &mu in &cosines {
-            for j in 0..azimuths {
+        let axes: Vec<_> = (0..azimuths)
+            .map(|j| {
                 let phi = std::f32::consts::FRAC_PI_2 * j as f32 / (azimuths - 1).max(1) as f32;
-                let (sin, cos) = phi.sin_cos();
-                let radius = (1.0 - mu * mu).sqrt();
+                phi.sin_cos()
+            })
+            .collect();
+        let disks = &visible_disks()[..SAMPLES];
+        for &mu in &cosines {
+            let radius = (1.0 - mu * mu).sqrt();
+            for &(sin, cos) in &axes {
                 let wo = Vec3::new(radius * cos, radius * sin, mu);
                 let sampler = ggx.visible_sampler(wo);
                 let masking = ggx.outgoing_masking(wo);
                 let mut row = Directional::default();
-                for disk in &visible_disks()[..SAMPLES] {
+                for disk in disks {
                     let half = sampler.sample_disk(disk);
-                    let wi = reflect(wo, half);
-                    let position = wo.dot(half).clamp(0.0, 1.0) * FRESNEL_INTERVALS as f32;
-                    let index = (position as usize).min(FRESNEL_INTERVALS - 1);
-                    let f = lookup[index]
-                        + (lookup[index + 1] - lookup[index]) * (position - index as f32);
+                    let dot = wo.dot(half);
+                    let wi = 2.0 * dot * half - wo;
+                    let cosine = dot.clamp(0.0, 1.0);
+                    let (lo, inverse_width, samples) = if lookup.len() == 1 {
+                        &lookup[0]
+                    } else {
+                        let segment = lookup
+                            .partition_point(|&(lo, _, _)| lo < cosine)
+                            .saturating_sub(1);
+                        &lookup[segment]
+                    };
+                    let t = ((cosine - lo) * inverse_width).clamp(0.0, 1.0);
+                    let t = if *lo == 0.0 { t } else { t.sqrt() };
+                    let position = t * (samples.len() - 1) as f32;
+                    let index = (position as usize).min(samples.len() - 2);
+                    let f = samples[index]
+                        + (samples[index + 1] - samples[index]) * (position - index as f32);
                     let g = if wi.z > 0.0 { masking.ratio(wi) } else { 0.0 };
                     row.single += f * g;
                     row.loss += f * (1.0 - g);
@@ -316,7 +413,6 @@ impl ThinOptics {
             (params.thin_film_weight > 0.0 && params.thin_film_thickness > 0.0).then_some(Film {
                 ior: f64::from(params.thin_film_ior),
                 thickness: f64::from(params.thin_film_thickness),
-                weight: params.thin_film_weight,
             });
         if film.is_none() && !params.geometry_thin_walled {
             return None;
@@ -370,6 +466,23 @@ impl ThinOptics {
         })
     }
 
+    pub fn critical_cosines(&self, eta: f64, inside: bool) -> Vec<f64> {
+        let mut critical: Vec<_> = Interface::critical_cosine(eta).into_iter().collect();
+        if let Some(film) = self.film {
+            let incident = if inside { self.substrate_ior } else { 1.0 };
+            let substrate = if inside { 1.0 } else { self.substrate_ior };
+            critical.extend(
+                [film.ior, substrate]
+                    .into_iter()
+                    .filter_map(|ior| Interface::critical_cosine(ior / incident)),
+            );
+            if inside && self.coat_weight > 0.0 {
+                critical.extend(Interface::critical_cosine(self.ambient / incident));
+            }
+        }
+        critical
+    }
+
     pub fn dielectric_fresnel(&self, cos: f64, eta: f64, inside: bool) -> Rgb {
         let f = Interface::new(cos, eta).reflectance;
         let bare = Rgb::from_array([f; 3]);
@@ -394,7 +507,7 @@ impl ThinOptics {
         } else {
             uncovered
         };
-        unit(bare + (covered - bare) * film.weight)
+        unit(covered)
     }
 
     pub fn metal_fresnel(&self, cos: f32, f0: Rgb, tint: Rgb) -> Rgb {
@@ -425,7 +538,7 @@ impl ThinOptics {
                 1.0
             }
         }));
-        unit(bare + (airy * tint - bare) * film.weight)
+        unit(airy * tint)
     }
 
     pub fn coefficients(&self, cos: f64, eta: f64, inside: bool) -> (Rgb, Rgb) {
@@ -491,6 +604,30 @@ mod tests {
     }
 
     #[test]
+    fn airy_near_critical_matches_spectral_quadrature() {
+        let cosine = std::f64::consts::FRAC_PI_6.cos();
+        for ior in [0.5_f32.next_up(), 0.500_001, 0.500_1] {
+            let film = Film {
+                ior: f64::from(ior),
+                thickness: f64::from(0.01_f32),
+            };
+            let actual = film.airy(cosine, 1.0, [1.0; 3]);
+            let exact = spectral_reference(film, cosine, 1.0, [1.0; 3]);
+            let error = (actual - exact)
+                .to_array()
+                .map(f32::abs)
+                .into_iter()
+                .fold(0.0, f32::max);
+            println!(
+                "Near-critical Airy IOR {ior:.9}: RGB {:?}, reference {:?}, max error {error:.9}",
+                actual.to_array(),
+                exact.to_array()
+            );
+            assert!(error < 1e-6);
+        }
+    }
+
+    #[test]
     fn airy_matches_spectral_quadrature() {
         let mut maximum = 0.0_f32;
         let mut worst = (0.0, 0.0, 0.0, 0.0, [0.0; 3]);
@@ -498,11 +635,7 @@ mod tests {
         for exterior in [1.0, 1.6] {
             for ior in [1.15, 1.4, 2.2] {
                 for thickness in [0.0125, 0.12, 0.38, 0.9, 3.0] {
-                    let film = Film {
-                        ior,
-                        thickness,
-                        weight: 1.0,
-                    };
+                    let film = Film { ior, thickness };
                     for cosine in [0.005, 0.15, 0.43, 0.71, 0.9, 1.0] {
                         for substrate in [[1.0; 3], [1.52; 3], [2.1; 3], [30.0, 6.0, 1.2]] {
                             let exact = spectral_reference(film, cosine, exterior, substrate);
