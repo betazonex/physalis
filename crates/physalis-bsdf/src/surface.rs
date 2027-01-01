@@ -245,6 +245,7 @@ pub struct OpenPbrBsdf {
     bare_mix: Option<(Box<Self>, f32)>,
     diffuse_fraction: f32,
     layered: bool,
+    defer_sheet_fuzz: bool,
 }
 
 impl OpenPbrBsdf {
@@ -550,6 +551,9 @@ impl OpenPbrBsdf {
                 (table, scale)
             })
         };
+        let defer_sheet_fuzz = thin.as_ref().is_some_and(|optics| optics.thin_walled)
+            && params.coat_weight > 0.0
+            && params.coat_ior != 1.0;
         let (conductor_energy, dielectric_energy, opaque_exterior_energy) = if let Some(optics) =
             &mut thin
         {
@@ -642,7 +646,7 @@ impl OpenPbrBsdf {
                         ggx,
                         optics.critical_cosines(1.0, false),
                         None,
-                        fuzz,
+                        if defer_sheet_fuzz { None } else { fuzz },
                         options.multiscatter,
                         false,
                         table_lanes,
@@ -844,6 +848,7 @@ impl OpenPbrBsdf {
             bare_mix: None,
             diffuse_fraction,
             layered: false,
+            defer_sheet_fuzz,
         };
         if bsdf.multiscatter
             && let Some(mut through) = bsdf
@@ -939,7 +944,9 @@ impl OpenPbrBsdf {
                 {
                     return None;
                 }
-                let side_fuzz = if !side.0 || optics.thin_walled {
+                let side_fuzz = if defer_sheet_fuzz {
+                    None
+                } else if !side.0 || optics.thin_walled {
                     fuzz
                 } else {
                     None
@@ -1014,7 +1021,11 @@ impl OpenPbrBsdf {
                 .coat
                 .as_ref()
                 .is_some_and(|c| !c.smooth && c.eta != 1.0)
-            || self.coat_sheet_layer.is_some();
+            || self.coat_sheet_layer.is_some()
+            || (self.defer_sheet_fuzz
+                && (self.diffuse_weight > 0.0
+                    || optics.subsurface != Rgb::ZERO
+                    || optics.metal.is_some()));
         if !has_continuous_substrate {
             return None;
         }
@@ -1216,9 +1227,14 @@ impl OpenPbrBsdf {
         }
         if let Some(fuzz) = &self.fuzz {
             let attenuation = self.fuzz_attenuation(side, wo, wi);
-            // Diffuse, thin-walled subsurface, and rough metallic lobes apply
-            // fuzz attenuation and add their compensated return inside
-            // evaluate_base / evaluate_thin so coat attenuation applies cleanly.
+            // Coated thin sheets defer all fuzz screening and compensation
+            // until after coat attenuation and cavity return so the cavity
+            // sees an unfuzzed substrate and outer fuzz acts once.
+            if self.defer_sheet_fuzz {
+                lobes.diffuse = scale_color(lobes.diffuse, attenuation);
+                lobes.subsurface = scale_color(lobes.subsurface, attenuation);
+                lobes.metallic = scale_color(lobes.metallic, attenuation);
+            }
             lobes.specular = scale_color(lobes.specular, attenuation);
             lobes.transmission = scale_color(lobes.transmission, attenuation);
             lobes.coat = scale_color(lobes.coat, attenuation);
@@ -1722,7 +1738,11 @@ impl OpenPbrBsdf {
                 (Rgb::ONE - self.thin_albedo(optics, side, wo))
                     * (Rgb::ONE - self.thin_albedo(optics, incoming_side, wi))
             };
-            let fuzz_att = self.fuzz_attenuation(orig_side, wo, wi);
+            let fuzz_att = if self.defer_sheet_fuzz {
+                1.0
+            } else {
+                self.fuzz_attenuation(orig_side, wo, wi)
+            };
             let layer = self
                 .thin_diffuse_layer
                 .as_ref()
@@ -1803,9 +1823,15 @@ impl OpenPbrBsdf {
                         * single
                         + self.directional_return(Some(table), wo, wi))
                         * self.metal_weight;
-                    let mut metallic =
-                        scale_color(base_metal, self.fuzz_attenuation(orig_side, wo, wi));
-                    if self.has_exterior_layers(orig_side) && self.fuzz.is_some() {
+                    let mut metallic = if self.defer_sheet_fuzz {
+                        base_metal
+                    } else {
+                        scale_color(base_metal, self.fuzz_attenuation(orig_side, wo, wi))
+                    };
+                    if !self.defer_sheet_fuzz
+                        && self.has_exterior_layers(orig_side)
+                        && self.fuzz.is_some()
+                    {
                         metallic += self.thin_metal_fuzz_return(table, wo, wi) * self.metal_weight;
                     }
                     lobes.metallic = metallic;
@@ -4969,14 +4995,20 @@ impl ThinSheetFuzzLayer {
             .thin_diffuse_layer
             .as_ref()
             .and_then(|layers| layers[0].as_ref());
-        let diff_samples: Vec<(Vec3, Rgb, Rgb, Rgb)> = if has_diff_or_sub {
-            (0..64_u32)
+        let diff_count = if bsdf.defer_sheet_fuzz {
+            128_u32
+        } else {
+            64_u32
+        };
+        let diff_samples: Vec<(Vec3, Rgb, Rgb, Rgb, f32)> = if has_diff_or_sub {
+            (0..diff_count)
                 .map(|k| {
                     let wi = cosine_sample(SobolSampler::new([0, 0], k, 0x3b17).next_2d());
                     let s_op = Rgb::ONE - bsdf.thin_opaque_albedo(optics, wi);
                     let tc = coat.map_or(Rgb::ONE, |c| c.leg_transmission(wi));
                     let b = diff_layer.map_or(Rgb::ZERO, |l| l.blocked_direction(wi));
-                    (wi, s_op, tc, b)
+                    let s_i = survival_at(wi.z);
+                    (wi, s_op, tc, b, s_i)
                 })
                 .collect()
         } else {
@@ -5049,7 +5081,15 @@ impl ThinSheetFuzzLayer {
                             }
                         }
                         if let Some(lut) = &metal_lut {
-                            s_ot += multiply_color(lut.eval(cos_h) * g, att);
+                            let w = multiply_color(lut.eval(cos_h) * g, att);
+                            if bsdf.defer_sheet_fuzz {
+                                s_fz += w * s_o.min(s_i);
+                                if s_i < s_o {
+                                    s_dr += w * (s_o - s_i);
+                                }
+                            } else {
+                                s_ot += w;
+                            }
                         }
                     }
                     dr += s_dr * inv_disks;
@@ -5190,8 +5230,11 @@ impl ThinSheetFuzzLayer {
                 {
                     let m_scale = Rgb::ONE * bsdf.metal_weight;
                     let (d, fz) = apply_ms(table.at(wo).loss, m_scale, rows[i], true);
-                    // Unfuzzed metal multi-scatter albedo is (d + fz) / s_o when s_o > 0.
-                    if s_o > 0.0 {
+                    if bsdf.defer_sheet_fuzz {
+                        dr += d;
+                        fuzzed_all += fz;
+                    } else if s_o > 0.0 {
+                        // Unfuzzed metal multi-scatter albedo is (d + fz) / s_o when s_o > 0.
                         other_total += (d + fz) * s_o.recip();
                     }
                 }
@@ -5211,21 +5254,29 @@ impl ThinSheetFuzzLayer {
                     let f_wo = Interface::new(f64::from(wo.z), bsdf.ior[0]).reflectance;
                     let v_r = bsdf.delta_values(Side(false), wo, reflect(wo, Vec3::Z), f_wo, 1.0);
                     fuzzed_all += (v_r.specular + v_r.coat) * s_o;
-                    other_total += v_r.metallic;
+                    if bsdf.defer_sheet_fuzz {
+                        fuzzed_all += v_r.metallic * s_o;
+                    } else {
+                        other_total += v_r.metallic;
+                    }
                     if bsdf.transmits() && optics.transmission_continuous < 1.0 {
                         let v_t = bsdf.delta_values(Side(false), wo, -wo, f_wo, 1.0);
                         fuzzed_all += v_t.transmission * s_o;
                     }
                 }
 
-                // 7. Diffuse + subsurface budget for avail cap.
+                // 7. Diffuse + subsurface contribution (fuzz deficit when
+                // deferred on coated sheets, or unfuzzed budget otherwise).
                 if !diff_samples.is_empty() {
                     let s_op_wo = Rgb::ONE - bsdf.thin_opaque_albedo(optics, wo);
                     let b_wo = diff_layer.map_or(Rgb::ZERO, |l| l.blocked_direction(wo));
                     let avg_def = diff_layer.map_or(Rgb::ZERO, |l| l.average_deficit);
                     let inv_d = (diff_samples.len() as f32).recip();
+                    let mut sum_dr = Rgb::ZERO;
+                    let mut sum_dt = Rgb::ZERO;
+                    let mut sum_fz = Rgb::ZERO;
                     let mut sum_other = Rgb::ZERO;
-                    for &(wi, s_op_wi, tc_wi, b_wi) in &diff_samples {
+                    for &(wi, s_op_wi, tc_wi, b_wi, s_i) in &diff_samples {
                         let surv = multiply_color(s_op_wo, s_op_wi);
                         let layer_ret = if bsdf.multiscatter && avg_def != Rgb::ZERO {
                             let bo = b_wo.to_array();
@@ -5259,10 +5310,18 @@ impl ThinSheetFuzzLayer {
                                 bsdf.multiscatter,
                             ) * PI;
                             base += multiply_color(bsdf.diffuse_return_color, layer_ret);
-                            sum_other += multiply_color(
+                            let w_diff = multiply_color(
                                 multiply_color(scale_color(base, bsdf.diffuse_weight), surv),
                                 att_r,
                             );
+                            if bsdf.defer_sheet_fuzz {
+                                sum_fz += w_diff * s_o.min(s_i);
+                                if s_i < s_o {
+                                    sum_dr += w_diff * (s_o - s_i);
+                                }
+                            } else {
+                                sum_other += w_diff;
+                            }
                         }
                         if optics.subsurface != Rgb::ZERO {
                             let mut sub =
@@ -5277,12 +5336,23 @@ impl ThinSheetFuzzLayer {
                             } else {
                                 Rgb::ONE
                             };
-                            sum_other += multiply_color(
-                                sub_base,
-                                att_r * (1.0 - optics.forward) + att_t * optics.forward,
-                            );
+                            let w_r = multiply_color(sub_base * (1.0 - optics.forward), att_r);
+                            let w_t = multiply_color(sub_base * optics.forward, att_t);
+                            if bsdf.defer_sheet_fuzz {
+                                sum_fz += (w_r + w_t) * s_o.min(s_i);
+                                if s_i < s_o {
+                                    let diff = s_o - s_i;
+                                    sum_dr += w_r * diff;
+                                    sum_dt += w_t * diff;
+                                }
+                            } else {
+                                sum_other += w_r + w_t;
+                            }
                         }
                     }
+                    dr += sum_dr * inv_d;
+                    dt += sum_dt * inv_d;
+                    fuzzed_all += sum_fz * inv_d;
                     other_total += sum_other * inv_d;
                 }
 

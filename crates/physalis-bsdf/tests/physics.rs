@@ -4783,6 +4783,75 @@ fn coated_rough_thin_sheet_with_fuzz_preserves_cavity_energy() {
 }
 
 #[test]
+fn coated_thin_subsurface_with_fuzz_preserves_two_sided_energy_and_reciprocity() {
+    let angles = [30.0_f32.to_radians(), 150.0_f32.to_radians()];
+    let spp = 262_144_u32;
+    for thin_film_weight in [0.0_f32, 0.5, 1.0] {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: true,
+            base_color: [1.0; 3],
+            subsurface_color: [1.0; 3],
+            subsurface_weight: 1.0,
+            coat_weight: 1.0,
+            coat_ior: 1.5,
+            coat_roughness: 0.4,
+            coat_darkening: 0.0,
+            fuzz_weight: 1.0,
+            fuzz_roughness: 0.5,
+            thin_film_weight,
+            thin_film_ior: 1.35,
+            thin_film_thickness: 0.38,
+            ..OpenPbrParams::default()
+        });
+        let report = white_furnace(&bsdf, &angles, spp, 0).unwrap();
+        let a30 = report.samples[0].directional_albedo.to_array();
+        let se30 = report.samples[0].standard_error.to_array();
+        let a150 = report.samples[1].directional_albedo.to_array();
+        let se150 = report.samples[1].standard_error.to_array();
+        let mut max_recip = 0.0_f32;
+        let mut max_pdf_err = 0.0_f32;
+        for i in 0..2048_u32 {
+            let mut rng = SobolSampler::new([21, 22], i, 0);
+            let wo = sphere(rng.next_2d());
+            let wi = sphere(rng.next_2d());
+            let fwd = bsdf.eval(wo, wi).to_array();
+            let rev = bsdf.eval(wi, wo).to_array();
+            for c in 0..3 {
+                max_recip = max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+            }
+            if let Some(s) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                && !s.is_delta
+            {
+                let pdf = bsdf.pdf(wo, s.wi);
+                max_pdf_err = max_pdf_err.max((s.pdf - pdf).abs() / s.pdf.max(pdf).max(1.0));
+            }
+        }
+        println!(
+            "Coated thin subsurface with fuzz (film={thin_film_weight}, spp={spp}): 30deg={a30:?} (SE {se30:?}), 150deg={a150:?} (SE {se150:?}), excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+            report.max_excess
+        );
+        assert!(
+            report.conserves_energy(0.01),
+            "film={thin_film_weight}: {report:?}"
+        );
+        for ch in a30.into_iter().chain(a150) {
+            assert!(
+                (0.99..=1.01).contains(&ch),
+                "film={thin_film_weight} out of [0.99, 1.01]: 30deg={a30:?}, 150deg={a150:?}"
+            );
+        }
+        assert!(
+            max_recip < 1e-5,
+            "film={thin_film_weight} recip={max_recip}"
+        );
+        assert!(
+            max_pdf_err < 1e-5,
+            "film={thin_film_weight} pdf_err={max_pdf_err}"
+        );
+    }
+}
+
+#[test]
 fn thin_sheet_matched_film_preserves_polarization_continuity() {
     let theta = 80.0_f32.to_radians();
     let mut specs = Vec::new();
@@ -4892,7 +4961,7 @@ fn coated_thin_sheet_off_grid_critical_angle_conserves_energy() {
         ..OpenPbrParams::default()
     });
     let spp = if cfg!(debug_assertions) {
-        131_072
+        262_144
     } else {
         1_048_576
     };
@@ -4959,11 +5028,7 @@ fn rough_coat_macro_tir_thin_sheet_preserves_energy_and_reciprocity() {
         specular_roughness: 0.7,
         ..OpenPbrParams::default()
     });
-    let spp = if cfg!(debug_assertions) {
-        65_536
-    } else {
-        262_144
-    };
+    let spp = 262_144_u32;
     let angles = [
         0.0_f32,
         30.0_f32.to_radians(),
@@ -5014,11 +5079,7 @@ fn rough_coat_macro_tir_thin_sheet_preserves_energy_and_reciprocity() {
 
 #[test]
 fn coated_thin_sheet_smooth_to_rough_threshold_is_continuous() {
-    let spp = if cfg!(debug_assertions) {
-        65_536
-    } else {
-        262_144
-    };
+    let spp = 262_144_u32;
     let angles = [80.0_f32.to_radians(), 100.0_f32.to_radians()];
     let mut trans_80 = Vec::new();
     let mut trans_100 = Vec::new();

@@ -40,3 +40,9 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
+
+[profile.test.package.physalis-math]
+opt-level = 2
+
+[profile.test.package.physalis-bsdf]
+opt-level = 2
