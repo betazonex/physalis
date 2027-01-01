@@ -2572,7 +2572,10 @@ fn thin_sheet_impulses_and_subsurface_split() {
             .unwrap();
         assert!((reflection.weight.to_array()[0] - 2.0 / 26.0).abs() < 1e-7);
         assert!((transmission.weight.to_array()[0] - 24.0 / 26.0).abs() < 1e-7);
-        let sample = sheet.sample(wo, 0.5, [0.5; 2]).unwrap();
+        let reflected = sheet.sample(wo, 0.01, [0.5; 2]).unwrap();
+        assert!(reflected.is_delta);
+        assert_eq!(reflected.wi, wo);
+        let sample = sheet.sample(wo, 0.8, [0.5; 2]).unwrap();
         assert_eq!(sample.eta, 1.0);
         assert_eq!(sample.wi, -wo);
         assert!(sample.is_delta);
@@ -2717,6 +2720,128 @@ fn thin_film_critical_angle_furnace_regression() {
         report.max_excess
     );
     assert!(report.conserves_energy(0.01), "{report:?}");
+}
+
+#[test]
+fn thin_film_anisotropic_matched_delta_furnace() {
+    for thin_walled in [false, true] {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: thin_walled,
+            specular_ior: 1.0,
+            transmission_weight: 1.0,
+            thin_film_weight: 1.0,
+            thin_film_ior: 0.99,
+            thin_film_thickness: 0.01,
+            specular_roughness: 0.1,
+            specular_roughness_anisotropy: 1.0,
+            ..OpenPbrParams::default()
+        });
+        for phi in [1.52, FRAC_PI_2] {
+            let report = white_furnace_at_azimuth(&bsdf, &[1.429156], phi, 262_144, 0).unwrap();
+            println!(
+                "Matched film sheet={thin_walled}, phi={phi}: RGB {:?}, excess {}",
+                report.samples[0].directional_albedo.to_array(),
+                report.max_excess
+            );
+            assert!(report.conserves_energy(0.01), "{report:?}");
+        }
+    }
+}
+
+#[test]
+fn thin_film_coated_opaque_sheet_matches_absolute_indices() {
+    let bsdf = material(OpenPbrParams {
+        geometry_thin_walled: true,
+        base_weight: 0.0,
+        coat_weight: 1.0,
+        coat_roughness: 0.0,
+        coat_ior: 1.5,
+        specular_roughness: 0.0,
+        specular_ior: 1.5,
+        thin_film_weight: 1.0,
+        thin_film_ior: 1.5,
+        thin_film_thickness: 0.4,
+        ..OpenPbrParams::default()
+    });
+    for angle in [0.0, PI] {
+        let events = delta_events(&bsdf, angle);
+        println!("Matched opaque coated sheet at {angle}: {events:?}");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].lobe, LobeKind::Coat);
+        assert_eq!(events[0].weight, Rgb::from_array([0.04; 3]));
+    }
+}
+
+#[test]
+fn thin_subsurface_coat_darkening_excludes_inactive_base_color() {
+    for coverage in [0.0, 0.5, 1.0] {
+        let params = OpenPbrParams {
+            geometry_thin_walled: true,
+            coat_weight: 1.0,
+            coat_darkening: 1.0,
+            specular_ior: 1.6,
+            subsurface_weight: 1.0,
+            subsurface_color: [1.0; 3],
+            subsurface_scatter_anisotropy: -1.0,
+            base_color: [0.0, 0.5, 1.0],
+            thin_film_weight: coverage,
+            ..OpenPbrParams::default()
+        };
+        let tinted = material(params.clone());
+        let white = material(OpenPbrParams {
+            base_color: [1.0; 3],
+            ..params
+        });
+        if coverage == 0.0 {
+            let report = white_furnace(&tinted, &[0.0], 262_144, 0).unwrap();
+            let rgb = report.samples[0].directional_albedo.to_array();
+            println!("Coated subsurface normal furnace RGB {rgb:?}");
+            assert_eq!(rgb, [rgb[0]; 3]);
+            assert!(report.conserves_energy(0.01));
+        }
+        for normal in [Vec3::Z, -Vec3::Z] {
+            let lobe =
+                |bsdf: &OpenPbrBsdf| bsdf.eval_lobes(normal, normal).lobes.unwrap().subsurface;
+            let rgb = lobe(&tinted);
+            println!(
+                "Coated subsurface coverage={coverage}, normal={}: RGB {:?}",
+                normal.z,
+                rgb.to_array()
+            );
+            assert_eq!(rgb, lobe(&white));
+            if coverage == 0.0 {
+                assert_eq!(rgb, Rgb::from_array([rgb.to_array()[0]; 3]));
+            }
+        }
+    }
+}
+
+#[test]
+fn thin_film_fuzz_reciprocity_is_continuous_at_zero_coverage() {
+    let a = Vec3::new(0.98, 0.0, 0.199).normalize();
+    let b = Vec3::Z;
+    let values = [0.0, 1e-8, 0.5, 1.0].map(|thin_film_weight| {
+        let bsdf = material(OpenPbrParams {
+            thin_film_weight,
+            fuzz_weight: 1.0,
+            ..OpenPbrParams::default()
+        });
+        let ab = bsdf.eval(a, b);
+        let ba = bsdf.eval(b, a);
+        println!(
+            "Fuzz coverage={thin_film_weight}: RGB {:?} / {:?}",
+            ab.to_array(),
+            ba.to_array()
+        );
+        assert!((ab - ba).to_array().into_iter().all(|x| x.abs() < 1e-7));
+        ab
+    });
+    assert!(
+        (values[0] - values[1])
+            .to_array()
+            .into_iter()
+            .all(|x| x.abs() < 1e-7)
+    );
 }
 
 #[test]
@@ -2946,7 +3071,7 @@ fn thin_layer_compile_latency() {
     use std::time::Instant;
 
     let params = thin_physics_cases()[2].clone();
-    let configs: Vec<_> = (0..36)
+    let mut configs: Vec<_> = (0..36)
         .map(|i| {
             let mut p = params.clone();
             p.specular_roughness = [0.03, 0.3, 0.65][i % 3];
@@ -2957,6 +3082,18 @@ fn thin_layer_compile_latency() {
             p
         })
         .collect();
+    for weight in [1.0, 0.5] {
+        configs.push(OpenPbrParams {
+            specular_ior: 1.0,
+            transmission_weight: 1.0,
+            specular_roughness: 0.1,
+            specular_roughness_anisotropy: 1.0,
+            thin_film_ior: 0.99,
+            thin_film_thickness: 0.01,
+            thin_film_weight: weight,
+            ..params.clone()
+        });
+    }
     let build = |p: &OpenPbrParams| {
         let time = Instant::now();
         let bsdf = std::hint::black_box(OpenPbrBsdf::new(p).unwrap());
@@ -2964,7 +3101,7 @@ fn thin_layer_compile_latency() {
         drop(bsdf);
         elapsed
     };
-    let cold = build(&configs[17]);
+    let cold = build(configs.last().unwrap());
     configs.iter().for_each(|p| {
         build(p);
     });
@@ -2974,11 +3111,15 @@ fn thin_layer_compile_latency() {
         .map(|(i, p)| (build(p), i))
         .collect();
     durations.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let median = (durations[17].0 + durations[18].0) * 0.5;
-    let (maximum, worst) = durations[35];
+    let middle = durations.len() / 2;
+    let median = (durations[middle - 1].0 + durations[middle].0) * 0.5;
+    let &(maximum, worst) = durations.last().unwrap();
+    let extreme = [36, 37].map(|index| durations.iter().find(|row| row.1 == index).unwrap().0);
     println!(
-        "Thin film + coat + fuzz build: {} samples, cold {cold:.3} ms, median {median:.3} ms, max {maximum:.3} ms (configuration {worst})",
-        durations.len()
+        "Thin film + coat + fuzz build: {} samples, cold {cold:.3} ms, median {median:.3} ms, max {maximum:.3} ms (configuration {worst}), extreme azimuth full/partial {:.3}/{:.3} ms",
+        durations.len(),
+        extreme[0],
+        extreme[1]
     );
     assert!(maximum.max(cold) < 30.0);
 }

@@ -234,7 +234,7 @@ impl Directional {
 pub(crate) struct DirectionalTable {
     cosines: Vec<f32>,
     nodes: Vec<Directional>,
-    azimuths: usize,
+    azimuths: Vec<f32>,
     pub mean_loss: Rgb,
 }
 
@@ -276,7 +276,25 @@ impl DirectionalTable {
                 (lo as f32, (hi as f32 - lo as f32).recip(), samples)
             })
             .collect();
-        let azimuths = if ggx.is_anisotropic() { 9 } else { 1 };
+        let quadrant = std::f32::consts::FRAC_PI_2;
+        let aspect = ggx.narrow_alpha() / ggx.wide_alpha();
+        let azimuths: Vec<_> = if !ggx.is_anisotropic() {
+            vec![0.0]
+        } else if aspect >= 0.2 {
+            (0..=8).map(|i| quadrant * i as f32 / 8.0).collect()
+        } else {
+            // The projected width grows from the narrow alpha at the bitangent
+            // to the wide alpha away from it. Resolve that change on its own scale.
+            let span = (quadrant / aspect).asinh();
+            (0..=20)
+                .map(|i| match i {
+                    0 => 0.0,
+                    20 => quadrant,
+                    _ => quadrant - aspect * (span * (20 - i) as f32 / 20.0).sinh(),
+                })
+                .collect()
+        };
+        let columns = azimuths.len();
         let mut cosines: Vec<_> = (0..=ELEVATIONS)
             .map(|i| (i as f32 / ELEVATIONS as f32).powi(2).max(1e-7))
             .collect();
@@ -297,14 +315,20 @@ impl DirectionalTable {
         }
         cosines.sort_unstable_by(f32::total_cmp);
         cosines.dedup();
-        let mut nodes = Vec::with_capacity(cosines.len() * azimuths);
-        let axes: Vec<_> = (0..azimuths)
-            .map(|j| {
-                let phi = std::f32::consts::FRAC_PI_2 * j as f32 / (azimuths - 1).max(1) as f32;
-                phi.sin_cos()
-            })
-            .collect();
-        let disks = &visible_disks()[..SAMPLES];
+        let mut nodes = Vec::with_capacity(cosines.len() * columns);
+        let axes: Vec<_> = azimuths.iter().map(|phi| phi.sin_cos()).collect();
+        // Spend the integration budget on angular resolution as the lobe
+        // narrows. Use a nested Sobol prefix for each quadrature size.
+        let disk_count = if aspect < 0.02 {
+            SAMPLES / 4
+        } else if aspect < 0.2 {
+            SAMPLES / 2
+        } else if ggx.is_anisotropic() {
+            3 * SAMPLES / 4
+        } else {
+            SAMPLES
+        };
+        let disks = &visible_disks()[..disk_count];
         for &mu in &cosines {
             let radius = (1.0 - mu * mu).sqrt();
             for &(sin, cos) in &axes {
@@ -335,23 +359,22 @@ impl DirectionalTable {
                     row.single += f * g;
                     row.loss += f * (1.0 - g);
                 }
-                row.single /= SAMPLES as f32;
-                row.loss /= SAMPLES as f32;
+                row.single /= disk_count as f32;
+                row.loss /= disk_count as f32;
                 nodes.push(row);
             }
         }
         let mut mean_loss = Rgb::ZERO;
         for (i, pair) in cosines.windows(2).enumerate() {
             let interval = pair[1] * pair[1] - pair[0] * pair[0];
-            for j in 0..azimuths {
-                let azimuth_weight = if azimuths == 1 {
+            for j in 0..columns {
+                let azimuth_weight = if columns == 1 {
                     1.0
-                } else if j == 0 || j == azimuths - 1 {
-                    0.5 / (azimuths - 1) as f32
                 } else {
-                    1.0 / (azimuths - 1) as f32
+                    (azimuths[(j + 1).min(columns - 1)] - azimuths[j.saturating_sub(1)])
+                        / (2.0 * quadrant)
                 };
-                mean_loss += (nodes[i * azimuths + j].loss + nodes[(i + 1) * azimuths + j].loss)
+                mean_loss += (nodes[i * columns + j].loss + nodes[(i + 1) * columns + j].loss)
                     * (0.5 * interval * azimuth_weight);
             }
         }
@@ -372,15 +395,21 @@ impl DirectionalTable {
         let lower = upper - 1;
         let t = ((mu - self.cosines[lower]) / (self.cosines[upper] - self.cosines[lower]))
             .clamp(0.0, 1.0);
-        if self.azimuths == 1 {
+        let columns = self.azimuths.len();
+        if columns == 1 {
             return self.nodes[lower].lerp(self.nodes[upper], t);
         }
-        let phi = w.y.abs().atan2(w.x.abs()) / std::f32::consts::FRAC_PI_2;
-        let position = phi * (self.azimuths - 1) as f32;
-        let j = (position as usize).min(self.azimuths - 2);
+        let phi = w.y.abs().atan2(w.x.abs());
+        let j = self
+            .azimuths
+            .partition_point(|&x| x < phi)
+            .clamp(1, columns - 1)
+            - 1;
+        let fraction =
+            ((phi - self.azimuths[j]) / (self.azimuths[j + 1] - self.azimuths[j])).clamp(0.0, 1.0);
         let row = |i: usize| {
-            let offset = i * self.azimuths + j;
-            self.nodes[offset].lerp(self.nodes[offset + 1], position - j as f32)
+            let offset = i * columns + j;
+            self.nodes[offset].lerp(self.nodes[offset + 1], fraction)
         };
         row(lower).lerp(row(upper), t)
     }
@@ -408,7 +437,12 @@ pub(crate) struct ThinOptics {
 }
 
 impl ThinOptics {
-    pub fn new(params: &crate::OpenPbrParams, roughness: f32, ior: [f64; 2]) -> Option<Self> {
+    pub fn new(
+        params: &crate::OpenPbrParams,
+        roughness: f32,
+        eta: f64,
+        substrate_ior: f64,
+    ) -> Option<Self> {
         let film =
             (params.thin_film_weight > 0.0 && params.thin_film_thickness > 0.0).then_some(Film {
                 ior: f64::from(params.thin_film_ior),
@@ -417,7 +451,6 @@ impl ThinOptics {
         if film.is_none() && !params.geometry_thin_walled {
             return None;
         }
-        let [eta, substrate_ior] = ior;
         let anisotropy = params.specular_roughness_anisotropy;
         let reciprocal_eta = eta.min(eta.recip());
         let scale = (3.4 * (1.0 - reciprocal_eta) * (1.0 - 0.5 * reciprocal_eta).powi(2)) as f32;

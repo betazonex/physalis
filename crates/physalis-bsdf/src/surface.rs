@@ -268,7 +268,8 @@ impl OpenPbrBsdf {
         } else if params.coat_roughness > DELTA_ROUGHNESS && params.coat_ior != 1.0 && lanes >= 4 {
             // Narrow base critical cones dominate the table work. Otherwise
             // share the lanes, favoring the coat when the base is index matched.
-            let coat_lanes = if ior == [1.0; 2] {
+            let film_active = params.thin_film_weight > 0.0 && params.thin_film_thickness > 0.0;
+            let coat_lanes = if ior == [1.0; 2] && !film_active {
                 lanes - 1
             } else if ior[0].min(ior[1].recip()) < 0.25 {
                 1
@@ -312,7 +313,10 @@ impl OpenPbrBsdf {
                 ..params.clone()
             };
             let mut bare = Self::build_base(&bare_params, options, ior, lanes);
-            bare.coat = bsdf.coat.clone();
+            bare.coat = bsdf.coat.clone().map(|mut coat| {
+                coat.darkening = bare.coat_darkening(&bare_params, coat.eta);
+                coat
+            });
             bare.fuzz = bsdf.fuzz;
             bare.layered = bare.coat.is_some() || bare.fuzz.is_some() || bare.thin.is_some();
             bsdf.bare_mix = Some((Box::new(bare), params.thin_film_weight));
@@ -342,7 +346,7 @@ impl OpenPbrBsdf {
         let specular = Rgb::from_array(specular_color);
         let dielectric = 1.0 - base_metalness;
         let roughness = coated_roughness(params);
-        let mut thin = ThinOptics::new(params, roughness, ior);
+        let mut thin = ThinOptics::new(params, roughness, ior[0], absolute_substrate_ior(params));
         let subsurface_weight = if params.geometry_thin_walled {
             params.subsurface_weight
         } else {
@@ -676,10 +680,7 @@ impl OpenPbrBsdf {
             if self.has_exterior_layers(side) && wi.z > 0.0 {
                 let value =
                     |wo: Vec3, wi| f64::from(fuzz.energy(wo.z)) * fuzz.ltc(wo).pdf_over_cosine(wi);
-                let mut reflection = value(wo, wi);
-                if self.thin.is_some() {
-                    reflection = reflection.min(value(wi, wo));
-                }
+                let reflection = value(wo, wi).min(value(wi, wo));
                 lobes.fuzz = scale_color(fuzz.color, positive_float(reflection));
             }
         }
@@ -713,12 +714,34 @@ impl OpenPbrBsdf {
         let metalness = params.base_metalness;
         [Side(false), Side(true)].map(|side| {
             let side = Side(side.0 && !self.is_thin_walled());
-            let f = Interface::new(1.0, side.eta(self.ior[side.index()])).reflectance;
-            let dielectric = self.dielectric_tint(side) * f;
+            let eta = side.eta(self.ior[side.index()]);
+            let f = Interface::new(1.0, eta).reflectance;
             let metallic = conductor_fresnel(self.metal, self.specular, 1.0);
-            let substrate = self.metal * ((1.0 - f) * (1.0 - params.transmission_weight));
-            let albedo = (dielectric + substrate) * (1.0 - metalness) + metallic * metalness;
-            let dielectric_roughness = 1.0 + (roughness - 1.0) * f;
+            let (albedo, fresnel) = if let Some(optics) = &self.thin {
+                let fresnel = optics.dielectric_fresnel(1.0, eta, side.0);
+                let substrate = if optics.thin_walled {
+                    self.metal * (1.0 - params.subsurface_weight)
+                        + Rgb::from_array(params.subsurface_color)
+                            * (params.subsurface_weight * (1.0 - optics.forward))
+                } else {
+                    self.metal
+                } * (1.0 - params.transmission_weight);
+                let dielectric = multiply_color(fresnel, self.dielectric_tint(side))
+                    + multiply_color(Rgb::ONE - fresnel, substrate);
+                let metallic = optics.metal_fresnel(1.0, self.metal, self.specular);
+                (
+                    dielectric * (1.0 - metalness) + metallic * metalness,
+                    fresnel.luminance().clamp(0.0, 1.0),
+                )
+            } else {
+                let dielectric = self.dielectric_tint(side) * f;
+                let substrate = self.metal * ((1.0 - f) * (1.0 - params.transmission_weight));
+                (
+                    (dielectric + substrate) * (1.0 - metalness) + metallic * metalness,
+                    f,
+                )
+            };
+            let dielectric_roughness = 1.0 + (roughness - 1.0) * fresnel;
             let r = dielectric_roughness + (roughness - dielectric_roughness) * metalness;
             let k = (ks + (kr - ks) * f64::from(r)).clamp(0.0, 1.0 - 1e-6);
             Rgb::from_array(albedo.to_array().map(|channel| {
@@ -738,9 +761,6 @@ impl OpenPbrBsdf {
     }
 
     fn fuzz_attenuation(&self, side: Side, wo: Vec3, wi: Vec3) -> f32 {
-        if self.thin.is_none() {
-            return self.fuzz_survival(side, wo);
-        }
         let outgoing = self.fuzz_survival(side, wo);
         let incoming_side = if wi.z < 0.0 { Side(!side.0) } else { side };
         outgoing.min(self.fuzz_survival(incoming_side, wi_z(wi)))
@@ -1419,8 +1439,9 @@ impl OpenPbrBsdf {
     ///
     /// For a continuous event use value times |wi.z| divided by pdf. For a
     /// discrete event use value divided by its probability mass. The first
-    /// direction uniform selects reflection or transmission for ideal glass;
-    /// the lobe uniform selects the outer material group.
+    /// direction uniform selects reflection or transmission for ideal solid
+    /// glass. For smooth thin sheets, `u_lobe` selects between those events,
+    /// even when `u_dir` is held fixed.
     #[must_use]
     pub fn sample_with_mode(
         &self,
@@ -2096,32 +2117,41 @@ impl Side {
     }
 }
 
+fn modulated_ior(nominal: f64, specular_weight: f32) -> f64 {
+    // The signed square root of F0 preserves the order of the indices.
+    let root = ((nominal - 1.0) / (nominal + 1.0) * f64::from(specular_weight).sqrt())
+        .clamp(-1.0 + 1e-8, 1.0 - 1e-8);
+    let effective = (1.0 + root) / (1.0 - root);
+    if (effective - 1.0).abs() <= 1e-7 {
+        1.0
+    } else {
+        effective
+    }
+}
+
+fn absolute_substrate_ior(params: &OpenPbrParams) -> f64 {
+    modulated_ior(f64::from(params.specular_ior), params.specular_weight)
+}
+
 fn effective_base_ior(params: &OpenPbrParams) -> [f64; 2] {
     let nominal = f64::from(params.specular_ior);
-    let modulate = |nominal: f64| {
-        // The signed square root of F0 preserves the order of the indices.
-        let root = ((nominal - 1.0) / (nominal + 1.0) * f64::from(params.specular_weight).sqrt())
-            .clamp(-1.0 + 1e-8, 1.0 - 1e-8);
-        let effective = (1.0 + root) / (1.0 - root);
-        if (effective - 1.0).abs() <= 1e-7 {
-            1.0
-        } else {
-            effective
-        }
-    };
+    let absolute = absolute_substrate_ior(params);
     let outside = if params.coat_weight > 0.0 && params.transmission_weight == 0.0 {
         let ratio = nominal / f64::from(params.coat_ior);
         let covered = ratio.max(ratio.recip());
-        modulate(nominal + f64::from(params.coat_weight) * (covered - nominal))
+        modulated_ior(
+            nominal + f64::from(params.coat_weight) * (covered - nominal),
+            params.specular_weight,
+        )
     } else {
-        modulate(nominal)
+        absolute
     };
     [
         outside,
         if params.geometry_thin_walled {
             outside
         } else {
-            modulate(nominal)
+            absolute
         },
     ]
 }
