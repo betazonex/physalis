@@ -68,14 +68,24 @@ impl Coat {
     }
 
     pub(crate) fn leg_absorption(&self, w: Vec3) -> Rgb {
-        let cosine = Interface::new(f64::from(w.z.abs()), self.eta).transmitted_cosine;
-        if cosine <= 0.0 {
-            return Rgb::ZERO;
+        if self.color == Rgb::ONE {
+            return Rgb::ONE;
         }
-        let exponent = 0.5 / cosine;
+        let mu = w.z.abs();
+        let cosine = Interface::new(f64::from(mu), self.eta).transmitted_cosine;
+        // Outside the escape cone (coat TIR), the ray reflects internally
+        // rather than being absorbed; bound the internal path length by |w.z|.
+        let path_cos = if cosine > 0.0 {
+            cosine
+        } else {
+            f64::from(mu).max(1e-4)
+        };
+        let exponent = 0.5 / path_cos;
         Rgb::from_array(self.color.to_array().map(|channel| {
             if channel == 0.0 {
                 0.0
+            } else if channel == 1.0 {
+                1.0
             } else {
                 positive_float(f64::from(channel).powf(exponent)).max(f32::from_bits(1))
             }

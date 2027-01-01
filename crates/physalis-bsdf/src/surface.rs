@@ -273,38 +273,88 @@ impl OpenPbrBsdf {
             .min(8);
         let fuzz = (params.fuzz_weight > 0.0).then(|| Box::new(Fuzz::new(params)));
         let fuzz_ref = fuzz.as_deref();
-        let (mut bsdf, coat) = if params.coat_weight == 0.0 {
-            (
-                Self::build_base(params, options, ior, lanes, fuzz_ref),
-                None,
-            )
-        } else if params.coat_roughness > DELTA_ROUGHNESS && params.coat_ior != 1.0 && lanes >= 4 {
+        let film_partial = params.thin_film_weight > 0.0
+            && params.thin_film_weight < 1.0
+            && params.thin_film_thickness > 0.0;
+        let bare_params = film_partial.then(|| OpenPbrParams {
+            thin_film_weight: 0.0,
+            ..params.clone()
+        });
+        let rough_coat = params.coat_weight > 0.0
+            && params.coat_roughness > DELTA_ROUGHNESS
+            && params.coat_ior != 1.0;
+        let (mut bsdf, coat, prebuilt_bare) = if params.coat_weight == 0.0 {
+            if let Some(bare_p) = bare_params.as_ref().filter(|_| lanes >= 4) {
+                let bare_lanes = lanes / 2;
+                let base_lanes = lanes - bare_lanes;
+                std::thread::scope(|scope| {
+                    let bare_worker = std::thread::Builder::new()
+                        .spawn_scoped(scope, || {
+                            Self::build_base(bare_p, options, ior, bare_lanes, fuzz_ref)
+                        })
+                        .ok();
+                    let bsdf = Self::build_base(params, options, ior, base_lanes, fuzz_ref);
+                    let bare = bare_worker.map(|w| w.join().unwrap());
+                    (bsdf, None, bare)
+                })
+            } else {
+                (
+                    Self::build_base(params, options, ior, lanes, fuzz_ref),
+                    None,
+                    None,
+                )
+            }
+        } else if rough_coat && lanes >= 4 {
             // Narrow base critical cones dominate the table work. Otherwise
             // share the lanes, favoring the coat when the base is index matched.
             let film_active = params.thin_film_weight > 0.0 && params.thin_film_thickness > 0.0;
-            let coat_lanes = if ior == [1.0; 2] && !film_active {
-                lanes - 1
+            let (coat_lanes, bare_lanes) = if bare_params.is_some() {
+                let c = 1;
+                let b = (lanes - c).div_ceil(2).max(1);
+                (c, b)
+            } else if ior == [1.0; 2] && !film_active {
+                (lanes - 1, 0)
             } else if ior[0].min(ior[1].recip()) < 0.25 {
-                1
+                (1, 0)
             } else {
-                (lanes * 3).div_ceil(8)
+                ((lanes * 3).div_ceil(8), 0)
             };
+            let base_lanes = (lanes - coat_lanes - bare_lanes).max(1);
             std::thread::scope(|scope| {
-                match std::thread::Builder::new().spawn_scoped(scope, || build_coat(coat_lanes)) {
-                    Ok(worker) => (
-                        Self::build_base(params, options, ior, lanes - coat_lanes, fuzz_ref),
-                        Some(worker.join().unwrap()),
-                    ),
-                    Err(_) => (
-                        Self::build_base(params, options, ior, lanes, fuzz_ref),
-                        Some(build_coat(lanes)),
-                    ),
-                }
+                let coat_worker = std::thread::Builder::new()
+                    .spawn_scoped(scope, || build_coat(coat_lanes))
+                    .ok();
+                let bare_worker = bare_params.as_ref().and_then(|bare_p| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, || {
+                            Self::build_base(bare_p, options, ior, bare_lanes, fuzz_ref)
+                        })
+                        .ok()
+                });
+                let bsdf = Self::build_base(params, options, ior, base_lanes, fuzz_ref);
+                let coat = coat_worker.map_or_else(|| build_coat(lanes), |w| w.join().unwrap());
+                let bare = bare_worker.map(|w| w.join().unwrap());
+                (bsdf, Some(coat), bare)
+            })
+        } else if let Some(bare_p) = bare_params.as_ref().filter(|_| lanes >= 4) {
+            let bare_lanes = lanes / 2;
+            let base_lanes = lanes - bare_lanes;
+            std::thread::scope(|scope| {
+                let bare_worker = std::thread::Builder::new()
+                    .spawn_scoped(scope, || {
+                        Self::build_base(bare_p, options, ior, bare_lanes, fuzz_ref)
+                    })
+                    .ok();
+                let bsdf = Self::build_base(params, options, ior, base_lanes, fuzz_ref);
+                let coat = build_coat(lanes);
+                let bare = bare_worker.map(|w| w.join().unwrap());
+                (bsdf, Some(coat), bare)
             })
         } else {
             (
                 Self::build_base(params, options, ior, lanes, fuzz_ref),
                 Some(build_coat(lanes)),
+                None,
             )
         };
         bsdf.coat = coat.map(|mut coat| {
@@ -313,8 +363,10 @@ impl OpenPbrBsdf {
         });
         bsdf.fuzz = fuzz;
         bsdf.layered = bsdf.coat.is_some() || bsdf.fuzz.is_some() || bsdf.thin.is_some();
-        bsdf.thin_sheet_fuzz = bsdf.build_thin_sheet_fuzz_layer(lanes);
+        // Build the unfuzzed coat-sheet cavity first, then measure reciprocal
+        // fuzz compensation over the combined coated sheet.
         bsdf.coat_sheet_layer = bsdf.build_coat_sheet_layer(lanes);
+        bsdf.thin_sheet_fuzz = bsdf.build_thin_sheet_fuzz_layer(lanes);
         if bsdf
             .thin
             .as_ref()
@@ -323,20 +375,21 @@ impl OpenPbrBsdf {
         {
             // Weight describes coverage. Mix complete paths, including the
             // diffuse and transmitted multiple scattering of the bare region.
-            let bare_params = OpenPbrParams {
+            let bare_params = bare_params.unwrap_or_else(|| OpenPbrParams {
                 thin_film_weight: 0.0,
                 ..params.clone()
-            };
-            let mut bare =
-                Self::build_base(&bare_params, options, ior, lanes, bsdf.fuzz.as_deref());
+            });
+            let mut bare = prebuilt_bare.unwrap_or_else(|| {
+                Self::build_base(&bare_params, options, ior, lanes, bsdf.fuzz.as_deref())
+            });
             bare.coat = bsdf.coat.clone().map(|mut coat| {
                 coat.darkening = bare.coat_darkening(&bare_params, coat.eta);
                 coat
             });
             bare.fuzz = bsdf.fuzz.clone();
             bare.layered = bare.coat.is_some() || bare.fuzz.is_some() || bare.thin.is_some();
-            bare.thin_sheet_fuzz = bare.build_thin_sheet_fuzz_layer(lanes);
             bare.coat_sheet_layer = bare.build_coat_sheet_layer(lanes);
+            bare.thin_sheet_fuzz = bare.build_thin_sheet_fuzz_layer(lanes);
             bsdf.bare_mix = Some((Box::new(bare), params.thin_film_weight));
         }
         Ok(bsdf)
@@ -480,7 +533,7 @@ impl OpenPbrBsdf {
         let (conductor_energy, dielectric_energy, opaque_exterior_energy) = if let Some(optics) =
             &mut thin
         {
-            let build = |index| {
+            let build = |index, table_lanes| {
                 if optics.thin_walled {
                     if index == 1 {
                         return (optics.transmission_weight > 0.0
@@ -495,6 +548,8 @@ impl OpenPbrBsdf {
                                 None,
                                 None,
                                 false,
+                                false,
+                                table_lanes,
                                 |cos| optics.opaque_fresnel(cos, false),
                             )
                         });
@@ -510,6 +565,8 @@ impl OpenPbrBsdf {
                                 None,
                                 None,
                                 false,
+                                false,
+                                table_lanes,
                                 |cos| optics.opaque_fresnel(cos, false),
                             )
                         })
@@ -521,6 +578,8 @@ impl OpenPbrBsdf {
                                 None,
                                 None,
                                 false,
+                                false,
+                                table_lanes,
                                 |cos| optics.sheet_coefficients(cos, ior[0]).0,
                             )
                         })
@@ -537,12 +596,14 @@ impl OpenPbrBsdf {
                             coupled.then_some(eta),
                             None,
                             false,
+                            false,
+                            table_lanes,
                             |cos| optics.coefficients(cos, eta, side.0).0,
                         )
                     },
                 )
             };
-            let build_metal = || {
+            let build_metal = |table_lanes| {
                 (!smooth && metal_weight > 0.0).then(|| {
                     DirectionalTable::new(
                         ggx,
@@ -550,11 +611,13 @@ impl OpenPbrBsdf {
                         None,
                         fuzz,
                         options.multiscatter,
+                        false,
+                        table_lanes,
                         |cos| optics.metal_fresnel(cos as f32, metal, specular),
                     )
                 })
             };
-            let build_transmission = || {
+            let build_transmission = |table_lanes| {
                 (optics.thin_walled
                     && transmission != Rgb::ZERO
                     && optics.transmission_continuous > 0.0)
@@ -565,32 +628,48 @@ impl OpenPbrBsdf {
                             None,
                             None,
                             false,
+                            optics.transmission_continuous < 1.0,
+                            table_lanes,
                             |cos| optics.sheet_coefficients(cos, ior[0]).1,
                         )
                     })
             };
             let need_other = !optics.thin_walled
                 || (optics.transmission_weight > 0.0 && optics.transmission_weight < 1.0);
+            let has_metal = !smooth && metal_weight > 0.0;
+            let has_through = optics.thin_walled
+                && transmission != Rgb::ZERO
+                && optics.transmission_continuous > 0.0;
+            let (front_lanes, other_lanes, metal_lanes, through_lanes) = if !optics.thin_walled {
+                let back = if need_other { (lanes / 2).max(1) } else { 0 };
+                let rem = lanes.saturating_sub(back).max(1);
+                let m = if has_metal { (rem / 2).max(1) } else { 0 };
+                let f = rem.saturating_sub(m).max(1);
+                (f, back.max(1), m.max(1), 1)
+            } else {
+                let active =
+                    1 + usize::from(need_other) + usize::from(has_metal) + usize::from(has_through);
+                let share = (lanes / active).max(1);
+                (share, share, share, share)
+            };
             let (front, other_table, metal, through) = std::thread::scope(|scope| {
-                let other = (lanes > 1 && need_other).then(|| scope.spawn(|| build(1)));
+                let other =
+                    (lanes > 1 && need_other).then(|| scope.spawn(|| build(1, other_lanes)));
                 let metal =
-                    (lanes > 2 && !smooth && metal_weight > 0.0).then(|| scope.spawn(build_metal));
-                let through = (lanes > 1
-                    && optics.thin_walled
-                    && transmission != Rgb::ZERO
-                    && optics.transmission_continuous > 0.0)
-                    .then(|| scope.spawn(build_transmission));
-                let front = build(0);
+                    (lanes > 2 && has_metal).then(|| scope.spawn(|| build_metal(metal_lanes)));
+                let through = (lanes > 1 && has_through)
+                    .then(|| scope.spawn(|| build_transmission(through_lanes)));
+                let front = build(0, front_lanes);
                 let other_table = if need_other {
-                    other.map_or_else(|| build(1), |w| w.join().unwrap())
+                    other.map_or_else(|| build(1, 1), |w| w.join().unwrap())
                 } else {
                     None
                 };
                 (
                     front,
                     other_table,
-                    metal.map_or_else(build_metal, |w| w.join().unwrap()),
-                    through.map_or_else(build_transmission, |w| w.join().unwrap()),
+                    metal.map_or_else(|| build_metal(1), |w| w.join().unwrap()),
+                    through.map_or_else(|| build_transmission(1), |w| w.join().unwrap()),
                 )
             });
             if optics.thin_walled {
@@ -603,40 +682,64 @@ impl OpenPbrBsdf {
             optics.sheet_transmission = through;
             (None, None, None)
         } else if !smooth && reflection_weight.into_iter().any(|w| w > 0.0) {
-            let (conductor, dielectric) = if ior != [1.0; 2] {
-                let (c, d) = DielectricEnergy::new(ggx, [ior[0], ior[1].recip()], conductor, lanes);
-                (c, Some(d))
+            let need_opaque_ext =
+                blend_opaque_exterior && opaque_ior != 1.0 && reflection_weight[0] > 0.0;
+            let (conductor, dielectric, op_table) = if ior != [1.0; 2] {
+                if need_opaque_ext && ggx.is_anisotropic() && lanes >= 3 {
+                    std::thread::scope(|scope| {
+                        let op_worker = std::thread::Builder::new()
+                            .spawn_scoped(scope, || AlbedoTable::base(ggx, Some(opaque_ior), 1))
+                            .ok();
+                        let (c, d) = DielectricEnergy::new(
+                            ggx,
+                            [ior[0], ior[1].recip()],
+                            conductor,
+                            lanes - 1,
+                        );
+                        let op = op_worker.map_or_else(
+                            || AlbedoTable::base(ggx, Some(opaque_ior), lanes),
+                            |w| w.join().unwrap(),
+                        );
+                        (c, Some(d), Some(op))
+                    })
+                } else {
+                    let (c, d) =
+                        DielectricEnergy::new(ggx, [ior[0], ior[1].recip()], conductor, lanes);
+                    let op =
+                        need_opaque_ext.then(|| AlbedoTable::base(ggx, Some(opaque_ior), lanes));
+                    (c, Some(d), op)
+                }
             } else {
-                (conductor(lanes), None)
+                (
+                    conductor(lanes),
+                    None,
+                    need_opaque_ext.then(|| AlbedoTable::base(ggx, Some(opaque_ior), lanes)),
+                )
             };
-            let opaque_ext = (blend_opaque_exterior
-                && opaque_ior != 1.0
-                && reflection_weight[0] > 0.0)
-                .then(|| {
-                    let op_table = AlbedoTable::base(ggx, Some(opaque_ior), lanes);
-                    let inside_loss = dielectric
-                        .as_ref()
-                        .map_or(0.0, |energy| energy.sides[1].average_loss);
-                    let budgets = [
-                        op_table.average_loss,
-                        (opaque_ior * opaque_ior) as f32 * inside_loss,
-                    ];
-                    let escape = (0..128)
-                        .map(|i| {
-                            let mu = (i as f32 + 0.5) / 128.0;
-                            2.0 * mu * (1.0 - Interface::new(f64::from(mu), opaque_ior).reflectance)
-                                / 128.0
-                        })
-                        .sum::<f32>()
-                        .min(1.0);
-                    let exchange = budgets[0].min(budgets[1]) * escape;
-                    let cross = if budgets[0] > 0.0 {
-                        exchange / budgets[0]
-                    } else {
-                        0.0
-                    };
-                    (op_table, cross)
-                });
+            let opaque_ext = op_table.map(|op_table| {
+                let inside_loss = dielectric
+                    .as_ref()
+                    .map_or(0.0, |energy| energy.sides[1].average_loss);
+                let budgets = [
+                    op_table.average_loss,
+                    (opaque_ior * opaque_ior) as f32 * inside_loss,
+                ];
+                let escape = (0..128)
+                    .map(|i| {
+                        let mu = (i as f32 + 0.5) / 128.0;
+                        2.0 * mu * (1.0 - Interface::new(f64::from(mu), opaque_ior).reflectance)
+                            / 128.0
+                    })
+                    .sum::<f32>()
+                    .min(1.0);
+                let exchange = budgets[0].min(budgets[1]) * escape;
+                let cross = if budgets[0] > 0.0 {
+                    exchange / budgets[0]
+                } else {
+                    0.0
+                };
+                (op_table, cross)
+            });
             (conductor, dielectric, opaque_ext)
         } else {
             (conductor(lanes), None, None)
@@ -840,46 +943,49 @@ impl OpenPbrBsdf {
         }
     }
 
-    fn is_smooth_coated_sheet(&self) -> bool {
+    fn has_smooth_coated_sheet_deltas(&self) -> bool {
         self.coat.as_ref().is_some_and(|coat| coat.smooth)
             && self.thin.as_ref().is_some_and(|optics| {
                 optics.thin_walled
                     && optics.reflection_continuous == 0.0
                     && optics.transmission_continuous == 0.0
-                    && optics.subsurface == Rgb::ZERO
             })
-            && self.diffuse_weight == 0.0
     }
 
     fn build_thin_sheet_fuzz_layer(&mut self, lanes: usize) -> Option<Box<ThinSheetFuzzLayer>> {
         if !self.multiscatter {
             return None;
         }
-        let optics = self.thin.as_deref().filter(|o| {
-            o.thin_walled && (o.reflection_continuous > 0.0 || o.transmission_continuous > 0.0)
-        })?;
-        let has_dielectric = (self.reflection_weight[0] > 0.0
+        let optics = self.thin.as_deref().filter(|o| o.thin_walled)?;
+        let has_continuous_substrate = (self.reflection_weight[0] > 0.0
             && self.dielectric_tint(Side(false)) != Rgb::ZERO
             && optics.reflection_continuous > 0.0)
-            || (self.transmits() && optics.transmission_continuous > 0.0);
-        if !has_dielectric {
+            || (self.transmits() && optics.transmission_continuous > 0.0)
+            || self
+                .coat
+                .as_ref()
+                .is_some_and(|c| !c.smooth && c.eta != 1.0)
+            || self.coat_sheet_layer.is_some();
+        if !has_continuous_substrate {
             return None;
         }
         let fuzz = self.fuzz.as_ref().filter(|f| f.weight > 0.0).cloned()?;
-        let anisotropic = self.base_is_anisotropic();
-        let saved_coat = self.coat.take();
+        let anisotropic = self.is_anisotropic();
+        // Keep coat and coat_sheet_layer active while removing fuzz so we
+        // integrate the exact fuzz deficit over the complete coated sheet.
         let saved_fuzz = self.fuzz.take();
         let layer = ThinSheetFuzzLayer::build(self, &fuzz, anisotropic, lanes);
-        self.coat = saved_coat;
         self.fuzz = saved_fuzz;
         layer.map(Box::new)
     }
 
     fn build_coat_sheet_layer(&mut self, lanes: usize) -> Option<Box<CoatSheetLayer>> {
-        if !self.multiscatter || self.is_smooth_coated_sheet() {
+        if !self.multiscatter {
             return None;
         }
-        if !self.is_thin_walled() {
+        let optics = self.thin.as_deref().filter(|o| o.thin_walled)?;
+        let smooth_deltas = self.has_smooth_coated_sheet_deltas();
+        if smooth_deltas && self.diffuse_weight == 0.0 && optics.subsurface == Rgb::ZERO {
             return None;
         }
         let coat = self
@@ -888,9 +994,13 @@ impl OpenPbrBsdf {
             .filter(|coat| coat.weight > 0.0 && coat.eta != 1.0)
             .cloned()?;
         let anisotropic = self.base_is_anisotropic() || coat.ggx.is_anisotropic();
+        // Build the cavity on the unfuzzed, uncoated sheet so outer fuzz
+        // screening is never miscounted as internal cavity absorption.
         let saved_coat = self.coat.take();
-        let layer = CoatSheetLayer::build(self, &coat, anisotropic, lanes);
+        let saved_fuzz = self.fuzz.take();
+        let layer = CoatSheetLayer::build(self, &coat, anisotropic, smooth_deltas, lanes);
         self.coat = saved_coat;
+        self.fuzz = saved_fuzz;
         layer.map(Box::new)
     }
 
@@ -944,7 +1054,11 @@ impl OpenPbrBsdf {
                     .coat_sheet_layer
                     .as_ref()
                     .zip(self.coat.as_deref())
-                    .is_some_and(|(layer, coat)| layer.probability(coat, wo) > 0.0));
+                    .is_some_and(|(layer, coat)| layer.probability(coat, wo) > 0.0)
+                || self
+                    .thin_sheet_fuzz
+                    .as_ref()
+                    .is_some_and(|layer| layer.probability(wo) > 0.0));
         exterior
             || diffuse > 0.0
             || self.thin.as_ref().is_some_and(|optics| {
@@ -1034,21 +1148,7 @@ impl OpenPbrBsdf {
                 lobes.coat = Rgb::from_array([coat.eval(wo, wi); 3]);
             }
         }
-        if let Some(fuzz) = &self.fuzz {
-            let attenuation = self.fuzz_attenuation(side, wo, wi);
-            // Diffuse, thin-walled subsurface, rough metallic, and thin-walled
-            // dielectric lobes apply fuzz attenuation and add their compensated
-            // return inside evaluate_base / evaluate_thin so coat attenuation
-            // applies cleanly.
-            if !self.is_thin_walled() {
-                lobes.specular = scale_color(lobes.specular, attenuation);
-                lobes.transmission = scale_color(lobes.transmission, attenuation);
-            }
-            lobes.coat = scale_color(lobes.coat, attenuation);
-            if self.has_exterior_layers(side) && wi.z > 0.0 {
-                lobes.fuzz = scale_color(fuzz.color, positive_float(fuzz.eval_white(wo, wi)));
-            }
-        }
+        let mut coat_sheet_subsurface = Rgb::ZERO;
         if let (Some(coat), Some(layer)) = (&self.coat, &self.coat_sheet_layer) {
             let returned = layer.return_value(coat, wo, wi);
             if wi.z > 0.0 {
@@ -1056,8 +1156,39 @@ impl OpenPbrBsdf {
             } else if self.transmits() {
                 lobes.transmission += returned;
             } else {
-                lobes.subsurface += returned;
+                coat_sheet_subsurface = returned;
             }
+        }
+        if let Some(fuzz) = &self.fuzz {
+            let attenuation = self.fuzz_attenuation(side, wo, wi);
+            // Diffuse, thin-walled subsurface, and rough metallic lobes apply
+            // fuzz attenuation and add their compensated return inside
+            // evaluate_base / evaluate_thin so coat attenuation applies cleanly.
+            lobes.specular = scale_color(lobes.specular, attenuation);
+            lobes.transmission = scale_color(lobes.transmission, attenuation);
+            lobes.coat = scale_color(lobes.coat, attenuation);
+            if coat_sheet_subsurface != Rgb::ZERO {
+                lobes.subsurface += scale_color(coat_sheet_subsurface, attenuation);
+            }
+            if let Some(layer) = &self.thin_sheet_fuzz {
+                let returned = layer.return_value(wo, wi, wi.z > 0.0);
+                if wi.z > 0.0 {
+                    if self.coat.is_some() && lobes.specular == Rgb::ZERO {
+                        lobes.coat += returned;
+                    } else {
+                        lobes.specular += returned;
+                    }
+                } else if self.transmits() {
+                    lobes.transmission += returned;
+                } else {
+                    lobes.subsurface += returned;
+                }
+            }
+            if self.has_exterior_layers(side) && wi.z > 0.0 {
+                lobes.fuzz = scale_color(fuzz.color, positive_float(fuzz.eval_white(wo, wi)));
+            }
+        } else if coat_sheet_subsurface != Rgb::ZERO {
+            lobes.subsurface += coat_sheet_subsurface;
         }
         lobes
     }
@@ -1604,17 +1735,12 @@ impl OpenPbrBsdf {
                     } else {
                         self.directional_return(optics.dielectric[side.index()].as_ref(), wo, wi)
                     };
-                    let spec_base = (r * single
+                    lobes.specular = (r * single
                         + multiple
                             * (Rgb::ONE - optics.cross_scatter[side.index()])
                             * self.dielectric_tint(side)
                             * self.reflection_weight[side.index()])
                         * optics.reflection_continuous;
-                    lobes.specular = if optics.thin_walled && self.fuzz.is_some() {
-                        scale_color(spec_base, self.fuzz_attenuation(orig_side, wo, wi))
-                    } else {
-                        spec_base
-                    };
                 }
                 if let Some(table) = &optics.metal {
                     let base_metal = (optics.metal_fresnel(cos as f32, self.metal, self.specular)
@@ -1629,11 +1755,6 @@ impl OpenPbrBsdf {
                     lobes.metallic = metallic;
                 }
             }
-            if optics.thin_walled
-                && let Some(layer) = &self.thin_sheet_fuzz
-            {
-                lobes.specular += layer.return_value(wo, wi, true);
-            }
         } else if self.transmits() && optics.transmission_continuous > 0.0 {
             if optics.thin_walled {
                 let ggx = optics.transmission_ggx;
@@ -1646,16 +1767,7 @@ impl OpenPbrBsdf {
                 });
                 let multiple = self.directional_return(optics.sheet_transmission.as_ref(), wo, wi)
                     * (optics.dielectric_weight * optics.transmission_weight);
-                let base_trans = single + multiple;
-                let mut trans = if self.fuzz.is_some() {
-                    scale_color(base_trans, self.fuzz_attenuation(orig_side, wo, wi))
-                } else {
-                    base_trans
-                };
-                if let Some(layer) = &self.thin_sheet_fuzz {
-                    trans += layer.return_value(wo, wi, false);
-                }
-                lobes.transmission = trans;
+                lobes.transmission = single + multiple;
             } else {
                 let single = Refraction::new(wo, wi, side.indices(self.ior[side.index()])).map_or(
                     Rgb::ZERO,
@@ -1731,18 +1843,11 @@ impl OpenPbrBsdf {
         } else {
             0.0
         };
-        let fuzz_trans_energy = if optics.thin_walled {
-            self.thin_sheet_fuzz
-                .as_ref()
-                .map_or(0.0, |layer| precise_luminance(layer.at(wo, false)))
-        } else {
-            0.0
-        };
         let weights = [
             precise_luminance(r) * (1.0 - reflection),
             td_weight,
             precise_luminance(r).max(0.02) * reflection,
-            precise_luminance(t).max(0.02) * transmission + residual_energy + fuzz_trans_energy,
+            precise_luminance(t).max(0.02) * transmission + residual_energy,
         ];
         // A zero-valued impulse can still own the dielectric group (for instance
         // an anti-reflective film at one angle with no transmission lobe).
@@ -1817,16 +1922,6 @@ impl OpenPbrBsdf {
         } else {
             0.0
         }
-    }
-
-    fn thin_sheet_fuzz_prob(&self, wo: Vec3, reflected: bool) -> f32 {
-        if !self.multiscatter {
-            return 0.0;
-        }
-        let Some(layer) = &self.thin_sheet_fuzz else {
-            return 0.0;
-        };
-        layer.probability(wo, reflected)
     }
 
     fn thin_sheet_transmission_loss(&self, optics: &ThinOptics, wo: Vec3) -> f32 {
@@ -2089,14 +2184,9 @@ impl OpenPbrBsdf {
             let [_, _, r, t] = self.thin_events(optics, orig_side, wo);
             pdf + dielectric
                 * if reflected {
-                    let p_fuzz = if optics.thin_walled {
-                        self.thin_sheet_fuzz_prob(wo, true)
-                    } else {
-                        0.0
-                    };
                     let (p, sheet_frac) = self.thin_reflection_loss(optics, side, wo);
                     let single = glossy(self.ggx);
-                    let base_density = if p > 0.0 {
+                    r * if p > 0.0 {
                         let loss_pdf = if optics.thin_walled
                             && optics.transmission_weight > 0.0
                             && optics.transmission_weight < 1.0
@@ -2121,23 +2211,16 @@ impl OpenPbrBsdf {
                         p * loss_pdf + (1.0 - p) * single
                     } else {
                         single
-                    };
-                    r * (p_fuzz * (wi.z / PI) + (1.0 - p_fuzz) * base_density)
+                    }
                 } else {
-                    let p_fuzz = if optics.thin_walled {
-                        self.thin_sheet_fuzz_prob(wo, false)
-                    } else {
-                        0.0
-                    };
                     let p_t = self.thin_sheet_transmission_loss(optics, wo);
                     let single = glossy(optics.transmission_ggx);
-                    let base_density = if p_t > 0.0 {
+                    t * if p_t > 0.0 {
                         p_t * optics.sheet_transmission.as_ref().unwrap().loss_pdf(wi)
                             + (1.0 - p_t) * single
                     } else {
                         single
-                    };
-                    t * (p_fuzz * (wi.z.abs() / PI) + (1.0 - p_fuzz) * base_density)
+                    }
                 }
         }
     }
@@ -2244,60 +2327,42 @@ impl OpenPbrBsdf {
                 } else if td > 0.0 && (component < rd + td || rc + tc == 0.0) {
                     (None, LobeKind::DielectricTransmission)
                 } else if rc > 0.0 && (component < rd + td + rc || tc == 0.0) {
-                    let p_fuzz = if optics.thin_walled {
-                        self.thin_sheet_fuzz_prob(wo, true)
-                    } else {
-                        0.0
-                    };
+                    let (p, sheet_frac) = self.thin_reflection_loss(optics, side, wo);
                     let u_rc = remap(component - (rd + td), rc);
-                    let wi = if u_rc < p_fuzz {
-                        cosine_sample([u, v])
-                    } else {
-                        let u_base = remap(u_rc - p_fuzz, 1.0 - p_fuzz);
-                        let (p, sheet_frac) = self.thin_reflection_loss(optics, side, wo);
-                        if u_base < p {
-                            if optics.thin_walled
-                                && optics.transmission_weight > 0.0
-                                && optics.transmission_weight < 1.0
-                                && u_base >= p * sheet_frac
-                            {
-                                optics.opaque_dielectric.as_ref()?.sample_loss([u, v])
-                            } else {
-                                optics.dielectric[side.index()]
-                                    .as_ref()?
-                                    .sample_loss([u, v])
-                            }
+                    let wi = if u_rc < p {
+                        if optics.thin_walled
+                            && optics.transmission_weight > 0.0
+                            && optics.transmission_weight < 1.0
+                            && u_rc >= p * sheet_frac
+                        {
+                            optics.opaque_dielectric.as_ref()?.sample_loss([u, v])
                         } else {
-                            let h = self.ggx.sample_visible(wo, [u, v]);
-                            wi_z(reflect(wo, h))
+                            optics.dielectric[side.index()]
+                                .as_ref()?
+                                .sample_loss([u, v])
                         }
+                    } else {
+                        let h = self.ggx.sample_visible(wo, [u, v]);
+                        wi_z(reflect(wo, h))
                     };
                     (Some(wi), LobeKind::SpecularReflection)
                 } else if tc > 0.0 {
-                    let p_fuzz = if optics.thin_walled {
-                        self.thin_sheet_fuzz_prob(wo, false)
-                    } else {
-                        0.0
-                    };
+                    let p_t = self.thin_sheet_transmission_loss(optics, wo);
                     let u_tc = remap(component - (rd + td + rc), tc);
-                    let wi = if u_tc < p_fuzz {
-                        flip_z(cosine_sample([u, v]))
+                    let wi = if u_tc < p_t {
+                        flip_z(optics.sheet_transmission.as_ref()?.sample_loss([u, v]))
                     } else {
-                        let u_base = remap(u_tc - p_fuzz, 1.0 - p_fuzz);
-                        let p_t = self.thin_sheet_transmission_loss(optics, wo);
-                        if u_base < p_t {
-                            flip_z(optics.sheet_transmission.as_ref()?.sample_loss([u, v]))
-                        } else {
-                            let h = optics.transmission_ggx.sample_visible(wo, [u, v]);
-                            flip_z(wi_z(reflect(wo, h)))
-                        }
+                        let h = optics.transmission_ggx.sample_visible(wo, [u, v]);
+                        flip_z(wi_z(reflect(wo, h)))
                     };
                     (Some(wi), LobeKind::DielectricTransmission)
                 } else {
                     return None;
                 }
             }
-            Group::Coat(_) | Group::Fuzz(_) | Group::CoatSheet(_) => unreachable!(),
+            Group::Coat(_) | Group::Fuzz(_) | Group::CoatSheet(_) | Group::SheetFuzz(_) => {
+                unreachable!()
+            }
         };
         Some(event)
     }
@@ -2458,7 +2523,15 @@ impl OpenPbrBsdf {
         side: Side,
         wo: Vec3,
         wi: Vec3,
-        [diffuse, metal, dielectric, coat, fuzz, coat_sheet]: [f32; 6],
+        [
+            diffuse,
+            metal,
+            dielectric,
+            coat,
+            fuzz,
+            coat_sheet,
+            sheet_fuzz,
+        ]: [f32; 7],
     ) -> f32 {
         let base = [diffuse, metal, dielectric];
         let mut pdf = if let Some(optics) = &self.thin {
@@ -2474,6 +2547,9 @@ impl OpenPbrBsdf {
         }
         if coat_sheet > 0.0 {
             pdf += coat_sheet * self.coat_sheet_layer.as_ref().unwrap().pdf(wi);
+        }
+        if sheet_fuzz > 0.0 {
+            pdf += sheet_fuzz * self.thin_sheet_fuzz.as_ref().unwrap().pdf(wi);
         }
         pdf
     }
@@ -2658,6 +2734,22 @@ impl OpenPbrBsdf {
                 let wi = layer.sample(u, u_dir);
                 let lobe = if wi.z > 0.0 {
                     LobeKind::Coat
+                } else if self.transmits() {
+                    LobeKind::DielectricTransmission
+                } else {
+                    LobeKind::Subsurface
+                };
+                (wi, lobe)
+            }
+            Group::SheetFuzz(u) => {
+                let layer = self.thin_sheet_fuzz.as_ref()?;
+                let wi = layer.sample(u, u_dir);
+                let lobe = if wi.z > 0.0 {
+                    if self.coat.is_some() {
+                        LobeKind::Coat
+                    } else {
+                        LobeKind::SpecularReflection
+                    }
                 } else if self.transmits() {
                     LobeKind::DielectricTransmission
                 } else {
@@ -2853,7 +2945,9 @@ impl OpenPbrBsdf {
                 return Some((None, lobe));
             }
             Group::Dielectric(u) => self.sample_dielectric(side, wo, u, u_dir)?,
-            Group::Coat(_) | Group::Fuzz(_) | Group::CoatSheet(_) => unreachable!(),
+            Group::Coat(_) | Group::Fuzz(_) | Group::CoatSheet(_) | Group::SheetFuzz(_) => {
+                unreachable!()
+            }
         };
         Some((Some(wi), lobe))
     }
@@ -2870,7 +2964,7 @@ impl OpenPbrBsdf {
         }
     }
 
-    fn sampling_probabilities(&self, side: Side, wo: Vec3) -> [f32; 6] {
+    fn sampling_probabilities(&self, side: Side, wo: Vec3) -> [f32; 7] {
         let [mut diffuse, metal, mut dielectric] = self.mixture[side.index()];
         let thin_weighted = if let Some(optics) = &self.thin
             && diffuse > 0.0
@@ -2919,47 +3013,71 @@ impl OpenPbrBsdf {
         } else {
             0.0
         };
-        if coat == 0.0 && fuzz == 0.0 && coat_sheet == 0.0 && !thin_weighted {
-            return [diffuse, metal, dielectric, 0.0, 0.0, 0.0];
+        let sheet_fuzz = if exterior {
+            self.thin_sheet_fuzz
+                .as_ref()
+                .map_or(0.0, |layer| layer.probability(wo))
+        } else {
+            0.0
+        };
+        if coat == 0.0 && fuzz == 0.0 && coat_sheet == 0.0 && sheet_fuzz == 0.0 && !thin_weighted {
+            return [diffuse, metal, dielectric, 0.0, 0.0, 0.0, 0.0];
         }
         // Reserve bins across the whole mixture. Nested remapping could make
         // a one-bin substrate branch unreachable after reserving layer bins.
-        let non_layer = (1.0 - f64::from(fuzz)) * (1.0 - f64::from(coat));
-        let base = non_layer * (1.0 - f64::from(coat_sheet));
+        let under_fuzz = 1.0 - f64::from(fuzz);
+        let non_sheet_fuzz = under_fuzz * (1.0 - f64::from(sheet_fuzz));
+        let non_coat = non_sheet_fuzz * (1.0 - f64::from(coat));
+        let base = non_coat * (1.0 - f64::from(coat_sheet));
         let weights = [
             f64::from(diffuse) * base,
             f64::from(metal) * base,
             f64::from(dielectric) * base,
-            f64::from(coat) * (1.0 - f64::from(fuzz)),
+            f64::from(coat) * non_sheet_fuzz,
             f64::from(fuzz),
-            f64::from(coat_sheet) * non_layer,
+            f64::from(coat_sheet) * non_coat,
+            f64::from(sheet_fuzz) * under_fuzz,
         ];
         group_probabilities(weights, weights.map(|weight| weight > 0.0))
     }
 
     fn select(
-        [diffuse, metal, dielectric, coat, fuzz, coat_sheet]: [f32; 6],
+        [
+            diffuse,
+            metal,
+            dielectric,
+            coat,
+            fuzz,
+            coat_sheet,
+            sheet_fuzz,
+        ]: [f32; 7],
         u: f32,
     ) -> Option<Group> {
-        if coat == 0.0 && fuzz == 0.0 && coat_sheet == 0.0 {
+        if coat == 0.0 && fuzz == 0.0 && coat_sheet == 0.0 && sheet_fuzz == 0.0 {
             return Self::select_base([diffuse, metal, dielectric], u);
         }
         let metal_end = diffuse + metal;
         let base_end = metal_end + dielectric;
         let coat_end = base_end + coat;
         let fuzz_end = coat_end + fuzz;
+        let coat_sheet_end = fuzz_end + coat_sheet;
         if u < diffuse {
             Some(Group::Diffuse)
-        } else if metal > 0.0 && (u < metal_end || dielectric + coat + fuzz + coat_sheet == 0.0) {
+        } else if metal > 0.0
+            && (u < metal_end || dielectric + coat + fuzz + coat_sheet + sheet_fuzz == 0.0)
+        {
             Some(Group::Metal(remap(u - diffuse, metal)))
-        } else if dielectric > 0.0 && (u < base_end || coat + fuzz + coat_sheet == 0.0) {
+        } else if dielectric > 0.0 && (u < base_end || coat + fuzz + coat_sheet + sheet_fuzz == 0.0)
+        {
             Some(Group::Dielectric(remap(u - metal_end, dielectric)))
-        } else if coat > 0.0 && (u < coat_end || fuzz + coat_sheet == 0.0) {
+        } else if coat > 0.0 && (u < coat_end || fuzz + coat_sheet + sheet_fuzz == 0.0) {
             Some(Group::Coat(remap(u - base_end, coat)))
-        } else if fuzz > 0.0 && (u < fuzz_end || coat_sheet == 0.0) {
+        } else if fuzz > 0.0 && (u < fuzz_end || coat_sheet + sheet_fuzz == 0.0) {
             Some(Group::Fuzz(remap(u - coat_end, fuzz)))
-        } else if coat_sheet > 0.0 {
+        } else if coat_sheet > 0.0 && (u < coat_sheet_end || sheet_fuzz == 0.0) {
             Some(Group::CoatSheet(remap(u - fuzz_end, coat_sheet)))
+        } else if sheet_fuzz > 0.0 {
+            Some(Group::SheetFuzz(remap(u - coat_sheet_end, sheet_fuzz)))
         } else {
             None
         }
@@ -3096,7 +3214,7 @@ impl OpenPbrBsdf {
 
     fn delta_values(&self, side: Side, wo: Vec3, wi: Vec3, f: f32, scale: f32) -> LobeValues {
         let mut values = LobeValues::default();
-        if self.is_smooth_coated_sheet()
+        if self.has_smooth_coated_sheet_deltas()
             && let (Some(optics), Some(coat)) = (&self.thin, &self.coat)
         {
             let (r_spec, t_sheet) = self.thin_coefficients(optics, side, f64::from(wo.z));
@@ -3331,7 +3449,7 @@ impl OpenPbrBsdf {
         wo: Vec3,
         lobe: LobeKind,
         mode: TransportMode,
-        [_, metal, dielectric, coat, _, _]: [f32; 6],
+        [_, metal, dielectric, coat, _, _, _]: [f32; 7],
     ) -> Option<(BsdfSample, LobeValues)> {
         let coat = if self.coat.as_ref().is_some_and(|coat| coat.smooth) {
             coat
@@ -3390,6 +3508,7 @@ enum Group {
     Coat(f32),
     Fuzz(f32),
     CoatSheet(f32),
+    SheetFuzz(f32),
 }
 
 #[derive(Clone, Copy)]
@@ -4486,6 +4605,7 @@ struct ThinSheetFuzzLayer {
     deficit_t: Box<[Rgb]>,
     mean_r: Rgb,
     mean_t: Rgb,
+    sample_trans_prob: f32,
 }
 
 impl ThinSheetFuzzLayer {
@@ -4513,6 +4633,8 @@ impl ThinSheetFuzzLayer {
             let idx = (x as usize).min(255);
             survival_lut[idx] + (survival_lut[idx + 1] - survival_lut[idx]) * (x - idx as f32)
         };
+        let coat_subsurface =
+            !bsdf.transmits() && bsdf.coat.is_some() && bsdf.coat_sheet_layer.is_some();
 
         let eval_row = |i: usize, mu: f32| -> Vec<(Rgb, Rgb)> {
             let radius = (1.0 - mu * mu).sqrt();
@@ -4522,8 +4644,8 @@ impl ThinSheetFuzzLayer {
                 let wo = Vec3::new(radius * cos, radius * sin, mu);
                 let mut dr = Rgb::ZERO;
                 let mut dt = Rgb::ZERO;
-                let mut spec_fuzzed = Rgb::ZERO;
-                let mut trans_fuzzed = Rgb::ZERO;
+                let mut fuzzed_all = Rgb::ZERO;
+                let mut other_total = Rgb::ZERO;
                 for k in 0..sample_count {
                     let mut rng = SobolSampler::new([i as u32, j as u32], k, 0x5c91);
                     let u_lobe = rng.next_1d();
@@ -4536,30 +4658,45 @@ impl ThinSheetFuzzLayer {
                     if sample.pdf <= 0.0 {
                         continue;
                     }
-                    if values.specular == Rgb::ZERO && values.transmission == Rgb::ZERO {
-                        continue;
-                    }
                     let factor = if sample.is_delta {
                         1.0 / sample.pdf
                     } else {
                         sample.wi.z.abs() / sample.pdf
                     };
+                    let cs_sub = if coat_subsurface && !sample.is_delta && sample.wi.z < 0.0 {
+                        bsdf.coat_sheet_layer.as_ref().unwrap().return_value(
+                            bsdf.coat.as_deref().unwrap(),
+                            wo,
+                            sample.wi,
+                        )
+                    } else {
+                        Rgb::ZERO
+                    };
+                    let refl = values.specular + values.coat;
+                    let trans = values.transmission + cs_sub;
+                    let other = (values.diffuse + values.subsurface + values.metallic - cs_sub)
+                        .clamped_non_negative();
+                    other_total += other * factor;
+                    if refl == Rgb::ZERO && trans == Rgb::ZERO {
+                        continue;
+                    }
                     let s_i = survival_at(sample.wi.z.abs());
                     let m = s_o.min(s_i);
-                    spec_fuzzed += values.specular * (m * factor);
-                    trans_fuzzed += values.transmission * (m * factor);
+                    fuzzed_all += (refl + trans) * (m * factor);
                     if !sample.is_delta && s_i < s_o {
                         let diff = (s_o - s_i) * factor;
                         if sample.wi.z > 0.0 {
-                            dr += values.specular * diff;
+                            dr += refl * diff;
                         } else {
-                            dt += values.transmission * diff;
+                            dt += trans * diff;
                         }
                     }
                 }
                 let mut dr = (dr * inv_n).clamped_non_negative();
                 let mut dt = (dt * inv_n).clamped_non_negative();
-                let avail = (Rgb::ONE * s_o - spec_fuzzed * inv_n - trans_fuzzed * inv_n)
+                let avail = (Rgb::ONE * s_o
+                    - fuzzed_all * inv_n
+                    - minimum(other_total * inv_n, Rgb::ONE) * s_o)
                     .clamped_non_negative();
                 let dr_a = dr.to_array();
                 let dt_a = dt.to_array();
@@ -4642,6 +4779,13 @@ impl ThinSheetFuzzLayer {
         if mean_r == Rgb::ZERO && mean_t == Rgb::ZERO {
             return None;
         }
+        let max_r = mean_r.to_array().into_iter().fold(0.0_f32, f32::max);
+        let max_t = mean_t.to_array().into_iter().fold(0.0_f32, f32::max);
+        let sample_trans_prob = match (max_r > 0.0, max_t > 0.0) {
+            (true, true) => (max_t / (max_r + max_t)).clamp(0.02, 0.98),
+            (false, true) => 1.0,
+            _ => 0.0,
+        };
         Some(Self {
             cosines,
             azimuths,
@@ -4649,6 +4793,7 @@ impl ThinSheetFuzzLayer {
             deficit_t: deficit_t.into_boxed_slice(),
             mean_r,
             mean_t,
+            sample_trans_prob,
         })
     }
 
@@ -4687,20 +4832,46 @@ impl ThinSheetFuzzLayer {
         a + (b - a) * t
     }
 
-    fn probability(&self, wo: Vec3, reflected: bool) -> f32 {
-        let mean = if reflected { self.mean_r } else { self.mean_t };
-        if mean == Rgb::ZERO {
-            return 0.0;
-        }
-        let max_d = self
-            .at(wo, reflected)
-            .to_array()
-            .into_iter()
-            .fold(0.0_f32, f32::max);
+    fn probability(&self, wo: Vec3) -> f32 {
+        let dr = if self.mean_r != Rgb::ZERO {
+            self.at(wo, true)
+                .to_array()
+                .into_iter()
+                .fold(0.0_f32, f32::max)
+        } else {
+            0.0
+        };
+        let dt = if self.mean_t != Rgb::ZERO {
+            self.at(wo, false)
+                .to_array()
+                .into_iter()
+                .fold(0.0_f32, f32::max)
+        } else {
+            0.0
+        };
+        let max_d = dr.max(dt);
         if max_d > 0.0 {
             max_d.clamp(0.02, 0.5)
         } else {
             0.0
+        }
+    }
+
+    fn pdf(&self, wi: Vec3) -> f32 {
+        let hemi = if wi.z > 0.0 {
+            1.0 - self.sample_trans_prob
+        } else {
+            self.sample_trans_prob
+        };
+        hemi * wi.z.abs() / PI
+    }
+
+    fn sample(&self, u: f32, u_dir: [f32; 2]) -> Vec3 {
+        let wi = cosine_sample(u_dir);
+        if self.sample_trans_prob > 0.0 && u < self.sample_trans_prob {
+            flip_z(wi)
+        } else {
+            wi
         }
     }
 
@@ -4731,7 +4902,13 @@ struct CoatSheetLayer {
 }
 
 impl CoatSheetLayer {
-    fn build(bsdf: &OpenPbrBsdf, coat: &Coat, anisotropic: bool, lanes: usize) -> Option<Self> {
+    fn build(
+        bsdf: &OpenPbrBsdf,
+        coat: &Coat,
+        anisotropic: bool,
+        smooth_deltas: bool,
+        lanes: usize,
+    ) -> Option<Self> {
         let quadrant = std::f32::consts::FRAC_PI_2;
         let elev_count = if anisotropic { 20 } else { 32 };
         let mut cosines: Vec<f32> = (0..=elev_count)
@@ -4762,9 +4939,21 @@ impl CoatSheetLayer {
         let sample_count = 512_u32;
         let inv_n = (sample_count as f32).recip();
 
-        let eval_row = |i: usize, mu: f32| -> Vec<(Rgb, Rgb, Rgb)> {
+        let eval_row = |i: usize, mu: f32| -> Vec<(Rgb, Rgb, Rgb, Rgb)> {
             let radius = (1.0 - mu * mu).sqrt();
             let mut row = Vec::with_capacity(columns);
+            let (smooth_rs, smooth_ts) = if smooth_deltas && let Some(optics) = bsdf.thin.as_deref()
+            {
+                let (r_spec, t_sheet) = bsdf.thin_coefficients(optics, Side(false), f64::from(mu));
+                let r_metal = if bsdf.metal_weight > 0.0 {
+                    optics.metal_fresnel(mu, bsdf.metal, bsdf.specular) * bsdf.metal_weight
+                } else {
+                    Rgb::ZERO
+                };
+                (unit(r_spec + r_metal), unit(t_sheet))
+            } else {
+                (Rgb::ZERO, Rgb::ZERO)
+            };
             for (j, &(sin, cos)) in axes.iter().enumerate() {
                 let wo = Vec3::new(radius * cos, radius * sin, mu);
                 let mut trapped = Rgb::ZERO;
@@ -4781,6 +4970,9 @@ impl CoatSheetLayer {
                         continue;
                     };
                     if sample.pdf <= 0.0 {
+                        continue;
+                    }
+                    if smooth_deltas && sample.is_delta {
                         continue;
                     }
                     let sub = values.diffuse
@@ -4816,13 +5008,44 @@ impl CoatSheetLayer {
                 }
                 let escaped_avg = (escaped * inv_n).clamped_non_negative();
                 let trapped_avg = (trapped * inv_n).clamped_non_negative();
-                let q = minimum(trapped_avg, (Rgb::ONE - escaped_avg).clamped_non_negative());
-                row.push((q, unit(ar * inv_n), unit(at * inv_n)));
+                let ar_avg = unit(ar * inv_n);
+                let at_avg = unit(at * inv_n);
+                let (q, rho_node) = if smooth_deltas {
+                    // All-delta cavity paths are summed analytically in delta_values.
+                    // Restore only the continuous and delta-to-continuous remainder.
+                    let f_coat = Interface::new(f64::from(mu), coat.eta).reflectance;
+                    let a_leg_wo = coat.leg_absorption(wo);
+                    let a_two_wo = multiply_color(a_leg_wo, a_leg_wo).to_array();
+                    let s_d = unit(smooth_rs + smooth_ts).to_array();
+                    let esc = escaped_avg.to_array();
+                    let trp = trapped_avg.to_array();
+                    let q_arr = std::array::from_fn(|c| {
+                        let sd = f64::from(s_d[c]);
+                        let a2 = f64::from(a_two_wo[c]);
+                        let c_wo = f64::from(f_coat) * a2;
+                        let denom = (1.0 - c_wo * sd).max(1e-6);
+                        let cont_arr = f64::from(esc[c]) + f64::from(trp[c]);
+                        let q_raw = f64::from(trp[c]) + c_wo * sd * cont_arr / denom;
+                        let delta_budget = f64::from(1.0 - f_coat) * a2 * sd / denom;
+                        let q_cap = (1.0 - f64::from(esc[c]) - delta_budget).max(0.0);
+                        q_raw.min(q_cap).max(0.0) as f32
+                    });
+                    (
+                        Rgb::from_array(q_arr),
+                        unit(ar_avg + at_avg + smooth_rs + smooth_ts),
+                    )
+                } else {
+                    (
+                        minimum(trapped_avg, (Rgb::ONE - escaped_avg).clamped_non_negative()),
+                        unit(ar_avg + at_avg),
+                    )
+                };
+                row.push((q, ar_avg, at_avg, rho_node));
             }
             row
         };
 
-        let rows: Vec<Vec<(Rgb, Rgb, Rgb)>> = if anisotropic && lanes > 1 {
+        let rows: Vec<Vec<(Rgb, Rgb, Rgb, Rgb)>> = if anisotropic && lanes > 1 {
             let chunk = cosines.len().div_ceil(lanes);
             std::thread::scope(|scope| {
                 let handles: Vec<_> = cosines
@@ -4855,16 +5078,19 @@ impl CoatSheetLayer {
         let mut trapped_grid = Vec::with_capacity(cosines.len() * columns);
         let mut ar_grid = Vec::with_capacity(cosines.len() * columns);
         let mut at_grid = Vec::with_capacity(cosines.len() * columns);
+        let mut rho_grid = Vec::with_capacity(cosines.len() * columns);
         for row in rows {
-            for (q, ar, at) in row {
+            for (q, ar, at, rho) in row {
                 trapped_grid.push(q);
                 ar_grid.push(ar);
                 at_grid.push(at);
+                rho_grid.push(rho);
             }
         }
 
         let mut a_r_avg = Rgb::ZERO;
         let mut a_t_avg = Rgb::ZERO;
+        let mut rho_avg = Rgb::ZERO;
         for (i, pair) in cosines.windows(2).enumerate() {
             let [a, b] = [pair[0], pair[1]];
             for j in 0..columns {
@@ -4881,6 +5107,7 @@ impl CoatSheetLayer {
                 let w_hi = a + 2.0 * b;
                 a_r_avg += (ar_grid[lo] * w_lo + ar_grid[hi] * w_hi) * scale;
                 a_t_avg += (at_grid[lo] * w_lo + at_grid[hi] * w_hi) * scale;
+                rho_avg += (rho_grid[lo] * w_lo + rho_grid[hi] * w_hi) * scale;
             }
         }
 
@@ -4952,7 +5179,7 @@ impl CoatSheetLayer {
         if mean_delta == Rgb::ZERO {
             return None;
         }
-        let rho_sheet = unit(a_r_avg + a_t_avg);
+        let rho_sheet = unit(rho_avg);
         let rc = r_coat_avg.clamp(0.0, 1.0 - 1e-6);
         let scale = Rgb::from_array(std::array::from_fn(|c| {
             let rho = f64::from(rho_sheet.to_array()[c]);
