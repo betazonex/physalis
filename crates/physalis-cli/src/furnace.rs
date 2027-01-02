@@ -1,4 +1,4 @@
-use std::{fs::File, io::BufReader, path::PathBuf};
+use std::path::PathBuf;
 
 use clap::Args;
 use physalis_bsdf::{
@@ -20,9 +20,18 @@ pub(crate) struct Furnace {
     /// Built-in material preset.
     #[arg(long, value_parser = preset_parser(), required_unless_present_any = ["material", "sweep"], conflicts_with_all = ["material", "sweep"])]
     preset: Option<Preset>,
-    /// Native JSON file containing one OpenPBR material.
+    /// Material file (.mtlx, standalone OpenPBR JSON, or .physalis.json).
     #[arg(long, conflicts_with = "sweep")]
     material: Option<PathBuf>,
+    /// Named material or shader to select when loading a multi-material .mtlx file.
+    #[arg(long, requires = "material", conflicts_with_all = ["preset", "sweep"])]
+    mtlx_material: Option<String>,
+    /// Material index to select when loading a .physalis.json scene file.
+    #[arg(long, default_value_t = 0, requires = "material", conflicts_with_all = ["preset", "sweep"])]
+    material_index: usize,
+    /// Physical length of one scene unit in meters when converting MaterialX distance units.
+    #[arg(long, default_value_t = 1.0, value_parser = crate::mtlx::positive_finite)]
+    meters_per_scene_unit: f64,
     /// Evaluate base, coat, fuzz, thin-film, and thin-walled material cases.
     #[arg(long)]
     sweep: bool,
@@ -46,7 +55,12 @@ impl Furnace {
             self.run_sweep()?
         } else {
             let material = if let Some(path) = &self.material {
-                serde_json::from_reader(BufReader::new(File::open(path)?))?
+                crate::mtlx::load_material_file(
+                    path,
+                    self.mtlx_material.as_deref(),
+                    self.material_index,
+                    self.meters_per_scene_unit,
+                )?
             } else {
                 self.preset
                     .ok_or("a furnace preset or material file is required")?

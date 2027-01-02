@@ -17,7 +17,7 @@ always point to an earlier row, so the graph is acyclic.
 | `physalis-mtlx` | `physalis-bsdf` |
 | `physalis-scene` | `physalis-math`, `physalis-bsdf`, `physalis-mtlx` |
 | `physalis-render` | `physalis-math`, `physalis-bsdf`, `physalis-scene` |
-| `physalis-cli` | `physalis-bsdf`, `physalis-math`, `physalis-scene`, `physalis-render` |
+| `physalis-cli` | `physalis-bsdf`, `physalis-math`, `physalis-mtlx`, `physalis-scene`, `physalis-render` |
 | `physalis-gui` | `physalis-render`, `physalis-bsdf`, `physalis-scene`, `physalis-math` |
 
 `physalis-math` shares `glam` vectors, transforms, samplers, and ray types.
@@ -186,11 +186,17 @@ current render settings. Sample scenes ship in `scenes/`
 The renderer's EXR and PNG writers export linear HDR pixels and
 exposure-adjusted Reinhard sRGB pixels, respectively.
 
-`.mtlx` is the interchange format for a planned subset of OpenPBR Surface
-materials. `physalis-mtlx` translates between that subset and `OpenPbrParams`,
-keeping native JSON in `physalis-scene` and the material model in
-`physalis-bsdf`. In `v0.1`, parse and export APIs return
-`MtlxError::Unsupported` ahead of M3.
+`.mtlx` is the interchange format for the MaterialX 1.39 uniform OpenPBR Surface
+1.1.1 subset. `physalis-mtlx` provides a pure-Rust `roxmltree`-backed reader and
+canonical deterministic XML writer that translate between `<surfacematerial>` /
+`<open_pbr_surface>` documents and `OpenPbrParams`, handling distance/luminance
+unit conversions, color space conversions (`lin_rec709`, `acescg` / `lin_ap1`,
+`srgb_texture`, and `none` for data inputs), structured line/column diagnostics,
+and strict security limits (16 MiB size cap, DTD/XXE and XInclude rejection).
+`physalis-cli` exposes `mtlx validate`, `mtlx inspect`, and `mtlx convert`, and
+supports direct `.mtlx` material loading in `render`, `inspect-pixel`, and
+`furnace`. Native JSON remains in `physalis-scene` and the material model in
+`physalis-bsdf`.
 
 ## Denoiser boundary
 

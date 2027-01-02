@@ -1,6 +1,7 @@
 //! Command-line entry point for Physalis.
 
 mod furnace;
+mod mtlx;
 
 use std::{
     error::Error,
@@ -63,6 +64,8 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Validate, inspect, and convert MaterialX 1.39 OpenPBR material files.
+    Mtlx(mtlx::Mtlx),
     /// Compare the linear RGB pixels of two OpenEXR files.
     Diff {
         first: PathBuf,
@@ -81,12 +84,24 @@ enum Command {
 
 #[derive(Args)]
 struct SceneSource {
-    /// Native .physalis.json scene file.
+    /// Native .physalis.json scene file or standalone .mtlx material file.
     #[arg(required_unless_present = "builtin", conflicts_with = "builtin")]
     scene: Option<PathBuf>,
     /// Built-in scene.
     #[arg(long, value_parser = preset_parser())]
     builtin: Option<Preset>,
+    /// Override a scene material from a .mtlx, standalone JSON, or .physalis.json material file.
+    #[arg(long)]
+    material: Option<PathBuf>,
+    /// Target scene material slot index to override with --material.
+    #[arg(long, default_value_t = 0)]
+    material_index: usize,
+    /// Named material or shader to select when loading a multi-material .mtlx file.
+    #[arg(long)]
+    mtlx_material: Option<String>,
+    /// Physical length of one scene unit in meters when converting MaterialX distance units.
+    #[arg(long, default_value_t = 1.0, value_parser = mtlx::positive_finite)]
+    meters_per_scene_unit: f64,
 }
 
 fn preset_parser() -> impl TypedValueParser<Value = Preset> {
@@ -107,17 +122,50 @@ fn preset_parser() -> impl TypedValueParser<Value = Preset> {
 
 impl SceneSource {
     fn compile(self, config: &RenderConfig) -> CliResult<CompiledScene> {
-        let scene = if let Some(preset) = self.builtin {
-            presets::scene(preset, config.width as f32 / config.height as f32)?
+        let aspect = config.width as f32 / config.height as f32;
+        let mut scene = if let Some(preset) = self.builtin {
+            presets::scene(preset, aspect)?
         } else {
             let path = self
                 .scene
                 .ok_or("a scene file or built-in scene is required")?;
-            let source = fs::read_to_string(&path)
-                .map_err(|error| format!("cannot read scene {}: {error}", path.display()))?;
-            Scene::from_json(&source)
-                .map_err(|error| format!("invalid scene {}: {error}", path.display()))?
+            if mtlx::is_mtlx_path(&path) {
+                if self.material.is_some() {
+                    return Err(
+                        "cannot specify both a positional .mtlx material and --material".into(),
+                    );
+                }
+                let loaded = mtlx::load_mtlx_material(
+                    &path,
+                    self.mtlx_material.as_deref(),
+                    self.meters_per_scene_unit,
+                )?;
+                let mut preview = presets::scene(Preset::MaterialBall, aspect)?;
+                preview.materials[0] = loaded.params;
+                preview
+            } else {
+                let source = fs::read_to_string(&path)
+                    .map_err(|error| format!("cannot read scene {}: {error}", path.display()))?;
+                Scene::from_json(&source)
+                    .map_err(|error| format!("invalid scene {}: {error}", path.display()))?
+            }
         };
+        if let Some(material_path) = &self.material {
+            let loaded = mtlx::load_material_file(
+                material_path,
+                self.mtlx_material.as_deref(),
+                0,
+                self.meters_per_scene_unit,
+            )?;
+            let material_count = scene.materials.len();
+            let slot = scene.materials.get_mut(self.material_index).ok_or_else(|| {
+                format!(
+                    "material index {} is out of bounds for scene with {material_count} material(s)",
+                    self.material_index
+                )
+            })?;
+            *slot = loaded;
+        }
         Ok(CompiledScene::new(scene)?)
     }
 }
@@ -211,6 +259,7 @@ fn run(command: Command) -> CliResult<()> {
             }
         }
         Command::Furnace(args) => args.run()?,
+        Command::Mtlx(args) => args.run()?,
         Command::InspectPixel {
             scene,
             settings,

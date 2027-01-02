@@ -11,6 +11,8 @@ readme.workspace = true
 
 [dependencies]
 physalis-bsdf.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true
