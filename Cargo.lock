@@ -2288,6 +2288,7 @@ dependencies = [
  "image",
  "physalis-bsdf",
  "physalis-math",
+ "physalis-mtlx",
  "physalis-render",
  "physalis-scene",
  "rayon",

@@ -473,7 +473,7 @@ impl<R: PathRecorder> PathTracer<R> {
                         let incoming = (ray.direction.as_dvec3() / speed).as_vec3();
                         let position = volume_position(ray, t, end);
                         let guide = PhaseProposal::new(medium);
-                        let (direction, next_proposal) =
+                        let (direction, next_proposal, dwivedi_guided) =
                             guide.sample(incoming, coefficients.anisotropy, sampler.next_2d());
                         let pdf = guide.pdf(incoming, direction, coefficients.anisotropy);
                         let continuation = narrow(
@@ -486,6 +486,7 @@ impl<R: PathRecorder> PathTracer<R> {
                                 direction,
                                 material_index: medium.material,
                                 subsurface: medium.subsurface,
+                                dwivedi_guided,
                                 pdf: pdf as f32,
                                 throughput: continuation,
                             });

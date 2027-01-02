@@ -6,6 +6,7 @@ use crate::render_canvas::EXPOSURE_RANGE;
 pub(crate) const MAX_DIMENSION: u32 = 2048;
 pub(crate) const MAX_SPP: u32 = 65_536;
 pub(crate) const MAX_BOUNCES: u32 = 128;
+pub(crate) const MAX_VOLUME_SCATTERS: u32 = 65_536;
 
 /// Optional desktop settings stored beside the native scene fields.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -37,8 +38,9 @@ impl Settings {
             || !(1..=MAX_DIMENSION).contains(&config.height)
             || !(1..=MAX_SPP).contains(&config.spp)
             || config.max_bounces > MAX_BOUNCES
+            || config.max_volume_scatters > MAX_VOLUME_SCATTERS
         {
-            return Err("render dimensions, samples, or bounces are out of range");
+            return Err("render dimensions, samples, bounces, or volume scatters are out of range");
         }
         if !EXPOSURE_RANGE.contains(&self.exposure) {
             return Err("exposure is out of range");
@@ -59,15 +61,17 @@ pub(crate) enum Number {
     Height,
     Samples,
     Bounces,
+    VolumeScatters,
     Seed,
 }
 
 impl Number {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Width,
         Self::Height,
         Self::Samples,
         Self::Bounces,
+        Self::VolumeScatters,
         Self::Seed,
     ];
 
@@ -77,6 +81,7 @@ impl Number {
             Self::Height => "Height",
             Self::Samples => "Target SPP",
             Self::Bounces => "Max bounces",
+            Self::VolumeScatters => "Max volume scatters",
             Self::Seed => "Seed",
         }
     }
@@ -87,6 +92,7 @@ impl Number {
             Self::Height => config.height.into(),
             Self::Samples => config.spp.into(),
             Self::Bounces => config.max_bounces.into(),
+            Self::VolumeScatters => config.max_volume_scatters.into(),
             Self::Seed => config.seed,
         }
     }
@@ -97,13 +103,16 @@ impl Number {
             Self::Height => config.height = value.clamp(1, MAX_DIMENSION.into()) as u32,
             Self::Samples => config.spp = value.clamp(1, MAX_SPP.into()) as u32,
             Self::Bounces => config.max_bounces = value.min(MAX_BOUNCES.into()) as u32,
+            Self::VolumeScatters => {
+                config.max_volume_scatters = value.min(MAX_VOLUME_SCATTERS.into()) as u32
+            }
             Self::Seed => config.seed = value,
         }
     }
 }
 
 #[derive(Default)]
-pub(crate) struct NumberInputs([Option<String>; 5]);
+pub(crate) struct NumberInputs([Option<String>; 6]);
 
 impl NumberInputs {
     pub(crate) fn edit(&mut self, number: Number, text: String) {

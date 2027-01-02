@@ -10,7 +10,7 @@ use physalis_render::{CompiledScene, Framebuffer, preview_srgb, render};
 
 use super::*;
 use crate::file_io::tests::TestDir;
-use crate::settings::{MAX_BOUNCES, MAX_DIMENSION, MAX_SPP};
+use crate::settings::{MAX_BOUNCES, MAX_DIMENSION, MAX_SPP, MAX_VOLUME_SCATTERS};
 
 fn paused_state() -> AppState {
     let mut state = AppState::initial();
@@ -253,42 +253,44 @@ fn all_openpbr_controls_are_validated_and_reset_only_the_active_material() {
     state.reduce(Message::SelectMaterial(12));
     assert_eq!(state.active_material, Some(1));
     let baseline = state.materials.clone();
-    let fields = [
-        Parameter::BaseWeight,
-        Parameter::BaseColor(0),
-        Parameter::BaseColor(1),
-        Parameter::BaseColor(2),
-        Parameter::DiffuseRoughness,
-        Parameter::Metalness,
-        Parameter::SpecularWeight,
-        Parameter::SpecularColor(0),
-        Parameter::SpecularColor(1),
-        Parameter::SpecularColor(2),
-        Parameter::SpecularRoughness,
-        Parameter::Ior,
-        Parameter::SpecularAnisotropy,
-        Parameter::TransmissionWeight,
-        Parameter::TransmissionColor(0),
-        Parameter::TransmissionColor(1),
-        Parameter::TransmissionColor(2),
-    ];
 
-    for field in fields {
-        let value = 0.62;
+    for field in Parameter::ALL {
+        let range = field.range();
+        let candidate = if matches!(field, Parameter::TransmissionDispersionAbbeNumber) {
+            42.5
+        } else if matches!(field, Parameter::EmissionLuminance) {
+            1250.0
+        } else {
+            0.62
+        };
+        let value = if (field.value(&baseline[1]) - candidate).abs() < 1e-4 {
+            (*range.start() + *range.end()) * 0.25
+        } else {
+            candidate
+        };
         state.reduce(Message::EditMaterial(field, value));
-        assert_ne!(field.value(&baseline[1]), value);
-        assert_eq!(field.value(&state.materials[1]), value);
+        assert_ne!(field.value(&baseline[1]), value, "{field:?}");
+        assert_eq!(field.value(&state.materials[1]), value, "{field:?}");
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             state.reduce(Message::EditMaterial(field, invalid));
-            assert_eq!(field.value(&state.materials[1]), value);
+            assert_eq!(field.value(&state.materials[1]), value, "{field:?}");
         }
-        state.reduce(Message::EditMaterial(field, -100.0));
-        assert_eq!(field.value(&state.materials[1]), *field.range().start());
-        state.reduce(Message::EditMaterial(field, 100.0));
-        assert_eq!(field.value(&state.materials[1]), *field.range().end());
+        state.reduce(Message::EditMaterial(field, -100_000.0));
+        assert_eq!(
+            field.value(&state.materials[1]),
+            *range.start(),
+            "{field:?}"
+        );
+        state.reduce(Message::EditMaterial(field, 100_000.0));
+        assert_eq!(field.value(&state.materials[1]), *range.end(), "{field:?}");
         state.materials[1].validate().unwrap();
     }
+    assert!(!state.materials[1].geometry_thin_walled);
+    state.reduce(Message::EditMaterialThinWalled(true));
+    assert!(state.materials[1].geometry_thin_walled);
+    state.materials[1].validate().unwrap();
     assert_eq!(state.materials[0], baseline[0]);
+
     for preset in QuickPreset::ALL {
         state.reduce(Message::MaterialPreset(preset));
         let params = &state.materials[1];
@@ -300,11 +302,72 @@ fn all_openpbr_controls_are_validated_and_reset_only_the_active_material() {
             QuickPreset::ClearGlass | QuickPreset::FrostedGlass => {
                 assert_eq!(params.transmission_weight, 1.0);
             }
+            QuickPreset::CarPaint => {
+                assert!(params.coat_weight > 0.0 && params.base_metalness > 0.0);
+            }
+            QuickPreset::Velvet => assert!(params.fuzz_weight > 0.0),
+            QuickPreset::SoapBubble => {
+                assert!(params.thin_film_weight > 0.0 && params.geometry_thin_walled);
+            }
+            QuickPreset::JadeSss => {
+                assert!(params.subsurface_weight > 0.0 && !params.geometry_thin_walled);
+            }
+            QuickPreset::ThinLeaf => {
+                assert!(params.subsurface_weight > 0.0 && params.geometry_thin_walled);
+            }
+            QuickPreset::EmissiveGlass => {
+                assert!(params.emission_luminance > 0.0 && params.transmission_weight > 0.0);
+            }
         }
         params.validate().unwrap();
+        OpenPbrBsdf::new(params).unwrap();
     }
     state.reduce(Message::ResetMaterial);
     assert_eq!(state.materials, baseline);
+}
+
+#[test]
+fn material_sections_toggle_and_report_active_m3_features() {
+    let mut state = paused_state();
+    assert!(state.material_sections.is_expanded(MaterialSection::Base));
+    assert!(
+        state
+            .material_sections
+            .is_expanded(MaterialSection::Specular)
+    );
+    for section in [
+        MaterialSection::Transmission,
+        MaterialSection::Subsurface,
+        MaterialSection::Coat,
+        MaterialSection::Fuzz,
+        MaterialSection::ThinFilm,
+        MaterialSection::Emission,
+        MaterialSection::Geometry,
+    ] {
+        assert!(!state.material_sections.is_expanded(section));
+    }
+
+    for section in MaterialSection::ALL {
+        let before = state.material_sections.is_expanded(section);
+        state.reduce(Message::ToggleMaterialSection(section));
+        assert_eq!(state.material_sections.is_expanded(section), !before);
+        state.reduce(Message::ToggleMaterialSection(section));
+        assert_eq!(state.material_sections.is_expanded(section), before);
+    }
+
+    let soap = QuickPreset::SoapBubble.params();
+    assert!(MaterialSection::ThinFilm.is_active(&soap));
+    assert!(MaterialSection::Geometry.is_active(&soap));
+    assert!(!MaterialSection::Coat.is_active(&soap));
+    let car_paint = QuickPreset::CarPaint.params();
+    assert!(MaterialSection::Coat.is_active(&car_paint));
+    let velvet = QuickPreset::Velvet.params();
+    assert!(MaterialSection::Fuzz.is_active(&velvet));
+    let jade = QuickPreset::JadeSss.params();
+    assert!(MaterialSection::Subsurface.is_active(&jade));
+    let emissive = QuickPreset::EmissiveGlass.params();
+    assert!(MaterialSection::Emission.is_active(&emissive));
+    assert!(MaterialSection::Transmission.is_active(&emissive));
 }
 
 #[test]
@@ -452,9 +515,12 @@ fn switching_scenes_while_a_compile_is_running_rejects_the_old_scene_result() {
 #[test]
 fn integrator_settings_restart_render_but_exposure_does_not() {
     let mut state = paused_state();
+    assert!(!state.settings.config.enable_sss_guiding);
+    assert_eq!(state.settings.config.max_volume_scatters, 1024);
     for message in [
         Message::Nee(false),
         Message::Mis(false),
+        Message::SssGuiding(true),
         Message::Sampler(SamplerKind::Independent),
     ] {
         let generation = state.generation;
@@ -463,7 +529,10 @@ fn integrator_settings_restart_render_but_exposure_does_not() {
     }
     assert!(!state.settings.config.enable_nee);
     assert!(!state.settings.config.enable_mis);
+    assert!(state.settings.config.enable_sss_guiding);
     assert_eq!(state.settings.config.sampler_kind, SamplerKind::Independent);
+    state.reduce(Message::SssGuiding(false));
+    assert!(!state.settings.config.enable_sss_guiding);
     state.reduce(Message::Sampler(SamplerKind::Sobol));
     assert_eq!(state.settings.config.sampler_kind, SamplerKind::Sobol);
 
@@ -472,6 +541,7 @@ fn integrator_settings_restart_render_but_exposure_does_not() {
         (Number::Height, "0".to_string()),
         (Number::Samples, "999999".to_string()),
         (Number::Bounces, "999999".to_string()),
+        (Number::VolumeScatters, "999999".to_string()),
         (Number::Seed, u64::MAX.to_string()),
     ] {
         state.reduce(Message::NumberInput(number, input));
@@ -481,6 +551,7 @@ fn integrator_settings_restart_render_but_exposure_does_not() {
     assert_eq!((config.width, config.height), (MAX_DIMENSION, 1));
     assert_eq!(config.spp, MAX_SPP);
     assert_eq!(config.max_bounces, MAX_BOUNCES);
+    assert_eq!(config.max_volume_scatters, MAX_VOLUME_SCATTERS);
     assert_eq!(config.seed, u64::MAX);
     assert_eq!(state.camera.camera().aspect_ratio, MAX_DIMENSION as f32);
 
@@ -795,5 +866,185 @@ fn delayed_open_preserves_concurrent_document_edits() {
         if expected_compile {
             assert_worker_matches_edited_scene(&mut state);
         }
+    }
+}
+
+#[test]
+fn mtlx_export_and_import_round_trip_and_surface_warnings_and_errors() {
+    let dir = TestDir::new();
+    let mut state = paused_state();
+    state.reduce(Message::SelectMaterial(1));
+    state.reduce(Message::MaterialPreset(QuickPreset::CarPaint));
+    state.reduce(Message::EditMaterial(Parameter::FuzzWeight, 0.25));
+    state.reduce(Message::EditMaterial(Parameter::ThinFilmWeight, 0.4));
+    state.reduce(Message::EditMaterial(Parameter::ThinFilmThickness, 0.45));
+    state.reduce(Message::EditMaterial(Parameter::EmissionLuminance, 350.0));
+    state.reduce(Message::EditMaterial(Parameter::GeometryOpacity, 0.85));
+    state.reduce(Message::EditMaterialThinWalled(true));
+    finish_compile(&mut state);
+    let expected_params = state.materials[1].clone();
+
+    let mtlx_path = dir.path("car_paint.mtlx");
+    let status = file(&mut state, FileAction::ExportMtlx, Some(mtlx_path.clone()));
+    assert!(status.starts_with("Exported"));
+    assert!(!state.file_status_is_error);
+    assert!(state.mtlx_error.is_none());
+    let xml = fs::read_to_string(&mtlx_path).unwrap();
+    assert_eq!(physalis_mtlx::parse_openpbr(&xml).unwrap(), expected_params);
+
+    // Wrong extension on export must fail without clobbering existing files.
+    let wrong = dir.path("not_mtlx.json");
+    fs::write(&wrong, b"keep").unwrap();
+    let bad_ext = file(&mut state, FileAction::ExportMtlx, Some(wrong.clone()));
+    assert!(bad_ext.contains(".mtlx"));
+    assert!(state.file_status_is_error);
+    assert_eq!(fs::read(&wrong).unwrap(), b"keep");
+
+    // Cancel preserves state cleanly.
+    assert!(file(&mut state, FileAction::ExportMtlx, None).contains("cancelled"));
+    assert!(!state.file_status_is_error);
+
+    // Import exported .mtlx into material slot 0 and confirm recompile.
+    state.reduce(Message::SelectMaterial(0));
+    let before_generation = state.generation;
+    let imported_status = file(&mut state, FileAction::ImportMtlx, Some(mtlx_path.clone()));
+    assert!(imported_status.contains("Imported car_paint from car_paint.mtlx"));
+    assert!(!state.file_status_is_error);
+    assert!(state.mtlx_warnings.is_empty());
+    assert!(state.mtlx_error.is_none());
+    assert_eq!(state.materials[0], expected_params);
+    assert!(!state.compiler.pending);
+    assert!(state.generation > before_generation);
+
+    // Import .mtlx with non-fatal MtlxWarning (unknown uniform input + gamut clamping).
+    let warning_path = dir.path("with_warnings.mtlx");
+    fs::write(
+        &warning_path,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<materialx version="1.39" colorspace="acescg">
+  <open_pbr_surface name="SR_Warn" type="surfaceshader">
+    <input name="base_color" type="color3" value="1.0, 0.0, 0.0" />
+    <input name="unknown_extra_param" type="float" value="0.5" />
+    <input name="coat_weight" type="float" value="0.7" />
+  </open_pbr_surface>
+  <surfacematerial name="WarnMat" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="SR_Warn" />
+  </surfacematerial>
+</materialx>
+"#,
+    )
+    .unwrap();
+    let warn_status = file(&mut state, FileAction::ImportMtlx, Some(warning_path));
+    assert!(warn_status.contains("Imported WarnMat from with_warnings.mtlx"));
+    assert!(warn_status.contains("warning"));
+    assert!(!state.file_status_is_error);
+    assert!(state.mtlx_error.is_none());
+    assert!(state.mtlx_warnings.len() >= 2);
+    assert!(
+        state
+            .mtlx_warnings
+            .iter()
+            .any(|w| w.kind == physalis_mtlx::MtlxWarningKind::IgnoredInput)
+    );
+    assert!(
+        state
+            .mtlx_warnings
+            .iter()
+            .any(|w| w.kind == physalis_mtlx::MtlxWarningKind::GamutClamped)
+    );
+    assert_eq!(state.materials[0].coat_weight, 0.7);
+    state.reduce(Message::DismissMtlxWarnings);
+    assert!(state.mtlx_warnings.is_empty());
+
+    // Import invalid .mtlx documents and verify structured MtlxError surfacing without clobbering.
+    let saved_material = state.materials[0].clone();
+    let invalid_cases = [
+        (
+            "dtd.mtlx",
+            "<!DOCTYPE materialx><materialx version=\"1.39\"/>",
+            "DTD",
+        ),
+        (
+            "nodegraph.mtlx",
+            r#"<materialx version="1.39"><nodegraph name="NG"><image name="tex" type="color3"><input name="file" type="filename" value="albedo.png" /></image><output name="out" type="color3" nodename="tex" /></nodegraph><open_pbr_surface name="SR" type="surfaceshader"><input name="base_color" type="color3" nodegraph="NG" output="out" /></open_pbr_surface></materialx>"#,
+            "unsupported",
+        ),
+        (
+            "unresolved.mtlx",
+            r#"<materialx version="1.39"><open_pbr_surface name="SR" type="surfaceshader"><input name="base_color" type="color3" nodename="missing_node" /></open_pbr_surface></materialx>"#,
+            "unresolved",
+        ),
+        (
+            "out_of_range.mtlx",
+            r#"<materialx version="1.39"><open_pbr_surface name="SR" type="surfaceshader"><input name="coat_weight" type="float" value="2.5" /></open_pbr_surface></materialx>"#,
+            "range",
+        ),
+    ];
+    for (name, content, expected_substr) in invalid_cases {
+        let bad_path = dir.path(name);
+        fs::write(&bad_path, content).unwrap();
+        let err_status = file(&mut state, FileAction::ImportMtlx, Some(bad_path));
+        assert!(state.file_status_is_error, "{name}: {err_status}");
+        assert!(state.mtlx_error.is_some(), "{name}");
+        assert!(
+            err_status
+                .to_lowercase()
+                .contains(&expected_substr.to_lowercase()),
+            "{name}: {err_status}"
+        );
+        assert_eq!(state.materials[0], saved_material);
+    }
+
+    // Export fails with MtlxError::InvalidOptions on subnormal float.
+    state.materials[0].base_weight = f32::from_bits(1);
+    let subnormal_status = file(
+        &mut state,
+        FileAction::ExportMtlx,
+        Some(dir.path("subnormal.mtlx")),
+    );
+    assert!(state.file_status_is_error);
+    assert!(matches!(
+        state.mtlx_error,
+        Some(physalis_mtlx::MtlxError::InvalidOptions { .. })
+    ));
+    assert!(subnormal_status.contains("subnormal"));
+    state.materials[0] = saved_material;
+
+    // Concurrent edit supersedes an in-flight .mtlx import.
+    let dialog = MockDialog(Some(mtlx_path));
+    let task = state.update(Message::File(FileAction::ImportMtlx), &dialog);
+    state.reduce(Message::EditMaterial(Parameter::BaseWeight, 0.33));
+    drive(&mut state, task, &dialog);
+    assert!(state.file_status.as_deref().unwrap().contains("superseded"));
+    assert_eq!(state.materials[0].base_weight, 0.33);
+
+    // Empty scene refuses Import/Export .mtlx cleanly without launching a dialog.
+    state.install_scene(Arc::new(Scene::default()), None, None);
+    for action in [FileAction::ImportMtlx, FileAction::ExportMtlx] {
+        assert!(state.reduce(Message::File(action)).is_none());
+        assert!(state.file_status_is_error);
+        assert!(
+            state
+                .file_status
+                .as_deref()
+                .unwrap()
+                .contains("No active material")
+        );
+    }
+}
+
+#[test]
+fn furnace_lobe_visibility_toggles_without_restarting_diagnostics() {
+    let mut state = paused_state();
+    state.diagnostics_worker = Some(DiagnosticsWorker::spawn().unwrap());
+    state.refresh_diagnostics(true);
+    let generation = state.diagnostics_generation;
+    for lobe in [LobeKind::Coat, LobeKind::Fuzz, LobeKind::Subsurface] {
+        assert!(state.furnace_options.visible(lobe));
+        state.reduce(Message::FurnaceLobeVisible(lobe, false));
+        assert!(!state.furnace_options.visible(lobe));
+        assert_eq!(state.diagnostics_generation, generation);
+        state.reduce(Message::FurnaceLobeVisible(lobe, true));
+        assert!(state.furnace_options.visible(lobe));
     }
 }

@@ -337,25 +337,32 @@ impl PhaseProposal {
         }
     }
 
-    pub fn sample(&self, incoming: Vec3, g: f64, [u, azimuth]: [f32; 2]) -> (Vec3, FlightProposal) {
+    pub fn sample(
+        &self,
+        incoming: Vec3,
+        g: f64,
+        [u, azimuth]: [f32; 2],
+    ) -> (Vec3, FlightProposal, bool) {
         if self.k == 0.0 {
             return (
                 sample_hg(incoming, g, [u, azimuth]),
                 FlightProposal::default(),
+                false,
             );
         }
-        let direction = if u < 0.5 {
-            sample_hg(incoming, g, [2.0 * u, azimuth])
-        } else {
+        let dwivedi_guided = u >= 0.5;
+        let direction = if dwivedi_guided {
             let u = f64::from(2.0 * u - 1.0);
             let cosine = (1.0 - (1.0 + self.k) * (-u * self.log_ratio).exp()) / self.k;
             polar(self.normal, cosine, azimuth)
+        } else {
+            sample_hg(incoming, g, [2.0 * u, azimuth])
         };
         let proposal = FlightProposal {
             guided_probability: 0.5 * self.guided_pdf(direction) / self.pdf(incoming, direction, g),
             scale: self.rate_scale(direction),
         };
-        (direction, proposal)
+        (direction, proposal, dwivedi_guided)
     }
 }
 

@@ -414,3 +414,46 @@ fn dwivedi_agrees_for_chromatic_anisotropic_subsurface() {
         assert!((off_mean - on_mean).abs() < 5.0 * off_se.hypot(on_se));
     }
 }
+
+#[test]
+fn trace_records_dwivedi_guided_subsurface_steps() {
+    let mut scene = sphere(sss([0.20, 0.35, 0.50]));
+    scene.materials[0].specular_ior = 1.0;
+    scene.materials[0].subsurface_radius = 0.12;
+    let compiled = CompiledScene::new(scene).unwrap();
+
+    let mut settings = config(64);
+    let unguided = render_pixel_trace(&compiled, 0, 0, &settings).unwrap();
+    let unguided_steps: Vec<_> = unguided
+        .samples
+        .iter()
+        .flat_map(|sample| &sample.volume)
+        .filter(|vertex| vertex.scatter.subsurface)
+        .collect();
+    assert!(!unguided_steps.is_empty());
+    assert!(
+        unguided_steps
+            .iter()
+            .all(|vertex| !vertex.scatter.dwivedi_guided)
+    );
+
+    settings.enable_sss_guiding = true;
+    let guided = render_pixel_trace(&compiled, 0, 0, &settings).unwrap();
+    let guided_steps: Vec<_> = guided
+        .samples
+        .iter()
+        .flat_map(|sample| &sample.volume)
+        .filter(|vertex| vertex.scatter.subsurface)
+        .collect();
+    assert!(!guided_steps.is_empty());
+    assert!(
+        guided_steps
+            .iter()
+            .any(|vertex| vertex.scatter.dwivedi_guided)
+    );
+    assert!(
+        guided_steps
+            .iter()
+            .any(|vertex| !vertex.scatter.dwivedi_guided)
+    );
+}

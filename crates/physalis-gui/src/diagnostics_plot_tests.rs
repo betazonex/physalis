@@ -330,3 +330,109 @@ fn coat_and_fuzz_filters_control_curves_scale_and_coincident_impulses() {
         LobeKind::Coat
     );
 }
+
+#[test]
+fn polar_subsurface_curve_captures_thin_walled_transmission_and_visibility() {
+    let leaf = OpenPbrBsdf::new(&OpenPbrParams {
+        base_color: [0.2, 0.5, 0.15],
+        specular_weight: 0.2,
+        subsurface_weight: 0.8,
+        subsurface_color: [0.45, 0.8, 0.2],
+        geometry_thin_walled: true,
+        ..OpenPbrParams::default()
+    })
+    .unwrap();
+    let slice =
+        physalis_bsdf::diagnostics::adaptive_lobe_cross_section(&leaf, 30.0_f32.to_radians(), 180)
+            .unwrap();
+    let subsurface = Curve::Lobe(LobeKind::Subsurface);
+    assert!(
+        slice
+            .samples
+            .iter()
+            .any(|sample| sample.outgoing.z < 0.0 && subsurface.value(sample, false) > 0.0)
+    );
+    let mut options = PolarOptions::default();
+    for curve in Curve::ALL {
+        options.set_visible(curve, curve == subsurface);
+    }
+    let scale = radial_scale(Some(&slice), options);
+    assert!(scale.peak > 0.01);
+    options.set_visible(subsurface, false);
+    assert!(radial_scale(Some(&slice), options).peak <= 1e-11);
+}
+
+#[test]
+fn furnace_lobe_curves_expose_coat_fuzz_and_subsurface_albedo_and_toggles() {
+    let mut options = FurnaceOptions::default();
+    for lobe in FURNACE_LOBE_CURVES {
+        assert!(options.visible(lobe));
+        options.set_visible(lobe, false);
+        assert!(!options.visible(lobe));
+        options.set_visible(lobe, true);
+    }
+    assert!(!options.visible(LobeKind::Diffuse));
+
+    let angles = FURNACE_ANGLES_DEGREES.map(f32::to_radians);
+    let cases = [
+        (
+            LobeKind::Coat,
+            OpenPbrParams {
+                base_color: [0.2; 3],
+                coat_weight: 1.0,
+                coat_roughness: 0.15,
+                coat_ior: 1.6,
+                ..OpenPbrParams::default()
+            },
+        ),
+        (
+            LobeKind::Fuzz,
+            OpenPbrParams {
+                base_color: [0.15; 3],
+                fuzz_weight: 1.0,
+                fuzz_color: [0.85, 0.4, 0.5],
+                fuzz_roughness: 0.5,
+                ..OpenPbrParams::default()
+            },
+        ),
+        (
+            LobeKind::Subsurface,
+            OpenPbrParams {
+                base_color: [0.2, 0.5, 0.2],
+                subsurface_weight: 0.85,
+                subsurface_color: [0.4, 0.8, 0.3],
+                geometry_thin_walled: true,
+                ..OpenPbrParams::default()
+            },
+        ),
+    ];
+    for (lobe, params) in cases {
+        let bsdf = OpenPbrBsdf::new(&params).unwrap();
+        let sweep = physalis_bsdf::diagnostics::white_furnace_with_cancel_check(
+            &bsdf,
+            &angles,
+            256,
+            0,
+            || false,
+        )
+        .unwrap();
+        let data = FurnaceData {
+            stage: Stage::Preview,
+            sweep,
+        };
+        let series = furnace_lobe_series(&data, lobe);
+        assert_eq!(series.len(), 4);
+        assert_eq!(
+            series.iter().map(|&(a, _)| a).collect::<Vec<_>>(),
+            [0.0, 30.0, 60.0, 80.0]
+        );
+        assert!(
+            series.iter().any(|&(_, albedo)| albedo > 0.01),
+            "expected nonzero furnace lobe series for {lobe:?}: {series:?}"
+        );
+        for (&(angle, value), sample) in series.iter().zip(&data.sweep.report.samples) {
+            assert!(angle <= 90.0);
+            near(value, sample.directional_albedo_lobes.get(lobe).luminance());
+        }
+    }
+}

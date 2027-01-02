@@ -9,16 +9,16 @@ use physalis_gui::trace_worker::INSPECT_SPP;
 use physalis_render::{BounceTrace, LightSource, SamplerKind, TerminateReason};
 
 use crate::comparison::{ComparisonMode, GAIN_RANGE, WIPE_RANGE};
-use crate::glass_geometry::lobe_color;
+use crate::glass_geometry::{DWIVEDI_GUIDED, EMISSIVE_HIT, OPACITY_PASS, SSS_EXIT, lobe_color};
 
 use crate::diagnostics_plots::{
-    Curve, FURNACE_LEGEND, FurnacePlot, INCIDENT, PolarPlot, furnace_verdict, tick_text,
-    visible_events,
+    Curve, FURNACE_LEGEND, FURNACE_LOBE_CURVES, FurnacePlot, INCIDENT, PolarPlot, furnace_verdict,
+    tick_text, visible_events,
 };
 use crate::diagnostics_worker::{PREVIEW_SPP, Stage, TOLERANCE};
 use crate::file_io::FileAction;
 use crate::fonts;
-use crate::material::{Parameter, QuickPreset};
+use crate::material::{MaterialSection, Parameter, QuickPreset};
 use crate::render_canvas::{EXPOSURE_RANGE, InteractionMode, RenderCanvas};
 use crate::settings::Number;
 use crate::state::{AppState, InspectorTab, Message, ScenePreset, ViewportMode};
@@ -26,6 +26,8 @@ use crate::state::{AppState, InspectorTab, Message, ScenePreset, ViewportMode};
 const INK: Color = Color::from_rgb8(230, 234, 239);
 const MUTED: Color = Color::from_rgb8(159, 171, 186);
 const ACCENT: Color = Color::from_rgb8(159, 222, 199);
+const WARNING: Color = Color::from_rgb8(245, 200, 102);
+const DANGER: Color = Color::from_rgb8(255, 134, 146);
 const CHROME: Color = Color::from_rgb8(25, 30, 38);
 const VIEWPORT: Color = Color::from_rgb8(14, 18, 24);
 const OUTLINE: Color = Color::from_rgb8(47, 56, 68);
@@ -302,13 +304,39 @@ fn comparison_controls(state: &AppState, overlay: bool) -> Element<'_, Message> 
     panel.into()
 }
 
+fn rgb_color([r, g, b]: [f32; 3]) -> Color {
+    Color::from_rgb(r, g, b)
+}
+
 fn glass_viewport(state: &AppState) -> Element<'_, Message> {
+    let legend_items: [(&str, [f32; 3]); 10] = [
+        ("Diffuse", lobe_color(LobeKind::Diffuse)),
+        ("Specular", lobe_color(LobeKind::SpecularReflection)),
+        ("Metallic", lobe_color(LobeKind::Metallic)),
+        ("Transmission", lobe_color(LobeKind::DielectricTransmission)),
+        ("Coat", lobe_color(LobeKind::Coat)),
+        ("Fuzz", lobe_color(LobeKind::Fuzz)),
+        ("SSS", lobe_color(LobeKind::Subsurface)),
+        ("SSS Dwivedi", DWIVEDI_GUIDED),
+        ("Emissive hit", EMISSIVE_HIT),
+        ("Opacity pass", OPACITY_PASS),
+    ];
+    let mut legend = Row::new().spacing(8);
+    for (label, rgb) in legend_items {
+        legend = legend.push(
+            text(format!("■ {label}"))
+                .font(fonts::MONO)
+                .size(11)
+                .color(rgb_color(rgb)),
+        );
+    }
     let controls = container(
         column![
             selection("Match Render Camera", false, Message::MatchRenderCamera),
             text("Drag to orbit. Right-drag to pan. Scroll to dolly.")
                 .size(12)
                 .color(MUTED),
+            legend.wrap(),
         ]
         .spacing(5),
     )
@@ -345,17 +373,67 @@ fn scene_toolbar(state: &AppState) -> Element<'_, Message> {
     for action in [
         FileAction::Open,
         FileAction::Save,
+        FileAction::ImportMtlx,
+        FileAction::ExportMtlx,
         FileAction::Exr,
         FileAction::Png,
     ] {
+        let needs_material = matches!(action, FileAction::ImportMtlx | FileAction::ExportMtlx);
+        let enabled = !state.file_busy() && (!needs_material || state.active_material.is_some());
         actions = actions.push(
             button(text(action.label()).size(14))
-                .on_press_maybe((!state.file_busy()).then_some(Message::File(action))),
+                .on_press_maybe(enabled.then_some(Message::File(action))),
         );
     }
     let mut contents = column![actions.wrap()].spacing(5);
     if let Some(status) = &state.file_status {
-        contents = contents.push(text(status).size(13).color(MUTED));
+        let color = if state.file_status_is_error {
+            DANGER
+        } else {
+            MUTED
+        };
+        contents = contents.push(text(status).size(13).color(color));
+    }
+    if !state.mtlx_warnings.is_empty() {
+        let mut warning_lines = column![
+            row![
+                text(format!(
+                    "MaterialX warnings ({})",
+                    state.mtlx_warnings.len()
+                ))
+                .font(fonts::UI_MEDIUM)
+                .size(12)
+                .color(WARNING),
+                space::horizontal(),
+                button(text("Dismiss").size(11))
+                    .padding([2, 6])
+                    .on_press(Message::DismissMtlxWarnings),
+            ]
+            .align_y(alignment::Vertical::Center),
+        ]
+        .spacing(3);
+        for warning in state.mtlx_warnings.iter().take(6) {
+            warning_lines = warning_lines.push(
+                text(format!("• {warning}"))
+                    .font(fonts::MONO)
+                    .size(11)
+                    .color(WARNING),
+            );
+        }
+        if state.mtlx_warnings.len() > 6 {
+            warning_lines = warning_lines.push(
+                text(format!("… and {} more", state.mtlx_warnings.len() - 6))
+                    .font(fonts::MONO)
+                    .size(11)
+                    .color(WARNING),
+            );
+        }
+        contents = contents.push(
+            container(warning_lines)
+                .padding([6, 10])
+                .width(Fill)
+                .style(|_| surface(VIEWPORT)),
+        );
     }
     container(contents)
         .padding([8, 16])
@@ -435,9 +513,14 @@ fn path_inspector(state: &AppState) -> Element<'_, Message> {
             TerminateReason::RussianRoulette => "Russian roulette",
             TerminateReason::NoThroughput => "No throughput",
         };
+        let volume_summary = if sample.volume.is_empty() {
+            String::new()
+        } else {
+            format!(" · {} vol", sample.volume.len())
+        };
         samples = samples.push(selection(
             format!(
-                "Sample {} · {scatters} scatters · {hits} hits · {}\n{}",
+                "Sample {} · {scatters} scatters{volume_summary} · {hits} hits · {}\n{}",
                 sample.sample_index,
                 reason,
                 components(sample.radiance.to_array())
@@ -452,10 +535,98 @@ fn path_inspector(state: &AppState) -> Element<'_, Message> {
         .push(scrollable(samples).height(150));
     if let Some(sample) = trace.samples.get(inspector.sample) {
         if !sample.opacity_pass_through.is_empty() {
-            panel = panel.push(detail(
-                "Opacity pass-throughs",
-                sample.opacity_pass_through.len(),
-            ));
+            let mut passes = column![].spacing(3);
+            for (idx, pass) in sample.opacity_pass_through.iter().enumerate() {
+                passes = passes.push(
+                    text(format!(
+                        "#{} · b{} · mat {} · α {:.2} · ({})",
+                        idx + 1,
+                        pass.bounce,
+                        pass.material_index,
+                        pass.opacity,
+                        components(pass.position.to_array())
+                    ))
+                    .font(fonts::MONO)
+                    .size(11)
+                    .color(rgb_color(OPACITY_PASS)),
+                );
+            }
+            panel = panel
+                .push(detail(
+                    "Opacity pass-throughs",
+                    sample.opacity_pass_through.len(),
+                ))
+                .push(scrollable(passes).height(70));
+        }
+        if !sample.volume.is_empty() || !sample.subsurface_exits.is_empty() {
+            let sss_steps = sample
+                .volume
+                .iter()
+                .filter(|vertex| vertex.scatter.subsurface)
+                .count();
+            let dwivedi_steps = sample
+                .volume
+                .iter()
+                .filter(|vertex| vertex.scatter.subsurface && vertex.scatter.dwivedi_guided)
+                .count();
+            let mut walk = column![].spacing(3);
+            for (idx, vertex) in sample.volume.iter().enumerate() {
+                let scatter = vertex.scatter;
+                let (tag, color) = if scatter.subsurface && scatter.dwivedi_guided {
+                    ("SSS · Dwivedi", DWIVEDI_GUIDED)
+                } else if scatter.subsurface {
+                    ("SSS · HG", lobe_color(LobeKind::Subsurface))
+                } else {
+                    ("Volume", lobe_color(LobeKind::DielectricTransmission))
+                };
+                let nee_tag = match vertex.nee {
+                    Some(nee) if nee.visible => " · NEE vis",
+                    Some(_) => " · NEE occ",
+                    None => "",
+                };
+                walk = walk.push(
+                    text(format!(
+                        "Step {} · {tag}{nee_tag} · pdf {:.2e}\n  pos ({})",
+                        idx + 1,
+                        scatter.pdf,
+                        components(scatter.position.to_array())
+                    ))
+                    .font(fonts::MONO)
+                    .size(11)
+                    .color(rgb_color(color)),
+                );
+            }
+            for (idx, exit) in sample.subsurface_exits.iter().enumerate() {
+                walk = walk.push(
+                    text(format!(
+                        "Exit {} · mat {} · mesh {} · ({})",
+                        idx + 1,
+                        exit.material_index,
+                        exit.mesh_index,
+                        components(exit.position.to_array())
+                    ))
+                    .font(fonts::MONO)
+                    .size(11)
+                    .color(rgb_color(SSS_EXIT)),
+                );
+            }
+            panel = panel
+                .push(
+                    text("Volume & Subsurface walk")
+                        .font(fonts::UI_MEDIUM)
+                        .size(15),
+                )
+                .push(detail(
+                    "Walk summary",
+                    format!(
+                        "{} steps · {} SSS ({} Dwivedi) · {} exits",
+                        sample.volume.len(),
+                        sss_steps,
+                        dwivedi_steps,
+                        sample.subsurface_exits.len()
+                    ),
+                ))
+                .push(scrollable(walk).height(110));
         }
         if sample.hits.is_empty() {
             panel = panel.push(
@@ -474,8 +645,13 @@ fn path_inspector(state: &AppState) -> Element<'_, Message> {
                 let label = bounce
                     .scatter
                     .map_or("No scatter", |scatter| lobe_label(scatter.lobe));
+                let emissive_tag = if bounce.emission.is_some() {
+                    " · Emissive"
+                } else {
+                    ""
+                };
                 hits = hits.push(selection(
-                    format!("Hit {} · {label}", index + 1),
+                    format!("Hit {} · {label}{emissive_tag}", index + 1),
                     inspector.bounce == Some(index),
                     Message::SelectBounce(Some(index)),
                 ));
@@ -536,10 +712,37 @@ fn bounce_details(state: &AppState, bounce: &BounceTrace) -> Element<'static, Me
     ]
     .spacing(6);
     if let Some(emission) = bounce.emission {
-        details = details.push(detail(
-            "Mesh emission",
-            components(emission.radiance.to_array()),
-        ));
+        details = details
+            .push(
+                text("Emissive mesh hit")
+                    .font(fonts::UI_MEDIUM)
+                    .size(15)
+                    .color(rgb_color(EMISSIVE_HIT)),
+            )
+            .push(detail(
+                "Mesh emission",
+                components(emission.radiance.to_array()),
+            ))
+            .push(detail(
+                "Emission MIS weight",
+                format!("{:.4}", emission.mis_weight),
+            ))
+            .push(detail(
+                "Emission contribution",
+                components(emission.contribution.to_array()),
+            ));
+    }
+    if !bounce.subsurface.is_empty() {
+        for (idx, chord) in bounce.subsurface.iter().enumerate() {
+            details = details.push(detail(
+                &format!("Subsurface chord {}", idx + 1),
+                format!(
+                    "({}) → ({})",
+                    components(chord.entry.to_array()),
+                    components(chord.exit.to_array())
+                ),
+            ));
+        }
     }
     if let Some(scatter) = bounce.scatter {
         let [r, g, b] = lobe_color(scatter.lobe);
@@ -719,18 +922,36 @@ fn diagnostics_panel(state: &AppState) -> Element<'_, Message> {
     for (label, color) in FURNACE_LEGEND {
         legend = legend.push(text(label).size(12).color(color));
     }
+    let mut furnace_lobes = Row::new().spacing(10);
+    for lobe in FURNACE_LOBE_CURVES {
+        let curve = Curve::Lobe(lobe);
+        furnace_lobes = furnace_lobes.push(
+            checkbox(state.furnace_options.visible(lobe))
+                .label(curve.label())
+                .text_size(12)
+                .size(15)
+                .style(move |theme, status| {
+                    let mut style = checkbox::primary(theme, status);
+                    style.text_color = Some(curve.color());
+                    style
+                })
+                .on_toggle(move |visible| Message::FurnaceLobeVisible(lobe, visible)),
+        );
+    }
     let mut furnace = column![
         text("White Furnace").size(16).font(fonts::UI_MEDIUM),
-        text("Directional albedo ±1σ vs incident angle θᵢ")
+        text("Directional albedo ±1σ & lobe curves vs θᵢ")
             .size(12)
             .color(MUTED),
         canvas(FurnacePlot {
             cache: &state.furnace_cache,
+            options: state.furnace_options,
             data: state.furnace.as_deref(),
         })
         .width(Fill)
         .height(157),
         legend,
+        furnace_lobes,
     ]
     .spacing(6);
     if let Some(data) = &state.furnace {
@@ -791,7 +1012,7 @@ fn material_panel(state: &AppState) -> Element<'_, Message> {
     };
 
     let materials: Vec<_> = (0..state.materials.len()).map(MaterialChoice).collect();
-    column![
+    let mut panel = column![
         pick_list(materials, Some(MaterialChoice(active)), |choice| {
             Message::SelectMaterial(choice.0)
         })
@@ -809,29 +1030,159 @@ fn material_panel(state: &AppState) -> Element<'_, Message> {
             button(text("Reset").size(14)).on_press(Message::ResetMaterial),
         ]
         .spacing(8),
-        parameter("Base weight", Parameter::BaseWeight, params),
-        rgb_controls("Base color · linear RGB", Parameter::BaseColor, params),
-        parameter("Diffuse roughness", Parameter::DiffuseRoughness, params),
-        parameter("Metalness", Parameter::Metalness, params),
-        parameter("Specular weight", Parameter::SpecularWeight, params),
-        rgb_controls(
-            "Specular color · linear RGB",
-            Parameter::SpecularColor,
-            params
-        ),
-        parameter("Specular roughness", Parameter::SpecularRoughness, params),
-        parameter("Specular IOR", Parameter::Ior, params),
-        parameter("Specular anisotropy", Parameter::SpecularAnisotropy, params),
-        parameter("Transmission weight", Parameter::TransmissionWeight, params),
-        rgb_controls(
-            "Transmission color · linear RGB",
-            Parameter::TransmissionColor,
-            params
-        ),
     ]
-    .spacing(10)
-    .padding([0, 8])
-    .into()
+    .spacing(8)
+    .padding([0, 8]);
+
+    for section in MaterialSection::ALL {
+        let expanded = state.material_sections.is_expanded(section);
+        let active_section = section.is_active(params);
+        let indicator = if expanded { "▾" } else { "▸" };
+        let title = if active_section {
+            format!("{indicator} {}  ●", section.label())
+        } else {
+            format!("{indicator} {}", section.label())
+        };
+        let header = button(
+            text(title)
+                .font(fonts::UI_MEDIUM)
+                .size(13)
+                .color(if active_section { ACCENT } else { INK }),
+        )
+        .width(Fill)
+        .padding([6, 8])
+        .on_press(Message::ToggleMaterialSection(section))
+        .style(move |_, status| {
+            let background = match status {
+                button::Status::Pressed => Color::from_rgb8(50, 62, 74),
+                button::Status::Hovered => Color::from_rgb8(40, 50, 62),
+                _ => Color::from_rgb8(31, 38, 48),
+            };
+            button::Style {
+                background: Some(background.into()),
+                text_color: if active_section { ACCENT } else { INK },
+                border: Border {
+                    color: OUTLINE,
+                    width: 1.0,
+                    radius: 4.0_f32.into(),
+                },
+                ..button::Style::default()
+            }
+        });
+        panel = panel.push(header);
+        if expanded {
+            panel = panel.push(
+                container(section_controls(section, params))
+                    .padding([8, 8])
+                    .width(Fill)
+                    .style(|_| surface(VIEWPORT)),
+            );
+        }
+    }
+    panel.into()
+}
+
+fn section_controls(section: MaterialSection, params: &OpenPbrParams) -> Element<'static, Message> {
+    let controls = match section {
+        MaterialSection::Base => column![
+            parameter("Base weight", Parameter::BaseWeight, params),
+            rgb_controls("Base color · linear RGB", Parameter::BaseColor, params),
+            parameter("Diffuse roughness", Parameter::DiffuseRoughness, params),
+            parameter("Metalness", Parameter::Metalness, params),
+        ],
+        MaterialSection::Specular => column![
+            parameter("Specular weight", Parameter::SpecularWeight, params),
+            rgb_controls(
+                "Specular color · linear RGB",
+                Parameter::SpecularColor,
+                params
+            ),
+            parameter("Specular roughness", Parameter::SpecularRoughness, params),
+            parameter("Anisotropy", Parameter::SpecularAnisotropy, params),
+            parameter("Specular IOR", Parameter::Ior, params),
+        ],
+        MaterialSection::Transmission => column![
+            parameter("Transmission weight", Parameter::TransmissionWeight, params),
+            rgb_controls(
+                "Transmission color · linear RGB",
+                Parameter::TransmissionColor,
+                params
+            ),
+            parameter("Depth (scene)", Parameter::TransmissionDepth, params),
+            rgb_controls(
+                "Volume scatter · linear RGB",
+                Parameter::TransmissionScatter,
+                params
+            ),
+            parameter(
+                "Scatter anisotropy",
+                Parameter::TransmissionScatterAnisotropy,
+                params
+            ),
+            parameter(
+                "Dispersion scale",
+                Parameter::TransmissionDispersionScale,
+                params
+            ),
+            parameter(
+                "Abbe number",
+                Parameter::TransmissionDispersionAbbeNumber,
+                params
+            ),
+        ],
+        MaterialSection::Subsurface => column![
+            parameter("Subsurface weight", Parameter::SubsurfaceWeight, params),
+            rgb_controls(
+                "Subsurface color · linear RGB",
+                Parameter::SubsurfaceColor,
+                params
+            ),
+            parameter("Radius (scene)", Parameter::SubsurfaceRadius, params),
+            rgb_controls(
+                "Radius scale · RGB",
+                Parameter::SubsurfaceRadiusScale,
+                params
+            ),
+            parameter(
+                "Scatter anisotropy",
+                Parameter::SubsurfaceScatterAnisotropy,
+                params
+            ),
+        ],
+        MaterialSection::Coat => column![
+            parameter("Coat weight", Parameter::CoatWeight, params),
+            rgb_controls("Coat color · linear RGB", Parameter::CoatColor, params),
+            parameter("Coat roughness", Parameter::CoatRoughness, params),
+            parameter("Coat anisotropy", Parameter::CoatAnisotropy, params),
+            parameter("Coat IOR", Parameter::CoatIor, params),
+            parameter("Coat darkening", Parameter::CoatDarkening, params),
+        ],
+        MaterialSection::Fuzz => column![
+            parameter("Fuzz weight", Parameter::FuzzWeight, params),
+            rgb_controls("Fuzz color · linear RGB", Parameter::FuzzColor, params),
+            parameter("Fuzz roughness", Parameter::FuzzRoughness, params),
+        ],
+        MaterialSection::ThinFilm => column![
+            parameter("Thin film weight", Parameter::ThinFilmWeight, params),
+            parameter("Thickness", Parameter::ThinFilmThickness, params),
+            parameter("Thin film IOR", Parameter::ThinFilmIor, params),
+        ],
+        MaterialSection::Emission => column![
+            parameter("Luminance", Parameter::EmissionLuminance, params),
+            rgb_controls(
+                "Emission color · linear RGB",
+                Parameter::EmissionColor,
+                params
+            ),
+        ],
+        MaterialSection::Geometry => column![
+            parameter("Opacity", Parameter::GeometryOpacity, params),
+            toggler(params.geometry_thin_walled)
+                .label("Thin-walled")
+                .on_toggle(Message::EditMaterialThinWalled),
+        ],
+    };
+    controls.spacing(8).into()
 }
 
 fn rgb_controls(
@@ -840,7 +1191,7 @@ fn rgb_controls(
     params: &OpenPbrParams,
 ) -> Element<'static, Message> {
     column![
-        text(title).size(14),
+        text(title).size(13).color(MUTED),
         parameter("R", fields(0), params),
         parameter("G", fields(1), params),
         parameter("B", fields(2), params),
@@ -857,18 +1208,14 @@ fn parameter(
     let value = field.value(params);
     let range = field.range();
     let slider_value = value.clamp(*range.start(), *range.end());
-    let display = if slider_value == value {
-        format!("{value:.2}")
-    } else {
-        format!("{value:.2e}")
-    };
+    let display = field.format_value(value);
     row![
         text(label).size(13).width(105),
         slider(range, slider_value, move |value| Message::EditMaterial(
             field, value
         ))
-        .step(0.01_f32),
-        text(display).size(12).font(fonts::MONO).width(58),
+        .step(field.step()),
+        text(display).size(11).font(fonts::MONO).width(68),
     ]
     .spacing(6)
     .align_y(alignment::Vertical::Center)
@@ -899,6 +1246,9 @@ fn settings_panel(state: &AppState) -> Element<'_, Message> {
         toggler(state.settings.multiscatter)
             .label("Multiscatter")
             .on_toggle(Message::Multiscatter),
+        toggler(config.enable_sss_guiding)
+            .label("Dwivedi SSS guiding")
+            .on_toggle(Message::SssGuiding),
         row![
             text("Sampler").size(14).width(105),
             pick_list(
@@ -993,7 +1343,12 @@ fn path_event_counts(sample: &physalis_render::SampleTrace) -> (usize, usize) {
 #[cfg(test)]
 mod path_tests {
     use super::*;
-    use physalis_render::{CompiledScene, RenderConfig, render_pixel_trace};
+    use physalis_math::{Ray, Rgb, Vec3};
+    use physalis_render::{
+        CompiledScene, Emission, EmissionSource, Hit, MeshEmitter, OpacityPassThrough, PrimaryRay,
+        RenderConfig, SampleTrace, Scatter, SubsurfaceExit, VolumeScatter, VolumeTrace,
+        render_pixel_trace,
+    };
     use physalis_scene::presets::{Preset, scene};
 
     #[test]
@@ -1018,5 +1373,112 @@ mod path_tests {
             TerminateReason::DepthLimit
         ));
         assert_eq!(path_event_counts(sample), (0, 1));
+    }
+
+    #[test]
+    fn lobe_labels_and_m3_inspector_events_render_without_panicking() {
+        for (lobe, expected) in [
+            (LobeKind::Diffuse, "Diffuse"),
+            (LobeKind::Subsurface, "Subsurface"),
+            (LobeKind::SpecularReflection, "Specular reflection"),
+            (LobeKind::Metallic, "Metallic"),
+            (LobeKind::DielectricTransmission, "Dielectric transmission"),
+            (LobeKind::Coat, "Coat"),
+            (LobeKind::Fuzz, "Fuzz"),
+        ] {
+            assert_eq!(lobe_label(lobe), expected);
+        }
+
+        let (mut state, _) = AppState::new();
+        state.inspector_tab = InspectorTab::PathInspector;
+        state.pixel_inspector.pixel = Some([0, 0]);
+        state.pixel_inspector.bounce = Some(0);
+        state.pixel_inspector.trace = Some(std::sync::Arc::new(physalis_render::PixelTrace {
+            x: 0,
+            y: 0,
+            radiance: Rgb::ONE,
+            samples: vec![SampleTrace {
+                sample_index: 0,
+                primary_ray: PrimaryRay {
+                    ray: Ray::new(Vec3::Z, Vec3::NEG_Z),
+                },
+                hits: vec![BounceTrace {
+                    hit: Hit {
+                        position: Vec3::ZERO,
+                        geometric_normal: Vec3::Z,
+                        shading_normal: Vec3::Z,
+                        front_face: true,
+                        material_index: 0,
+                        mesh_index: 0,
+                        primitive_index: 0,
+                        instance_index: None,
+                    },
+                    emission: Some(Emission {
+                        source: EmissionSource::Mesh(MeshEmitter {
+                            mesh_index: 0,
+                            primitive_index: 0,
+                            instance_index: None,
+                        }),
+                        position: Vec3::ZERO,
+                        radiance: Rgb::new(2.0, 1.0, 0.5),
+                        mis_weight: 0.75,
+                        contribution: Rgb::new(1.5, 0.75, 0.375),
+                    }),
+                    nee: None,
+                    scatter: Some(Scatter {
+                        direction: Vec3::Y,
+                        wi: Vec3::Y,
+                        wo: Vec3::Z,
+                        lobe: LobeKind::Fuzz,
+                        bsdf: Rgb::ONE,
+                        pdf: 0.5,
+                        is_delta: false,
+                        mis_weight: 1.0,
+                        throughput: Vec3::ONE,
+                    }),
+                    subsurface: vec![physalis_render::Subsurface {
+                        entry: Vec3::ZERO,
+                        exit: Vec3::new(0.1, 0.0, 0.0),
+                    }],
+                }],
+                volume: vec![VolumeTrace {
+                    surface_hits: 1,
+                    scatter: VolumeScatter {
+                        position: Vec3::new(0.0, 0.0, -0.2),
+                        direction: Vec3::Z,
+                        material_index: 0,
+                        subsurface: true,
+                        dwivedi_guided: true,
+                        pdf: 0.3,
+                        throughput: Rgb::ONE,
+                    },
+                    nee: None,
+                    mis_weight: 1.0,
+                }],
+                subsurface_exits: vec![SubsurfaceExit {
+                    position: Vec3::new(0.1, 0.0, 0.0),
+                    material_index: 0,
+                    mesh_index: 0,
+                    instance_index: None,
+                }],
+                miss: None,
+                emission: None,
+                opacity_pass_through: vec![OpacityPassThrough {
+                    position: Vec3::new(0.0, 0.0, 0.5),
+                    material_index: 0,
+                    opacity: 0.5,
+                    bounce: 0,
+                }],
+                terminate_reason: TerminateReason::Escaped,
+                radiance: Rgb::ONE,
+            }],
+        }));
+        let _ = view(&state);
+        state.inspector_tab = InspectorTab::Material;
+        let _ = view(&state);
+        state.inspector_tab = InspectorTab::Render;
+        let _ = view(&state);
+        state.inspector_tab = InspectorTab::Diagnostics;
+        let _ = view(&state);
     }
 }
