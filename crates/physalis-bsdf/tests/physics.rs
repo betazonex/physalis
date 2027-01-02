@@ -7056,3 +7056,205 @@ fn thin_film_narrow_cone_subsurface_and_coated_sheet() {
         );
     }
 }
+
+#[test]
+fn thin_film_coat_boundary_interior_fuzz_and_flat_mix_reachability() {
+    // Coat mirror/legs and smooth thin-sheet cavity share precise_abs_z at coat_ior=0.0059.
+    {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: true,
+            specular_roughness: 0.0,
+            transmission_weight: 1.0,
+            coat_weight: 1.0,
+            coat_darkening: 0.0,
+            coat_ior: 0.0059,
+            ..OpenPbrParams::default()
+        });
+        let wo = Vec3::new(0.005_899_999_3, 0.0, 0.999_982_6);
+        let mut refl_sum = [0.0_f64; 3];
+        let mut trans_sum = [0.0_f64; 3];
+        let mut refl_draws = 0_u32;
+        let mut trans_draws = 0_u32;
+        let trials = 4096_u32;
+        for i in 0..trials {
+            let mut rng = SobolSampler::new([71, 72], i, 17);
+            let sample = bsdf.sample(wo, rng.next_1d(), rng.next_2d()).unwrap();
+            assert!(sample.is_delta);
+            assert!(sample.pdf > 0.0);
+            let val = sample.value.to_array();
+            for c in 0..3 {
+                let contrib = f64::from(val[c]) / f64::from(sample.pdf);
+                if sample.wi.z > 0.0 {
+                    refl_sum[c] += contrib;
+                } else {
+                    trans_sum[c] += contrib;
+                }
+            }
+            if sample.wi.z > 0.0 {
+                refl_draws += 1;
+            } else {
+                trans_draws += 1;
+            }
+        }
+        let refl_est = refl_sum.map(|v| v / f64::from(trials));
+        let trans_est = trans_sum.map(|v| v / f64::from(trials));
+        let total_est: [f64; 3] = std::array::from_fn(|c| refl_est[c] + trans_est[c]);
+        let theta = wo.x.atan2(wo.z);
+        let events = delta_events(&bsdf, theta);
+        let event_sum = events
+            .iter()
+            .fold(Rgb::ZERO, |acc, e| acc + e.weight)
+            .to_array();
+        let mut max_recip = 0.0_f32;
+        let mut max_pdf_err = 0.0_f32;
+        for i in 0..512_u32 {
+            let mut rng = SobolSampler::new([73, 74], i, 0);
+            let a = sphere(rng.next_2d());
+            let b = sphere(rng.next_2d());
+            let fwd = bsdf.eval(a, b).to_array();
+            let rev = bsdf.eval(b, a).to_array();
+            for c in 0..3 {
+                max_recip = max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+            }
+            if let Some(sample) = bsdf.sample(a, rng.next_1d(), rng.next_2d())
+                && !sample.is_delta
+            {
+                let pdf = bsdf.pdf(a, sample.wi);
+                max_pdf_err =
+                    max_pdf_err.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf).max(1.0));
+            }
+        }
+        println!(
+            "Coat critical boundary (coat_ior=0.0059, wo={wo:?}): refl_est={refl_est:?} ({refl_draws}), trans_est={trans_est:?} ({trans_draws}), total={total_est:?}, event_sum={event_sum:?}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}"
+        );
+        for c in 0..3 {
+            assert!(
+                (total_est[c] - 1.0).abs() < 1e-4,
+                "expected unit total mass at coat critical boundary, got {total_est:?}"
+            );
+            assert!(
+                (event_sum[c] - 1.0).abs() < 1e-5,
+                "expected unit delta_events sum, got {event_sum:?}"
+            );
+        }
+        assert!(max_recip < 1e-5, "coat boundary recip={max_recip}");
+        assert!(max_pdf_err < 1e-5, "coat boundary pdf_err={max_pdf_err}");
+    }
+
+    // InteriorFuzzLayer uses f64 critical brackets and survival cone on solid glass.
+    for film_ior in [0.0002_f32, 0.0003_f32] {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: false,
+            specular_roughness: 0.0,
+            transmission_weight: 1.0,
+            thin_film_weight: 1.0,
+            thin_film_ior: film_ior,
+            thin_film_thickness: 0.01,
+            fuzz_weight: 1.0,
+            fuzz_roughness: 1.0,
+            ..OpenPbrParams::default()
+        });
+        let wo = Vec3::new(0.01, 0.0, -0.99995).normalize();
+        let theta = PI - wo.x.atan2(-wo.z);
+        let report = white_furnace(&bsdf, &[theta, PI], 8192, 17).unwrap();
+        let a_tir = report.samples[0].directional_albedo.to_array();
+        let a_norm = report.samples[1].directional_albedo.to_array();
+        // Inside TIR, InteriorFuzzLayer must evaluate to exact zero.
+        assert_eq!(
+            bsdf.eval(wo, Vec3::new(0.0, 0.0, -1.0)),
+            Rgb::ZERO,
+            "film_ior={film_ior}: InteriorFuzzLayer leaked into TIR"
+        );
+        let mut max_recip = 0.0_f32;
+        let mut max_pdf_err = 0.0_f32;
+        for i in 0..1024_u32 {
+            let mut rng = SobolSampler::new([75, 76], i, 0);
+            let a = sphere(rng.next_2d());
+            let b = sphere(rng.next_2d());
+            let (fwd, rev) = if a.z.signum() == b.z.signum() {
+                (bsdf.eval(a, b).to_array(), bsdf.eval(b, a).to_array())
+            } else {
+                (
+                    bsdf.eval_with_mode(a, b, TransportMode::Importance)
+                        .to_array(),
+                    bsdf.eval(b, a).to_array(),
+                )
+            };
+            for c in 0..3 {
+                max_recip = max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+            }
+            if let Some(sample) = bsdf.sample(a, rng.next_1d(), rng.next_2d())
+                && !sample.is_delta
+            {
+                let pdf = bsdf.pdf(a, sample.wi);
+                max_pdf_err =
+                    max_pdf_err.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf).max(1.0));
+            }
+        }
+        println!(
+            "InteriorFuzz solid glass TIR (film_ior={film_ior}, 8192 spp, seed=17): tir_albedo={a_tir:?}, normal_albedo={a_norm:?}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}"
+        );
+        assert!(
+            report.conserves_energy(0.01),
+            "interior fuzz film_ior={film_ior}: {report:?}"
+        );
+        for ch in a_tir {
+            assert!(
+                (ch - 1.0).abs() < 1e-4,
+                "interior fuzz film_ior={film_ior} TIR albedo={a_tir:?}"
+            );
+        }
+        for ch in a_norm {
+            assert!(
+                (0.99..=1.01).contains(&ch),
+                "interior fuzz film_ior={film_ior} normal albedo={a_norm:?}"
+            );
+        }
+        assert!(max_recip < 1e-5, "interior fuzz recip={max_recip}");
+        assert!(max_pdf_err < 1e-5, "interior fuzz pdf_err={max_pdf_err}");
+    }
+
+    // Flattened (region, group) 24-bit grid makes covered mirror reachable at thin_film_weight=1e-10.
+    {
+        let bsdf = material(OpenPbrParams {
+            specular_ior: 1.0,
+            specular_roughness: 0.0,
+            thin_film_weight: 1e-10,
+            ..OpenPbrParams::default()
+        });
+        let wo = Vec3::Z;
+        let events = delta_events(&bsdf, 0.0);
+        let mirror_event = events
+            .iter()
+            .find(|e| e.lobe == LobeKind::SpecularReflection)
+            .expect("covered mirror delta event must exist");
+        assert!(mirror_event.weight.luminance() > 0.0);
+
+        let bin = (1.0_f64 / f64::from(1_u32 << 24)) as f32;
+        let mut hit_mirror = None;
+        let mut hit_diffuse = false;
+        let mut max_pdf_err = 0.0_f32;
+        for k in 0_u32..64 {
+            let u_lobe = k as f32 * bin;
+            let sample = bsdf.sample(wo, u_lobe, [0.5, 0.5]).unwrap();
+            if sample.is_delta && sample.lobe == LobeKind::SpecularReflection {
+                assert_eq!(sample.wi, wo);
+                assert_eq!(sample.value, mirror_event.weight);
+                assert!(sample.pdf > 0.0);
+                hit_mirror = Some((k, sample.pdf, sample.value.to_array()));
+            } else if !sample.is_delta {
+                hit_diffuse = true;
+                let queried = bsdf.pdf(wo, sample.wi);
+                max_pdf_err =
+                    max_pdf_err.max((sample.pdf - queried).abs() / sample.pdf.max(queried));
+                assert_eq!(sample.value, bsdf.eval(wo, sample.wi));
+            }
+        }
+        let (k, mirror_pdf, mirror_val) = hit_mirror.expect("covered mirror must be reachable");
+        println!(
+            "Flat (region, group) 24-bit grid (thin_film_weight=1e-10): hit covered mirror at bin={k}, pdf={mirror_pdf:.8e}, value={mirror_val:?}, hit_diffuse={hit_diffuse}, max_pdf_err={max_pdf_err:.8}"
+        );
+        assert!(hit_diffuse);
+        assert!(max_pdf_err < 1e-6);
+    }
+}

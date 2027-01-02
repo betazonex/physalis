@@ -206,7 +206,6 @@ impl Default for BsdfOptions {
 struct BareMix {
     bare: Box<OpenPbrBsdf>,
     weight: f32,
-    proposal: f32,
 }
 
 /// Validated OpenPBR core material with precomputed GGX directional albedos.
@@ -430,7 +429,6 @@ impl OpenPbrBsdf {
             bsdf.bare_mix = Some(BareMix {
                 bare: Box::new(bare),
                 weight: params.thin_film_weight,
-                proposal: region_proposal_probability(params.thin_film_weight),
             });
         } else {
             // Build the unfuzzed coat-sheet cavity first, then measure reciprocal
@@ -2790,15 +2788,13 @@ impl OpenPbrBsdf {
     }
 
     fn pdf_local(&self, side: Side, wo: Vec3, wi: Vec3) -> f32 {
-        let covered = self.pdf_region(side, wo, wi);
-        self.bare_mix.as_ref().map_or(covered, |mix| {
-            let p_covered = f64::from(mix.proposal);
-            let p_bare = 1.0 - p_covered;
-            positive_float(
-                p_bare * f64::from(mix.bare.pdf_region(side, wo, wi))
-                    + p_covered * f64::from(covered),
-            )
-        })
+        if let Some(mix) = &self.bare_mix {
+            let (cov_p, bare_p) = self.flat_mix_probabilities(mix, side, wo);
+            let cov_pdf = self.pdf_layers(side, wo, wi, cov_p);
+            let bare_pdf = mix.bare.pdf_layers(side, wo, wi, bare_p);
+            return positive_float(f64::from(cov_pdf) + f64::from(bare_pdf));
+        }
+        self.pdf_region(side, wo, wi)
     }
 
     fn pdf_region(&self, side: Side, wo: Vec3, wi: Vec3) -> f32 {
@@ -2975,35 +2971,26 @@ impl OpenPbrBsdf {
     ) -> Option<(BsdfSample, LobeValues)> {
         if let Some(mix) = &self.bare_mix {
             let weight = mix.weight;
-            let p_covered = mix.proposal;
-            let p_bare = 1.0 - p_covered;
             let (side, local) = sample_input(wo, u_lobe, u_dir)?;
-            let (mut sample, _) = if u_lobe < p_covered {
-                self.sample_region(wo, remap(u_lobe, p_covered), u_dir, mode)?
+            let (cov_p, bare_p) = self.flat_mix_probabilities(mix, side, local);
+            let (is_covered, group) = Self::select_flat(cov_p, bare_p, u_lobe)?;
+            let (mut sample, _) = if is_covered {
+                self.sample_group(side, local, group, u_dir, mode, cov_p)?
             } else {
                 mix.bare
-                    .sample_region(wo, remap(u_lobe - p_covered, p_bare), u_dir, mode)?
+                    .sample_group(side, local, group, u_dir, mode, bare_p)?
             };
             let values = if sample.is_delta {
-                let event = |bsdf: &Self| {
-                    bsdf.delta(
-                        side,
-                        local,
-                        sample.lobe,
-                        mode,
-                        bsdf.sampling_probabilities(side, local),
-                    )
-                    .filter(|(candidate, _)| candidate.pdf > 0.0 && candidate.wi == sample.wi)
-                    .map_or((0.0, LobeValues::default()), |(candidate, values)| {
-                        (candidate.pdf, values)
-                    })
+                let event = |bsdf: &Self, probs: [f32; 8]| {
+                    bsdf.delta(side, local, sample.lobe, mode, probs)
+                        .filter(|(candidate, _)| candidate.pdf > 0.0 && candidate.wi == sample.wi)
+                        .map_or((0.0, LobeValues::default()), |(candidate, values)| {
+                            (candidate.pdf, values)
+                        })
                 };
-                let (bare_pdf, bare_values) = event(&mix.bare);
-                let (covered_pdf, covered_values) = event(self);
-                sample.pdf = positive_float(
-                    f64::from(p_bare) * f64::from(bare_pdf)
-                        + f64::from(p_covered) * f64::from(covered_pdf),
-                );
+                let (bare_pdf, bare_values) = event(&mix.bare, bare_p);
+                let (covered_pdf, covered_values) = event(self, cov_p);
+                sample.pdf = positive_float(f64::from(bare_pdf) + f64::from(covered_pdf));
                 bare_values.blend(covered_values, weight)
             } else {
                 let wi = side.orient(direction(sample.wi)?);
@@ -3026,6 +3013,18 @@ impl OpenPbrBsdf {
         let (side, wo) = sample_input(wo, u_lobe, u_dir)?;
         let probabilities = self.sampling_probabilities(side, wo);
         let group = Self::select(probabilities, u_lobe)?;
+        self.sample_group(side, wo, group, u_dir, mode, probabilities)
+    }
+
+    fn sample_group(
+        &self,
+        side: Side,
+        wo: Vec3,
+        group: Group,
+        u_dir: [f32; 2],
+        mode: TransportMode,
+        probabilities: [f32; 8],
+    ) -> Option<(BsdfSample, LobeValues)> {
         let (wi, lobe) = match group {
             Group::Coat(u) => {
                 let coat = self.coat.as_ref()?;
@@ -3358,6 +3357,71 @@ impl OpenPbrBsdf {
             f64::from(interior_fuzz),
         ];
         group_probabilities(weights, weights.map(|weight| weight > 0.0))
+    }
+
+    fn slot_min_bins(&self, slot: usize) -> u32 {
+        match slot {
+            0 | 4 | 7 => 1,
+            1 if self.smooth => 1,
+            3 if self.coat.as_ref().is_some_and(|c| c.smooth) => 1,
+            _ => 16,
+        }
+    }
+
+    fn flat_mix_probabilities(&self, mix: &BareMix, side: Side, wo: Vec3) -> ([f32; 8], [f32; 8]) {
+        let cov = self.sampling_probabilities(side, wo);
+        let bare = mix.bare.sampling_probabilities(side, wo);
+        let w_cov = f64::from(mix.weight);
+        let w_bare = 1.0 - w_cov;
+        let mut weights = [0.0_f64; 16];
+        let mut min_bins = [0_u32; 16];
+        for i in 0..8 {
+            if cov[i] > 0.0 {
+                weights[i] = w_cov * f64::from(cov[i]);
+                min_bins[i] = self.slot_min_bins(i);
+            }
+            if bare[i] > 0.0 {
+                weights[8 + i] = w_bare * f64::from(bare[i]);
+                min_bins[8 + i] = mix.bare.slot_min_bins(i);
+            }
+        }
+        let flat = group_probabilities_min_bins(weights, min_bins);
+        (
+            std::array::from_fn(|i| flat[i]),
+            std::array::from_fn(|i| flat[8 + i]),
+        )
+    }
+
+    fn group_for_slot(slot: usize, u_remapped: f32) -> Group {
+        match slot {
+            0 => Group::Diffuse,
+            1 => Group::Metal(u_remapped),
+            2 => Group::Dielectric(u_remapped),
+            3 => Group::Coat(u_remapped),
+            4 => Group::Fuzz(u_remapped),
+            5 => Group::CoatSheet(u_remapped),
+            6 => Group::SheetFuzz(u_remapped),
+            _ => Group::InteriorFuzz,
+        }
+    }
+
+    fn select_flat(cov_p: [f32; 8], bare_p: [f32; 8], u: f32) -> Option<(bool, Group)> {
+        let mut edge = 0.0_f32;
+        let mut last_active = None;
+        for k in 0..16 {
+            let p = if k < 8 { cov_p[k] } else { bare_p[k - 8] };
+            if p <= 0.0 {
+                continue;
+            }
+            let next = edge + p;
+            last_active = Some((k, edge, p));
+            if u < next {
+                return Some((k < 8, Self::group_for_slot(k % 8, remap(u - edge, p))));
+            }
+            edge = next;
+        }
+        let (k, edge, p) = last_active?;
+        Some((k < 8, Self::group_for_slot(k % 8, remap(u - edge, p))))
     }
 
     fn select(
@@ -4090,20 +4154,20 @@ impl ElevationCdf {
 
 // The sampler supplies a 24-bit uniform. Store interval widths on that
 // same grid so that the branch boundaries and reported probabilities agree.
-fn group_probabilities<const N: usize>(weights: [f64; N], active: [bool; N]) -> [f32; N] {
+fn group_probabilities_min_bins<const N: usize>(weights: [f64; N], min_bins: [u32; N]) -> [f32; N] {
     const BINS: u32 = 1 << 24;
-    let count = active.into_iter().filter(|&value| value).count() as u32;
+    let reserved_total: u32 = min_bins.into_iter().sum();
     let sum = weights.iter().sum::<f64>();
-    let remaining = f64::from(BINS - count);
-    let last = active.iter().rposition(|&value| value);
+    let remaining = f64::from(BINS - reserved_total);
+    let last = min_bins.iter().rposition(|&bins| bins > 0);
     let mut cumulative = 0.0;
-    let mut edge = 0;
-    let mut reserved = 0;
+    let mut edge = 0_u32;
+    let mut reserved = 0_u32;
     std::array::from_fn(|i| {
-        if !active[i] {
+        if min_bins[i] == 0 {
             return 0.0;
         }
-        reserved += 1;
+        reserved += min_bins[i];
         cumulative += weights[i];
         let next = if Some(i) == last {
             BINS
@@ -4118,9 +4182,8 @@ fn group_probabilities<const N: usize>(weights: [f64; N], active: [bool; N]) -> 
     })
 }
 
-fn region_proposal_probability(weight: f32) -> f32 {
-    let w = f64::from(weight);
-    group_probabilities([w, 1.0 - w], [true, true])[0]
+fn group_probabilities<const N: usize>(weights: [f64; N], active: [bool; N]) -> [f32; N] {
+    group_probabilities_min_bins(weights, active.map(u32::from))
 }
 
 const MAX_REMAPPED_UNIFORM: f32 = 1.0_f32.next_down();
@@ -4661,15 +4724,13 @@ impl DielectricFuzzLayer {
 /// rays leaving a solid transmissive material are screened by exterior fuzz.
 #[derive(Debug, Clone)]
 struct InteriorFuzzLayer {
-    cosines: Box<[f32]>,
+    cosines: Box<[f64]>,
     azimuths: Box<[f32]>,
     deficit: Box<[Rgb]>,
     mean: Rgb,
     color: Rgb,
-    mu_min: f32,
-    bin_edges: Box<[f32]>,
-    bin_cdf: Box<[f64]>,
-    bin_pdf_scale: Box<[f32]>,
+    mu_min: f64,
+    elevation_cdf: Option<ElevationCdf>,
 }
 
 impl InteriorFuzzLayer {
@@ -4689,8 +4750,8 @@ impl InteriorFuzzLayer {
         } else {
             32
         };
-        let mut cosines: Vec<f32> = (0..=elev_count)
-            .map(|i| (i as f32 / elev_count as f32).powi(2).max(1e-7))
+        let mut cosines: Vec<f64> = (0..=elev_count)
+            .map(|i| (i as f64 / elev_count as f64).powi(2).max(1e-7))
             .collect();
         let mut critical: Vec<f64> = Interface::critical_cosine(eta_int).into_iter().collect();
         if let Some(optics) = bsdf.thin.as_deref() {
@@ -4702,26 +4763,44 @@ impl InteriorFuzzLayer {
         {
             critical.extend(Interface::critical_cosine(coat.eta * eta_int));
         }
-        let brackets = critical_brackets(critical.clone());
+        let brackets = critical_brackets_f64(critical.clone());
         for &(mu_c, lo, hi) in &brackets {
             cosines.push(lo);
             cosines.push(hi);
+            let cap = (1.0 - mu_c).max(0.0);
             if is_delta_only {
-                for offset in [1e-4_f32, 5e-4, 2e-3, 1e-2, 3e-2] {
-                    cosines.push((lo - offset).max(1e-7));
-                    cosines.push((hi + offset).min(1.0));
-                }
-                let span = (1.0 - mu_c).max(0.0);
-                for k in 1..24 {
-                    let t = k as f64 / 24.0;
-                    let knot = (mu_c + span * t * t) as f32;
-                    if knot > 1e-7 && knot < 1.0 {
-                        cosines.push(knot);
+                if cap < 1e-2 {
+                    for offset in [cap, 4.0 * cap, 16.0 * cap, 1e-3, 1e-2] {
+                        cosines.push((lo - offset).max(1e-7));
+                    }
+                    for k in 1..24 {
+                        let t = k as f64 / 24.0;
+                        let knot = hi + cap * t * t;
+                        if knot > 1e-7 && knot < 1.0 {
+                            cosines.push(knot);
+                        }
+                    }
+                } else {
+                    for offset in [1e-4_f64, 5e-4, 2e-3, 1e-2, 3e-2] {
+                        cosines.push((lo - offset).max(1e-7));
+                        cosines.push((hi + offset).min(1.0));
+                    }
+                    for k in 1..24 {
+                        let t = k as f64 / 24.0;
+                        let knot = mu_c + cap * t * t;
+                        if knot > 1e-7 && knot < 1.0 {
+                            cosines.push(knot);
+                        }
                     }
                 }
             } else {
-                let width = bsdf.ggx.narrow_alpha() * (1.0 - lo * lo).max(0.0).sqrt();
-                let mut offset = (width * 0.2).clamp(1e-5, 2e-3);
+                let width = f64::from(bsdf.ggx.narrow_alpha()) * (1.0 - lo * lo).max(0.0).sqrt();
+                let min_step = if cap < 1e-2 {
+                    (0.125 * cap).max(1e-12)
+                } else {
+                    1e-5
+                };
+                let mut offset = (width * 0.2).clamp(min_step, 2e-3);
                 while offset < 0.06 {
                     cosines.push((lo - offset).max(1e-7));
                     cosines.push((hi + offset).min(1.0));
@@ -4729,7 +4808,7 @@ impl InteriorFuzzLayer {
                 }
             }
         }
-        cosines.sort_unstable_by(f32::total_cmp);
+        cosines.sort_unstable_by(f64::total_cmp);
         cosines.dedup();
         let azimuths: Box<[f32]> = if anisotropic {
             (0..=4).map(|i| quadrant * i as f32 / 4.0).collect()
@@ -4739,7 +4818,18 @@ impl InteriorFuzzLayer {
         let columns = azimuths.len();
         let axes: Vec<(f32, f32)> = azimuths.iter().map(|phi| phi.sin_cos()).collect();
         let mu_min = if is_delta_only {
-            Interface::critical_cosine(eta_int).map_or(0.0, |m| (m as f32).next_down().max(0.0))
+            let mut cut = Interface::critical_cosine(eta_int).unwrap_or(0.0);
+            if let Some(optics) = bsdf.thin.as_deref() {
+                cut = cut.max(optics.survival_cone_min(eta_int, true));
+            }
+            if let Some(coat) = bsdf
+                .coat
+                .as_deref()
+                .filter(|c| c.smooth && c.weight >= 1.0 && c.eta != 1.0)
+            {
+                cut = cut.max(Interface::critical_cosine(coat.eta * eta_int).unwrap_or(0.0));
+            }
+            if cut > 0.0 { cut } else { 0.0 }
         } else {
             0.0
         };
@@ -4845,26 +4935,30 @@ impl InteriorFuzzLayer {
         };
         let disks = &visible_disks()[..disk_count];
         let inv_disks = (disk_count as f32).recip();
-        let eval_row = |mu: f32| -> Vec<Rgb> {
-            let radius = (1.0 - mu * mu).sqrt();
+        let eval_row = |mu: f64| -> Vec<Rgb> {
+            let radius = (1.0 - mu * mu).max(0.0).sqrt();
             let mut row = Vec::with_capacity(columns);
             for &(sin, cos) in &axes {
-                let wo = Vec3::new(radius * cos, radius * sin, mu);
-                let wo_d = DVec3::new(
-                    f64::from(radius) * f64::from(cos),
-                    f64::from(radius) * f64::from(sin),
-                    f64::from(mu),
-                )
-                .normalize();
+                let wo_d =
+                    DVec3::new(radius * f64::from(cos), radius * f64::from(sin), mu).normalize();
+                let wo = wo_d.as_vec3();
                 let mut total = Rgb::ZERO;
                 if is_delta_only {
-                    let interface = Interface::new(f64::from(mu), eta_int);
-                    if interface.transmitted_cosine > 0.0 {
-                        let wi = interface.refract(wo, Vec3::Z, eta_int);
-                        let t_delta = bsdf
-                            .delta_values_unfuzzed(Side(true), wo, wi, interface.reflectance, 1.0)
-                            .transmission;
-                        total += t_delta * fuzz.energy(interface.transmitted_cosine as f32);
+                    if mu_min == 0.0 || mu > mu_min {
+                        let interface = Interface::new(mu, eta_int);
+                        if interface.transmitted_cosine > 0.0 {
+                            let wi = interface.refract(wo, Vec3::Z, eta_int);
+                            let t_delta = bsdf
+                                .delta_values_unfuzzed(
+                                    Side(true),
+                                    wo,
+                                    wi,
+                                    interface.reflectance,
+                                    1.0,
+                                )
+                                .transmission;
+                            total += t_delta * fuzz.energy(interface.transmitted_cosine as f32);
+                        }
                     }
                 } else {
                     let sampler = bsdf.ggx.visible_sampler(wo);
@@ -4910,7 +5004,7 @@ impl InteriorFuzzLayer {
             }
             row
         };
-        let eval_many = |mus: &[f32]| -> Vec<Vec<Rgb>> {
+        let eval_many = |mus: &[f64]| -> Vec<Vec<Rgb>> {
             if !is_delta_only && lanes > 1 && mus.len() >= 8 {
                 let chunk = mus.len().div_ceil(lanes);
                 let eval_ref = &eval_row;
@@ -4940,11 +5034,12 @@ impl InteriorFuzzLayer {
                 if added_total >= 16 {
                     break;
                 }
-                let mut candidates: Vec<(usize, f32)> = Vec::new();
+                let mut candidates: Vec<(usize, f64)> = Vec::new();
                 for i in 0..cosines.len() - 1 {
                     let lo = cosines[i];
                     let hi = cosines[i + 1];
-                    if hi - lo <= 1e-5 {
+                    let min_span = if 1.0 - hi < 1e-3 { 1e-12 } else { 1e-5 };
+                    if hi - lo <= min_span {
                         continue;
                     }
                     let steep = (0..columns).any(|j| {
@@ -4962,7 +5057,7 @@ impl InteriorFuzzLayer {
                 if candidates.is_empty() {
                     break;
                 }
-                let mid_mus: Vec<f32> = candidates.iter().map(|&(_, m)| m).collect();
+                let mid_mus: Vec<f64> = candidates.iter().map(|&(_, m)| m).collect();
                 let mid_rows = eval_many(&mid_mus);
                 let mut to_insert = Vec::new();
                 for ((idx, mid), mid_row) in candidates.into_iter().zip(mid_rows) {
@@ -5007,7 +5102,7 @@ impl InteriorFuzzLayer {
             deficit.extend(row);
         }
 
-        let mut mean = Rgb::ZERO;
+        let mut mean_acc = [0.0_f64; 3];
         for (i, pair) in cosines.windows(2).enumerate() {
             let [a, b] = [pair[0], pair[1]];
             if mu_min > 0.0 && b <= mu_min {
@@ -5017,28 +5112,24 @@ impl InteriorFuzzLayer {
                 let az_weight = if columns == 1 {
                     1.0
                 } else {
-                    (azimuths[(j + 1).min(columns - 1)] - azimuths[j.saturating_sub(1)])
-                        / (2.0 * quadrant)
+                    f64::from(azimuths[(j + 1).min(columns - 1)] - azimuths[j.saturating_sub(1)])
+                        / (2.0 * f64::from(quadrant))
                 };
-                mean += (deficit[i * columns + j] * (2.0 * a + b)
-                    + deficit[(i + 1) * columns + j] * (a + 2.0 * b))
-                    * ((b - a) * az_weight / 3.0);
+                let scale = (b - a) * az_weight / 3.0;
+                let w_lo = (2.0 * a + b) * scale;
+                let w_hi = (a + 2.0 * b) * scale;
+                let dl = deficit[i * columns + j].to_array();
+                let dh = deficit[(i + 1) * columns + j].to_array();
+                for c in 0..3 {
+                    mean_acc[c] += f64::from(dl[c]) * w_lo + f64::from(dh[c]) * w_hi;
+                }
             }
         }
+        let mean = Rgb::from_array(mean_acc.map(|v| v as f32));
         if mean == Rgb::ZERO {
             return None;
         }
 
-        let mut bin_edges: Vec<f32> = Vec::with_capacity(cosines.len() + 1);
-        bin_edges.push(mu_min);
-        for &mu in cosines.iter() {
-            if mu > mu_min && mu <= 1.0 {
-                bin_edges.push(mu);
-            }
-        }
-        if *bin_edges.last().unwrap() < 1.0 {
-            bin_edges.push(1.0);
-        }
         let mut layer = Self {
             cosines,
             azimuths,
@@ -5046,67 +5137,27 @@ impl InteriorFuzzLayer {
             mean,
             color: fuzz.color,
             mu_min,
-            bin_edges: Box::default(),
-            bin_cdf: Box::default(),
-            bin_pdf_scale: Box::default(),
+            elevation_cdf: None,
         };
-        let num_bins = bin_edges.len().saturating_sub(1);
-        let mut bin_weights = Vec::with_capacity(num_bins);
-        let mut total_weight = 0.0_f64;
-        for pair in bin_edges.windows(2) {
-            let [a, b] = [pair[0], pair[1]];
-            let d_mu2 = (f64::from(b) * f64::from(b) - f64::from(a) * f64::from(a)).max(0.0);
-            let mut avg_d = 0.0_f64;
-            for &frac in &[0.25_f64, 0.75] {
-                let mu_s = (f64::from(a) * f64::from(a) + frac * d_mu2)
-                    .sqrt()
-                    .clamp(1e-7, 1.0) as f32;
-                let rad = (1.0 - mu_s * mu_s).sqrt();
-                let mut row_max = 0.0_f32;
-                for &(sin, cos) in &axes {
-                    let w = Vec3::new(rad * cos, rad * sin, mu_s);
-                    let d = multiply_color(layer.color, layer.at(w))
-                        .to_array()
-                        .into_iter()
-                        .fold(0.0_f32, f32::max);
-                    row_max = row_max.max(d);
-                }
-                avg_d += 0.5 * f64::from(row_max);
+        let elevation_cdf = ElevationCdf::from_knots(&layer.cosines, mu_min, 0.01, |mu| {
+            let rad = (1.0 - mu * mu).max(0.0).sqrt();
+            let mut row_max = 0.0_f64;
+            for &(sin, cos) in &axes {
+                let w = DVec3::new(rad * f64::from(cos), rad * f64::from(sin), mu).as_vec3();
+                let d = multiply_color(layer.color, layer.at(w))
+                    .to_array()
+                    .into_iter()
+                    .fold(0.0_f32, f32::max);
+                row_max = row_max.max(f64::from(d));
             }
-            let w = d_mu2 * (avg_d + 1e-4);
-            bin_weights.push((w, d_mu2));
-            total_weight += w;
-        }
-        let mut bin_cdf = Vec::with_capacity(num_bins + 1);
-        let mut bin_pdf_scale = Vec::with_capacity(num_bins);
-        bin_cdf.push(0.0);
-        let mut accum = 0.0_f64;
-        for (w, d_mu2) in bin_weights {
-            let prob = if total_weight > 0.0 {
-                w / total_weight
-            } else {
-                0.0
-            };
-            accum += prob;
-            bin_cdf.push(accum);
-            let scale_k = if d_mu2 > 0.0 {
-                (prob / (f64::from(PI) * d_mu2)) as f32
-            } else {
-                0.0
-            };
-            bin_pdf_scale.push(scale_k);
-        }
-        if let Some(last) = bin_cdf.last_mut() {
-            *last = 1.0;
-        }
-        layer.bin_edges = bin_edges.into_boxed_slice();
-        layer.bin_cdf = bin_cdf.into_boxed_slice();
-        layer.bin_pdf_scale = bin_pdf_scale.into_boxed_slice();
+            row_max
+        });
+        layer.elevation_cdf = elevation_cdf;
         Some(layer)
     }
 
     fn at(&self, w: Vec3) -> Rgb {
-        let mu = w.z.abs();
+        let mu = precise_abs_z(w);
         if self.mu_min > 0.0 && mu <= self.mu_min {
             return Rgb::ZERO;
         }
@@ -5116,7 +5167,7 @@ impl InteriorFuzzLayer {
             .clamp(1, self.cosines.len() - 1);
         let lower = upper - 1;
         let t = ((mu - self.cosines[lower]) / (self.cosines[upper] - self.cosines[lower]))
-            .clamp(0.0, 1.0);
+            .clamp(0.0, 1.0) as f32;
         let columns = self.azimuths.len();
         if columns == 1 {
             return self.deficit[lower] + (self.deficit[upper] - self.deficit[lower]) * t;
@@ -5154,38 +5205,21 @@ impl InteriorFuzzLayer {
         if wi.z <= 0.0 {
             return 0.0;
         }
-        let mu = wi.z;
+        if let Some(cdf) = &self.elevation_cdf {
+            return cdf.pdf(wi);
+        }
+        let mu = precise_abs_z(wi);
         if self.mu_min > 0.0 && mu <= self.mu_min {
             return 0.0;
         }
-        if !self.bin_pdf_scale.is_empty() {
-            let idx = self
-                .bin_edges
-                .partition_point(|&e| e < mu)
-                .saturating_sub(1)
-                .min(self.bin_pdf_scale.len() - 1);
-            return mu * self.bin_pdf_scale[idx];
-        }
-        mu / PI
+        (mu / std::f64::consts::PI) as f32
     }
 
     fn sample(&self, u_dir: [f32; 2]) -> Vec3 {
-        if !self.bin_pdf_scale.is_empty() {
-            let target = f64::from(u_dir[0].clamp(0.0, 1.0 - f32::EPSILON));
-            let upper = self
-                .bin_cdf
-                .partition_point(|&c| c <= target)
-                .clamp(1, self.bin_pdf_scale.len());
-            let idx = upper - 1;
-            let lo_cdf = self.bin_cdf[idx];
-            let span = (self.bin_cdf[upper] - lo_cdf).max(1e-12);
-            let t = ((target - lo_cdf) / span).clamp(0.0, 1.0);
-            let a = f64::from(self.bin_edges[idx]);
-            let b = f64::from(self.bin_edges[upper]);
-            let mu = (a * a + t * (b * b - a * a)).sqrt().clamp(1e-7, 1.0) as f32;
-            let radius = (1.0 - mu * mu).max(0.0).sqrt();
-            let (sin, cos) = (std::f32::consts::TAU * u_dir[1]).sin_cos();
-            Vec3::new(radius * cos, radius * sin, mu)
+        if let Some(cdf) = &self.elevation_cdf {
+            cdf.sample(u_dir)
+        } else if self.mu_min > 0.0 {
+            ElevationCdf::cone(self.mu_min).sample(u_dir)
         } else {
             cosine_sample(u_dir)
         }

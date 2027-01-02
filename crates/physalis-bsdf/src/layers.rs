@@ -9,6 +9,7 @@ use crate::energy::{AlbedoTable, loss_shape};
 use crate::microfacet::{Ggx, Interface, cosine_sample, reflect, reflection_half};
 
 use crate::surface::{positive_float, positive_product};
+use crate::thin::precise_abs_z;
 
 pub(crate) const DELTA_ROUGHNESS: f32 = 1e-4;
 
@@ -53,7 +54,7 @@ impl Coat {
     pub fn mirror(&self, wo: Vec3) -> f32 {
         positive_product(
             self.weight,
-            Interface::new(f64::from(wo.z), self.eta).reflectance,
+            Interface::new(precise_abs_z(wo), self.eta).reflectance,
         )
     }
 
@@ -67,7 +68,7 @@ impl Coat {
 
     pub(crate) fn reflectance(&self, w: Vec3) -> f32 {
         self.energy.as_ref().map_or_else(
-            || Interface::new(f64::from(w.z.abs()), self.eta).reflectance,
+            || Interface::new(precise_abs_z(w), self.eta).reflectance,
             |table| {
                 let albedo = table.at(w);
                 (albedo.reflection + self.return_factor * albedo.loss).clamp(0.0, 1.0)
@@ -76,7 +77,7 @@ impl Coat {
     }
 
     fn leg_path_cosine(&self, w: Vec3) -> f64 {
-        let mu = f64::from(w.z.abs());
+        let mu = precise_abs_z(w);
         let cosine = Interface::new(mu, self.eta).transmitted_cosine;
         if self.smooth || self.eta >= 1.0 {
             cosine
@@ -95,7 +96,7 @@ impl Coat {
         if self.color == Rgb::ONE {
             return Rgb::ONE;
         }
-        let mu = f64::from(w.z.abs());
+        let mu = precise_abs_z(w);
         let cosine = self.leg_path_cosine(w);
         // Outside the escape cone (smooth coat TIR), the ray reflects internally
         // rather than being absorbed; bound the internal path length by |w.z|.
