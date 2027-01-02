@@ -6756,3 +6756,303 @@ fn thin_film_narrow_near_normal_critical_cone_conserves_energy() {
         assert!(max_pdf_err < 1e-5, "solid trans pdf_err={max_pdf_err}");
     }
 }
+
+#[test]
+fn thin_film_narrow_cone_delta_glass_and_metal_precision() {
+    // Smooth solid and thin-walled glass: wo just past thin_film_ior=0.0003 must return unit TIR.
+    let wo_tir = Vec3::new(0.00032, 0.0, 1.0).normalize();
+    for thin_walled in [false, true] {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: thin_walled,
+            transmission_weight: 1.0,
+            specular_roughness: 0.0,
+            thin_film_weight: 1.0,
+            thin_film_ior: 0.0003,
+            thin_film_thickness: 0.01,
+            ..OpenPbrParams::default()
+        });
+        let sample = bsdf.sample(wo_tir, 0.5, [0.5; 2]).unwrap();
+        println!(
+            "Smooth glass TIR (sheet={thin_walled}, wo=normalize(0.00032,0,1)): lobe={:?}, delta={}, pdf={}, value={:?}",
+            sample.lobe,
+            sample.is_delta,
+            sample.pdf,
+            sample.value.to_array()
+        );
+        assert!(sample.is_delta);
+        assert_eq!(sample.lobe, LobeKind::SpecularReflection);
+        assert!((sample.pdf - 1.0).abs() < 1e-6);
+        for ch in sample.value.to_array() {
+            assert!(
+                (ch - 1.0).abs() < 1e-5,
+                "sheet={thin_walled}: expected TIR 1.0, got {:?}",
+                sample.value.to_array()
+            );
+        }
+
+        // White furnace past critical angle at thin_film_ior=0.0002, theta=0.00022 rad.
+        let glass_0002 = material(OpenPbrParams {
+            geometry_thin_walled: thin_walled,
+            transmission_weight: 1.0,
+            specular_roughness: 0.0,
+            thin_film_weight: 1.0,
+            thin_film_ior: 0.0002,
+            thin_film_thickness: 0.01,
+            ..OpenPbrParams::default()
+        });
+        let report = white_furnace(&glass_0002, &[0.00022], 4096, 17).unwrap();
+        let a0 = report.samples[0].directional_albedo.to_array();
+        println!(
+            "Smooth glass TIR furnace (sheet={thin_walled}, film_ior=0.0002, theta=0.00022): albedo={a0:?}"
+        );
+        assert!(report.conserves_energy(0.01), "{report:?}");
+        for ch in a0 {
+            assert!(
+                (ch - 1.0).abs() < 1e-4,
+                "sheet={thin_walled}: expected 1.0, got {a0:?}"
+            );
+        }
+    }
+
+    // Rough and smooth metal: f64 cosine retention avoids premature TIR jump between x=0.00024 and x=0.00025.
+    let rough_metal = material(OpenPbrParams {
+        specular_roughness: 0.02,
+        base_metalness: 1.0,
+        base_color: [0.04; 3],
+        thin_film_weight: 1.0,
+        thin_film_ior: 0.0003,
+        thin_film_thickness: 0.01,
+        ..OpenPbrParams::default()
+    });
+    let eval_at = |x: f32| {
+        let wo = Vec3::new(x, 0.0, 1.0).normalize();
+        let wi = Vec3::new(-x, 0.0, 1.0).normalize();
+        rough_metal.eval(wo, wi).to_array()[0]
+    };
+    let r24 = eval_at(0.00024);
+    let r25 = eval_at(0.00025);
+    let r32 = eval_at(0.00032);
+    println!(
+        "Rough metal film eval (r=0.02, ior=0.0003): x=0.00024 -> {r24:.2}, x=0.00025 -> {r25:.2}, x=0.00032 -> {r32:.2}"
+    );
+    assert!(
+        r25 / r24 < 1.25 && r24 > 1e4 && r25 < 1e5,
+        "unexpected jump before critical boundary: r24={r24}, r25={r25}"
+    );
+    assert!(
+        r32 > 4e5,
+        "expected TIR past critical boundary at x=0.00032: r32={r32}"
+    );
+
+    let smooth_metal = material(OpenPbrParams {
+        specular_roughness: 0.0,
+        base_metalness: 1.0,
+        base_color: [0.04; 3],
+        thin_film_weight: 1.0,
+        thin_film_ior: 0.0003,
+        thin_film_thickness: 0.01,
+        ..OpenPbrParams::default()
+    });
+    let delta_at = |x: f32| {
+        let wo = Vec3::new(x, 0.0, 1.0).normalize();
+        smooth_metal
+            .sample(wo, 0.5, [0.5; 2])
+            .unwrap()
+            .value
+            .to_array()[0]
+    };
+    let s24 = delta_at(0.00024);
+    let s25 = delta_at(0.00025);
+    let s32 = delta_at(0.00032);
+    println!(
+        "Smooth metal film delta (r=0.0, ior=0.0003): x=0.00024 -> {s24:.6}, x=0.00025 -> {s25:.6}, x=0.00032 -> {s32:.6}"
+    );
+    assert!(
+        s25 / s24 < 1.25 && s25 < 0.2,
+        "unexpected smooth metal jump before critical boundary: s24={s24}, s25={s25}"
+    );
+    assert!(
+        (s32 - 1.0).abs() < 1e-5,
+        "expected smooth metal TIR past critical boundary: s32={s32}"
+    );
+}
+
+#[test]
+fn thin_film_narrow_cone_subsurface_and_coated_sheet() {
+    let spp = 131_072_u32;
+    let seed = 17_u64;
+    let angles = [0.0_f32];
+
+    // Bilateral thin-walled subsurface with narrow thin-film critical cone across smooth, mixed, and rough.
+    for roughness in [0.0_f32, 0.005_f32, 0.02_f32] {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: true,
+            base_color: [1.0; 3],
+            subsurface_weight: 1.0,
+            subsurface_color: [1.0; 3],
+            specular_roughness: roughness,
+            thin_film_weight: 1.0,
+            thin_film_ior: 0.0003,
+            thin_film_thickness: 0.01,
+            ..OpenPbrParams::default()
+        });
+        let report = white_furnace(&bsdf, &angles, spp, seed).unwrap();
+        let a0 = report.samples[0].directional_albedo.to_array();
+        let se0 = report.samples[0].standard_error.to_array();
+        let lobes = report.samples[0].directional_albedo_lobes;
+        let mut max_recip = 0.0_f32;
+        let mut max_pdf_err = 0.0_f32;
+        for i in 0..2048_u32 {
+            let mut rng = SobolSampler::new([61, 62], i, 0);
+            let wo = sphere(rng.next_2d());
+            let wi = sphere(rng.next_2d());
+            let fwd = bsdf.eval(wo, wi).to_array();
+            let rev = bsdf.eval(wi, wo).to_array();
+            for c in 0..3 {
+                max_recip = max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+            }
+            if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                && !sample.is_delta
+            {
+                let pdf = bsdf.pdf(wo, sample.wi);
+                max_pdf_err =
+                    max_pdf_err.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf).max(1.0));
+            }
+        }
+        println!(
+            "Thin-walled subsurface narrow cone (r={roughness}, film_ior=0.0003, spp={spp}, seed={seed}): 0deg={a0:?} (SE {se0:?}), sub={:?}, spec={:?}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+            lobes.subsurface.to_array(),
+            lobes.specular.to_array()
+        );
+        assert!(
+            report.conserves_energy(0.01),
+            "subsurface r={roughness}: {report:?}"
+        );
+        for ch in a0 {
+            assert!(
+                (0.99..=1.01).contains(&ch),
+                "subsurface r={roughness} out of [0.99, 1.01]: a0={a0:?}"
+            );
+        }
+        assert!(
+            max_recip < 1e-5,
+            "subsurface r={roughness} recip={max_recip}"
+        );
+        assert!(
+            max_pdf_err < 1e-5,
+            "subsurface r={roughness} pdf_err={max_pdf_err}"
+        );
+    }
+
+    // Verify +/-g hemisphere reachability is preserved with thin-film survival CDF active.
+    for g in [1.0_f32.next_down(), (-1.0_f32).next_up()] {
+        for roughness in [0.0_f32, 0.02_f32] {
+            let bsdf = material(OpenPbrParams {
+                geometry_thin_walled: true,
+                base_color: [1.0; 3],
+                subsurface_weight: 1.0,
+                subsurface_color: [1.0; 3],
+                subsurface_scatter_anisotropy: g,
+                specular_roughness: roughness,
+                thin_film_weight: 1.0,
+                thin_film_ior: 0.0003,
+                thin_film_thickness: 0.01,
+                ..OpenPbrParams::default()
+            });
+            let mut drew_r = false;
+            let mut drew_t = false;
+            for u0 in [0.0_f32, 0.5, 1.0 - f32::EPSILON, 1.0_f32.next_down()] {
+                let sample = bsdf.sample(Vec3::Z, 0.0, [u0, 0.5]).unwrap();
+                assert_eq!(sample.lobe, LobeKind::Subsurface);
+                let queried = bsdf.pdf(Vec3::Z, sample.wi);
+                assert!(
+                    (sample.pdf - queried).abs() / sample.pdf.max(queried).max(1.0) < 1e-5,
+                    "film sub g={g}, r={roughness}, u0={u0}: sample.pdf={} queried={queried}",
+                    sample.pdf
+                );
+                if sample.wi.z > 0.0 {
+                    drew_r = true;
+                } else if sample.wi.z < 0.0 {
+                    drew_t = true;
+                }
+            }
+            assert!(
+                drew_r && drew_t,
+                "film sub g={g}, r={roughness}: drew_r={drew_r}, drew_t={drew_t}"
+            );
+        }
+    }
+
+    // Coated smooth thin sheet cavity quadrature and proposal across narrow critical cones.
+    for film_ior in [0.0003_f32, 0.1_f32] {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: true,
+            base_color: [1.0; 3],
+            subsurface_weight: 0.0,
+            specular_roughness: 0.0,
+            coat_weight: 1.0,
+            coat_ior: 1.5,
+            coat_darkening: 0.0,
+            thin_film_weight: 1.0,
+            thin_film_ior: film_ior,
+            thin_film_thickness: 0.01,
+            ..OpenPbrParams::default()
+        });
+        let report = white_furnace(&bsdf, &angles, spp, seed).unwrap();
+        let a0 = report.samples[0].directional_albedo.to_array();
+        let se0 = report.samples[0].standard_error.to_array();
+        let normal_eval = bsdf.eval(Vec3::Z, Vec3::Z).to_array()[0];
+        let normal_pdf = bsdf.pdf(Vec3::Z, Vec3::Z);
+        let eval_pdf_ratio = normal_eval / normal_pdf;
+        let mut max_recip = 0.0_f32;
+        let mut max_pdf_err = 0.0_f32;
+        for i in 0..2048_u32 {
+            let mut rng = SobolSampler::new([63, 64], i, 0);
+            let wo = {
+                let w = sphere(rng.next_2d());
+                Vec3::new(w.x, w.y, w.z.abs().max(1e-4)).normalize()
+            };
+            let wi = {
+                let w = sphere(rng.next_2d());
+                Vec3::new(w.x, w.y, w.z.abs().max(1e-4)).normalize()
+            };
+            let fwd = bsdf.eval(wo, wi).to_array();
+            let rev = bsdf.eval(wi, wo).to_array();
+            for c in 0..3 {
+                max_recip = max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+            }
+            if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                && !sample.is_delta
+            {
+                let pdf = bsdf.pdf(wo, sample.wi);
+                max_pdf_err =
+                    max_pdf_err.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf).max(1.0));
+            }
+        }
+        println!(
+            "Coated smooth sheet narrow cone (film_ior={film_ior}, spp={spp}, seed={seed}): 0deg={a0:?} (SE {se0:?}), normal_eval={normal_eval:.2}, normal_pdf={normal_pdf:.2}, ratio={eval_pdf_ratio:.4}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}"
+        );
+        assert!(
+            report.conserves_energy(0.01),
+            "coated sheet film_ior={film_ior}: {report:?}"
+        );
+        for ch in a0 {
+            assert!(
+                (0.99..=1.01).contains(&ch),
+                "coated sheet film_ior={film_ior} out of [0.99, 1.01]: a0={a0:?}"
+            );
+        }
+        assert!(
+            normal_pdf > 0.0 && eval_pdf_ratio < 5.0,
+            "coated sheet film_ior={film_ior} unbounded eval/pdf: eval={normal_eval}, pdf={normal_pdf}"
+        );
+        assert!(
+            max_recip < 1e-5,
+            "coated sheet film_ior={film_ior} recip={max_recip}"
+        );
+        assert!(
+            max_pdf_err < 1e-5,
+            "coated sheet film_ior={film_ior} pdf_err={max_pdf_err}"
+        );
+    }
+}

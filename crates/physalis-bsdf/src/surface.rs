@@ -11,7 +11,8 @@ use crate::layers::{Coat, DELTA_ROUGHNESS, Fuzz, average_fresnel};
 use crate::microfacet::{Ggx, Interface, Refraction, cosine_sample, reflect, reflection_half};
 
 use crate::thin::{
-    CosineLookup, DirectionalTable, ThinOptics, critical_brackets, minimum, precise_abs_z, unit,
+    CosineLookup, DirectionalTable, ThinOptics, critical_brackets, critical_brackets_f64, minimum,
+    precise_abs_z, unit,
 };
 
 /// The material component selected by the sampler.
@@ -699,7 +700,7 @@ impl OpenPbrBsdf {
                         options.multiscatter,
                         false,
                         table_lanes,
-                        |cos| optics.metal_fresnel(cos as f32, metal, specular),
+                        |cos| optics.metal_fresnel(cos, metal, specular),
                     )
                 })
             };
@@ -946,7 +947,7 @@ impl OpenPbrBsdf {
                     |cos| optics.sheet_coefficients(cos, eta).1,
                     continuous,
                     |w| unit(Rgb::ONE - bsdf.thin_sheet_albedo(optics, w)),
-                    |w| optics.sheet_survival(f64::from(w.z.abs()), eta),
+                    |w| optics.sheet_survival(precise_abs_z(w), eta),
                     optics.critical_cosines(eta, false),
                     lanes,
                 );
@@ -1077,10 +1078,11 @@ impl OpenPbrBsdf {
     }
 
     fn smooth_sheet_deltas(&self, optics: &ThinOptics, side: Side, wo: Vec3) -> (Rgb, Rgb, Rgb) {
-        let (r_spec_full, _) = self.thin_coefficients(optics, side, f64::from(wo.z));
+        let mu = precise_abs_z(wo);
+        let (r_spec_full, _) = self.thin_coefficients(optics, side, mu);
         let r_spec = r_spec_full * (1.0 - optics.reflection_continuous);
         let r_metal = if self.smooth && self.metal_weight > 0.0 {
-            optics.metal_fresnel(wo.z, self.metal, self.specular) * self.metal_weight
+            optics.metal_fresnel(mu, self.metal, self.specular) * self.metal_weight
         } else {
             Rgb::ZERO
         };
@@ -1783,7 +1785,7 @@ impl OpenPbrBsdf {
                     unit(Rgb::ONE - self.thin_sheet_albedo(optics, wo)),
                     unit(Rgb::ONE - self.thin_sheet_albedo(optics, wi)),
                 );
-                let survival = optics.sheet_survival(f64::from(wo.z), self.ior[0]);
+                let survival = optics.sheet_survival(precise_abs_z(wo), self.ior[0]);
                 scale_color(
                     multiply_color(available, survival),
                     positive_product(optics.dielectric_weight, optics.transmission_weight),
@@ -1796,7 +1798,7 @@ impl OpenPbrBsdf {
                 multiply_color(self.transmission, available)
             };
         }
-        let (_, t) = self.thin_coefficients(optics, side, f64::from(wo.z));
+        let (_, t) = self.thin_coefficients(optics, side, precise_abs_z(wo));
         let mut value = t * (1.0 - optics.transmission_continuous);
         if optics.thin_walled || optics.reflection_continuous > 0.0 {
             value *= self.transmission_guard(optics, side, wo, wi);
@@ -1962,7 +1964,7 @@ impl OpenPbrBsdf {
                     lobes.specular = specular;
                 }
                 if let Some(table) = &optics.metal {
-                    let base_metal = (optics.metal_fresnel(cos as f32, self.metal, self.specular)
+                    let base_metal = (optics.metal_fresnel(cos, self.metal, self.specular)
                         * single
                         + self.directional_return(Some(table), wo, wi))
                         * self.metal_weight;
@@ -2354,39 +2356,6 @@ impl OpenPbrBsdf {
         (p, t)
     }
 
-    fn thin_diffuse_cone(&self, optics: &ThinOptics, side: Side) -> (f64, f32) {
-        let side = Self::thin_side(optics, side);
-        if optics.reflection_continuous == 1.0 || self.reflection_weight[side.index()] == 0.0 {
-            return (0.0, 0.0);
-        }
-        let eta = if optics.thin_walled {
-            optics.opaque_ior
-        } else {
-            self.thin_eta(optics, side)
-        };
-        let mut critical = optics.critical_cosines(eta, side.0);
-        critical.retain(|&mu| mu > 1e-7 && mu < 1.0);
-        critical.sort_unstable_by(|a, b| b.total_cmp(a));
-        for mu_c in critical {
-            let mu = mu_c.next_down().max(0.0);
-            let r = if optics.thin_walled {
-                optics.opaque_fresnel(mu, false)
-            } else {
-                optics.coefficients(mu, eta, side.0).0
-            };
-            if r == Rgb::ONE {
-                if optics.reflection_continuous == 0.0 {
-                    return (mu, 1.0);
-                }
-                if mu > 0.99 {
-                    return (mu, 0.5);
-                }
-                return (0.0, 0.0);
-            }
-        }
-        (0.0, 0.0)
-    }
-
     fn pdf_thin(
         &self,
         optics: &ThinOptics,
@@ -2400,24 +2369,14 @@ impl OpenPbrBsdf {
         let reflected = wi.z > 0.0;
         let [p_diff, p_sub_r, p_sub_t] = self.diffuse_branches;
         let sub_branch = if reflected { p_sub_r } else { p_sub_t };
-        let (mu_min, cone_prob) = self.thin_diffuse_cone(optics, side);
-        let reflected_diffuse_pdf = if reflected {
-            if cone_prob > 0.0 {
-                let mu = precise_abs_z(wi);
-                let cone_pdf = if mu > mu_min {
-                    let sin2_max = (1.0 - mu_min) * (1.0 + mu_min);
-                    (mu / (std::f64::consts::PI * sin2_max)) as f32
-                } else {
-                    0.0
-                };
-                cone_prob * cone_pdf + (1.0 - cone_prob) * (wi.z / PI)
-            } else {
-                wi.z / PI
-            }
-        } else {
-            0.0
-        };
-        let diffuse_pdf = diffuse * (p_diff * reflected_diffuse_pdf + sub_branch * wi.z.abs() / PI);
+        let dir_pdf = self
+            .thin_diffuse_layer
+            .as_ref()
+            .and_then(|layers| layers[side.index()].as_ref())
+            .and_then(|layer| layer.survival_cdf.as_ref())
+            .map_or_else(|| wi.z.abs() / PI, |cdf| cdf.pdf(wi));
+        let diff_branch = if reflected { p_diff } else { 0.0 };
+        let diffuse_pdf = diffuse * (diff_branch + sub_branch) * dir_pdf;
         let glossy = |ggx: Ggx| {
             [wi, flip_z(wi)]
                 .into_iter()
@@ -2543,25 +2502,30 @@ impl OpenPbrBsdf {
         let event = match group {
             Group::Diffuse => {
                 let [p_diff, p_sub_r, p_sub_t] = self.diffuse_branches;
-                if p_diff > 0.0 && u < p_diff {
-                    let u = remap(u, p_diff);
-                    let (mu_min, cone_prob) = self.thin_diffuse_cone(optics, side);
-                    let wi = if cone_prob == 1.0 {
-                        cosine_cone_sample_f64(mu_min, [u, v])
-                    } else if cone_prob > 0.0 && u < cone_prob {
-                        cosine_cone_sample_f64(mu_min, [remap(u, cone_prob), v])
-                    } else if cone_prob > 0.0 {
-                        cosine_sample([remap(u - cone_prob, 1.0 - cone_prob), v])
+                let survival_cdf = self
+                    .thin_diffuse_layer
+                    .as_ref()
+                    .and_then(|layers| layers[side.index()].as_ref())
+                    .and_then(|layer| layer.survival_cdf.as_ref());
+                let sample_dir = |u_remapped: f32| {
+                    if let Some(cdf) = survival_cdf {
+                        cdf.sample([u_remapped, v])
                     } else {
-                        cosine_sample([u, v])
-                    };
-                    (Some(wi), LobeKind::Diffuse)
+                        cosine_sample([u_remapped, v])
+                    }
+                };
+                if p_diff > 0.0 && u < p_diff {
+                    (Some(sample_dir(remap(u, p_diff))), LobeKind::Diffuse)
                 } else if p_sub_r > 0.0 && (u < p_diff + p_sub_r || p_sub_t == 0.0) {
-                    let wi = cosine_sample([remap(u - p_diff, p_sub_r), v]);
-                    (Some(wi), LobeKind::Subsurface)
+                    (
+                        Some(sample_dir(remap(u - p_diff, p_sub_r))),
+                        LobeKind::Subsurface,
+                    )
                 } else {
-                    let wi = flip_z(cosine_sample([remap(u - (p_diff + p_sub_r), p_sub_t), v]));
-                    (Some(wi), LobeKind::Subsurface)
+                    (
+                        Some(flip_z(sample_dir(remap(u - (p_diff + p_sub_r), p_sub_t)))),
+                        LobeKind::Subsurface,
+                    )
                 }
             }
             Group::Metal(_) if self.smooth => (None, LobeKind::Metallic),
@@ -3608,7 +3572,7 @@ impl OpenPbrBsdf {
             let (r_spec, r_metal, t_sheet) = self.smooth_sheet_deltas(optics, side, wo);
             let r_s = unit(r_spec + r_metal).to_array();
             let t_s = unit(t_sheet).to_array();
-            let f_coat = Interface::new(f64::from(wo.z), coat.eta).reflectance;
+            let f_coat = Interface::new(precise_abs_z(wo), coat.eta).reflectance;
             let t_leg = coat.leg_transmission(wo);
             let t_two = multiply_color(t_leg, t_leg).to_array();
             let a_leg = coat.leg_absorption(wo);
@@ -3679,12 +3643,13 @@ impl OpenPbrBsdf {
             values.transmission = self.transmitted_value(1.0 - f, scale);
         }
         if let Some(optics) = &self.thin {
-            let (r, _) = self.thin_coefficients(optics, side, f64::from(wo.z));
+            let mu = precise_abs_z(wo);
+            let (r, _) = self.thin_coefficients(optics, side, mu);
             if wi.z > 0.0 {
                 values.specular = r * (1.0 - optics.reflection_continuous);
                 if self.smooth && self.metal_weight > 0.0 {
                     values.metallic =
-                        optics.metal_fresnel(wo.z, self.metal, self.specular) * self.metal_weight;
+                        optics.metal_fresnel(mu, self.metal, self.specular) * self.metal_weight;
                 }
             } else {
                 values.transmission =
@@ -3730,7 +3695,7 @@ impl OpenPbrBsdf {
         let side = Side::new(wo);
         let wo = side.orient(wo);
         let eta = side.eta(self.ior[side.index()]);
-        let interface = Interface::new(f64::from(wo.z), eta);
+        let interface = Interface::new(precise_abs_z(wo), eta);
         if self.smooth
             || self
                 .thin
@@ -3795,14 +3760,15 @@ impl OpenPbrBsdf {
         [metal, dielectric, coat]: [f32; 3],
     ) -> (Vec3, f32, f64, f32) {
         let eta = side.eta(self.ior[side.index()]);
-        let interface = Interface::new(f64::from(wo.z), eta);
+        let mu = precise_abs_z(wo);
+        let interface = Interface::new(mu, eta);
         let t = if !side.0 && self.ior[0] == 1.0 && self.opaque_exterior_energy.is_some() {
             if self.transmits() { 0.5 } else { 0.0 }
         } else {
             let f_sel = if interface.reflectance == 1.0 {
                 1.0
             } else {
-                self.exterior_smooth_reflectance(side, f64::from(wo.z), interface.reflectance)
+                self.exterior_smooth_reflectance(side, mu, interface.reflectance)
             };
             self.transmission_probability(side, f_sel)
         };
@@ -3835,7 +3801,7 @@ impl OpenPbrBsdf {
         };
         let (wi, pdf, eta, fresnel) = if let Some(optics) = &self.thin {
             let eta = self.thin_eta(optics, side);
-            let interface = Interface::new(f64::from(wo.z), eta);
+            let interface = Interface::new(precise_abs_z(wo), eta);
             let [r, t, ..] = self.thin_events(optics, side, wo);
             if lobe == LobeKind::DielectricTransmission {
                 let (wi, eta) = if optics.thin_walled {
@@ -3973,22 +3939,153 @@ fn flip_z(w: Vec3) -> Vec3 {
     Vec3::new(w.x, w.y, -w.z)
 }
 
-fn cosine_cone_sample_f64(mu_min: f64, [u, v]: [f32; 2]) -> Vec3 {
-    let sin2_max = (1.0 - mu_min) * (1.0 + mu_min);
-    let r2 = (sin2_max * (1.0 - f64::from(u))).clamp(0.0, 1.0);
-    let z = (1.0 - r2).max(0.0).sqrt();
-    let radius = r2.sqrt();
-    let (sin, cos) = (std::f64::consts::TAU * f64::from(v)).sin_cos();
-    DVec3::new(radius * cos, radius * sin, z).as_vec3()
+#[derive(Debug, Clone)]
+struct ElevationCdf {
+    edges: Box<[f64]>,
+    cdf: Box<[f64]>,
+    pdf_scale: Box<[f64]>,
 }
 
-fn cosine_cone_sample(mu_min: f32, [u, v]: [f32; 2]) -> Vec3 {
-    let m2 = mu_min * mu_min;
-    let z_sq = (m2 + (1.0 - m2) * u).min(1.0);
-    let z = z_sq.sqrt();
-    let radius = (1.0 - z_sq).max(0.0).sqrt();
-    let (sin, cos) = (std::f32::consts::TAU * v).sin_cos();
-    Vec3::new(radius * cos, radius * sin, z)
+impl ElevationCdf {
+    fn cone(mu_min: f64) -> Self {
+        let mu_min = mu_min.clamp(0.0, 1.0_f64.next_down());
+        let sin2 = (1.0 - mu_min) * (1.0 + mu_min);
+        Self {
+            edges: Box::new([mu_min, 1.0]),
+            cdf: Box::new([0.0, 1.0]),
+            pdf_scale: Box::new([(std::f64::consts::PI * sin2).recip()]),
+        }
+    }
+
+    fn from_knots(
+        raw_knots: &[f64],
+        mu_lo: f64,
+        defensive_fraction: f64,
+        eval_weight: impl Fn(f64) -> f64,
+    ) -> Option<Self> {
+        let mu_lo = mu_lo.clamp(0.0, 1.0_f64.next_down());
+        let mut edges = Vec::with_capacity(raw_knots.len() + 2);
+        edges.push(mu_lo);
+        for &mu in raw_knots {
+            if mu > mu_lo && mu < 1.0 {
+                edges.push(mu);
+            }
+        }
+        edges.push(1.0);
+        edges.sort_unstable_by(f64::total_cmp);
+        edges.dedup_by(|a, b| (*b - *a).abs() <= 1e-15);
+        if *edges.last()? < 1.0 {
+            edges.push(1.0);
+        }
+        let num_bins = edges.len().checked_sub(1)?;
+        if num_bins == 0 {
+            return None;
+        }
+        let mut signals = Vec::with_capacity(num_bins);
+        let mut d_mu2s = Vec::with_capacity(num_bins);
+        let mut total_signal = 0.0_f64;
+        let mut total_d_mu2 = 0.0_f64;
+        for pair in edges.windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            let s2_a = (1.0 - a) * (1.0 + a);
+            let s2_b = (1.0 - b) * (1.0 + b);
+            let d_mu2 = (s2_a - s2_b).max(0.0);
+            let mut avg = 0.0_f64;
+            for frac in [0.25_f64, 0.75] {
+                let sin2 = (s2_a - frac * d_mu2).clamp(0.0, 1.0);
+                let mu = (1.0 - sin2).max(0.0).sqrt().clamp(1e-7, 1.0);
+                avg += 0.5 * eval_weight(mu).max(0.0);
+            }
+            let sig = d_mu2 * avg;
+            signals.push(sig);
+            d_mu2s.push(d_mu2);
+            total_signal += sig;
+            total_d_mu2 += d_mu2;
+        }
+        if total_d_mu2 <= 0.0 {
+            return None;
+        }
+        let def = defensive_fraction.clamp(0.0, 1.0);
+        let mut cdf = Vec::with_capacity(num_bins + 1);
+        let mut pdf_scale = Vec::with_capacity(num_bins);
+        cdf.push(0.0);
+        let mut accum = 0.0_f64;
+        for (sig, d_mu2) in signals.into_iter().zip(d_mu2s) {
+            let prob = if total_signal > 0.0 {
+                (1.0 - def) * (sig / total_signal) + def * (d_mu2 / total_d_mu2)
+            } else {
+                d_mu2 / total_d_mu2
+            };
+            accum += prob;
+            cdf.push(accum);
+            let scale = if d_mu2 > 0.0 {
+                prob / (std::f64::consts::PI * d_mu2)
+            } else {
+                0.0
+            };
+            pdf_scale.push(scale);
+        }
+        if let Some(last) = cdf.last_mut() {
+            *last = 1.0;
+        }
+        Some(Self {
+            edges: edges.into_boxed_slice(),
+            cdf: cdf.into_boxed_slice(),
+            pdf_scale: pdf_scale.into_boxed_slice(),
+        })
+    }
+
+    fn sample_with_weight(&self, [u, v]: [f32; 2]) -> (Vec3, f64) {
+        let target = f64::from(u);
+        let upper = self
+            .cdf
+            .partition_point(|&c| c <= target)
+            .clamp(1, self.pdf_scale.len());
+        let idx = upper - 1;
+        let lo_cdf = self.cdf[idx];
+        let span = (self.cdf[upper] - lo_cdf).max(f64::MIN_POSITIVE);
+        let t = ((target - lo_cdf) / span).clamp(0.0, 1.0);
+        let a = self.edges[idx];
+        let b = self.edges[upper];
+        let s2_a = (1.0 - a) * (1.0 + a);
+        let s2_b = (1.0 - b) * (1.0 + b);
+        let sin2 = (s2_a - t * (s2_a - s2_b)).clamp(0.0, 1.0);
+        let (mu, radius) = if sin2 > 1.0 - 1e-12 {
+            let mu = (1.0 - sin2).max(0.0).sqrt().max(1e-6);
+            (mu, (1.0 - mu * mu).sqrt())
+        } else {
+            ((1.0 - sin2).max(0.0).sqrt(), sin2.sqrt())
+        };
+        let (sin_phi, cos_phi) = (std::f64::consts::TAU * f64::from(v)).sin_cos();
+        let mut wi = DVec3::new(radius * cos_phi, radius * sin_phi, mu).as_vec3();
+        if self.edges[0] > 0.0 && precise_abs_z(wi) <= self.edges[0] {
+            let shrink = 1.0 - 4.0 * f32::EPSILON;
+            wi = Vec3::new(wi.x * shrink, wi.y * shrink, wi.z).normalize();
+        }
+        let weight = if self.pdf_scale[idx] > 0.0 {
+            (std::f64::consts::PI * self.pdf_scale[idx]).recip()
+        } else {
+            0.0
+        };
+        (wi, weight)
+    }
+
+    fn sample(&self, u_dir: [f32; 2]) -> Vec3 {
+        self.sample_with_weight(u_dir).0
+    }
+
+    fn pdf(&self, wi: Vec3) -> f32 {
+        let mu = precise_abs_z(wi);
+        if self.edges[0] > 0.0 && mu <= self.edges[0] {
+            return 0.0;
+        }
+        let idx = self
+            .edges
+            .partition_point(|&e| e < mu)
+            .saturating_sub(1)
+            .min(self.pdf_scale.len() - 1);
+        (mu * self.pdf_scale[idx]) as f32
+    }
 }
 
 // The sampler supplies a 24-bit uniform. Store interval widths on that
@@ -5411,6 +5508,7 @@ struct ThinDiffuseLayer {
     blocked: Box<[Rgb]>,
     harmonics: Option<Box<[[Rgb; DIFFUSE_HARMONICS - 1]]>>,
     average_deficit: Rgb,
+    survival_cdf: Option<ElevationCdf>,
 }
 
 struct ThinMomentSample {
@@ -5423,7 +5521,11 @@ struct ThinMomentSample {
 }
 
 impl ThinDiffuseLayer {
-    fn lambert_exact(mean_albedo: [f64; 3], mean_survival: [f64; 3]) -> Self {
+    fn lambert_exact(
+        mean_albedo: [f64; 3],
+        mean_survival: [f64; 3],
+        survival_cdf: Option<ElevationCdf>,
+    ) -> Self {
         let blocked_val = Rgb::from_array(mean_albedo.map(|v| v.clamp(0.0, 1.0) as f32));
         let deficit = Rgb::from_array(std::array::from_fn(|c| {
             (mean_albedo[c].clamp(0.0, 1.0) * mean_survival[c].clamp(0.0, 1.0)) as f32
@@ -5432,7 +5534,55 @@ impl ThinDiffuseLayer {
             blocked: vec![blocked_val; THIN_DIFFUSE_NODES + 1].into_boxed_slice(),
             harmonics: None,
             average_deficit: deficit,
+            survival_cdf,
         }
+    }
+
+    fn build_survival_cdf(
+        bsdf: &OpenPbrBsdf,
+        optics: &ThinOptics,
+        side: Side,
+        table: Option<&DirectionalTable>,
+    ) -> Option<ElevationCdf> {
+        let eta = if optics.thin_walled {
+            optics.opaque_ior
+        } else {
+            bsdf.thin_eta(optics, side)
+        };
+        let cone_min = optics.survival_cone_min(eta, side.0);
+        if cone_min <= 0.0 {
+            return None;
+        }
+        if optics.reflection_continuous == 0.0 {
+            return Some(ElevationCdf::cone(cone_min));
+        }
+        let mut knots = Vec::with_capacity(table.map_or(0, |t| t.cosines().len()) + 8);
+        if let Some(table) = table {
+            knots.extend_from_slice(table.cosines());
+        }
+        let lo = cone_min.next_down().max(1e-7);
+        let hi = cone_min.next_up().min(1.0);
+        knots.push(lo);
+        knots.push(hi);
+        let cap = (1.0 - cone_min).max(0.0);
+        if cap < 1e-2 {
+            for t in [0.25_f64, 0.5, 0.75] {
+                knots.push(hi + cap * t * t);
+            }
+        }
+        ElevationCdf::from_knots(&knots, 0.0, 0.05, |mu| {
+            let sin = (1.0 - mu * mu).max(0.0).sqrt();
+            let w = DVec3::new(sin, 0.0, mu).as_vec3();
+            let r = if optics.thin_walled {
+                bsdf.thin_opaque_albedo(optics, w)
+            } else {
+                bsdf.thin_albedo(optics, side, w)
+            };
+            (Rgb::ONE - r)
+                .to_array()
+                .into_iter()
+                .fold(0.0_f64, |acc, c| acc.max(f64::from(c)))
+        })
     }
 
     fn build(
@@ -5458,6 +5608,7 @@ impl ThinDiffuseLayer {
                 blocked,
                 harmonics: None,
                 average_deficit: Rgb::from_array([scalar.average_deficit; 3]),
+                survival_cdf: None,
             };
         }
         let table = if optics.thin_walled {
@@ -5465,6 +5616,7 @@ impl ThinDiffuseLayer {
         } else {
             optics.dielectric[side.index()].as_ref()
         };
+        let survival_cdf = Self::build_survival_cdf(bsdf, optics, side, table);
         if let Some(table) = table
             && optics.reflection_continuous == 1.0
         {
@@ -5491,7 +5643,7 @@ impl ThinDiffuseLayer {
                         mean_survival[c] += (1.0 - la) * wa + (1.0 - ra) * wb;
                     }
                 }
-                return Self::lambert_exact(mean_albedo, mean_survival);
+                return Self::lambert_exact(mean_albedo, mean_survival, survival_cdf);
             }
             let quadrature = Self::table_quadrature(table.cosines())
                 .into_iter()
@@ -5516,7 +5668,10 @@ impl ThinDiffuseLayer {
                     }
                 })
                 .collect::<Vec<_>>();
-            return Self::from_moments(roughness, table.is_anisotropic(), &quadrature, fuzz);
+            let mut layer =
+                Self::from_moments(roughness, table.is_anisotropic(), &quadrature, fuzz);
+            layer.survival_cdf = survival_cdf;
+            return layer;
         }
 
         let eta = if optics.thin_walled {
@@ -5551,7 +5706,7 @@ impl ThinDiffuseLayer {
                     mean_survival[c] += (1.0 - a) * weight;
                 }
             }
-            return Self::lambert_exact(mean_albedo, mean_survival);
+            return Self::lambert_exact(mean_albedo, mean_survival, survival_cdf);
         }
         let (a, b) = eon_coefficients(roughness);
         let blocked: Box<[Rgb]> = (0..=THIN_DIFFUSE_NODES)
@@ -5582,6 +5737,7 @@ impl ThinDiffuseLayer {
             blocked,
             harmonics: None,
             average_deficit: Rgb::ZERO,
+            survival_cdf,
         };
         let mut deficit = [0.0_f64; 3];
         for &(mu, _, r, weight, _, _) in &quadrature {
@@ -5650,6 +5806,7 @@ impl ThinDiffuseLayer {
             blocked: blocked.into_boxed_slice(),
             harmonics: harmonics.map(Vec::into_boxed_slice),
             average_deficit: Rgb::ZERO,
+            survival_cdf: None,
         };
         let mut deficit = [0.0_f64; 3];
         for sample in quadrature {
@@ -5865,10 +6022,10 @@ fn sheet_quadrature_nodes(
     let mut cuts: Vec<f64> = critical
         .iter()
         .copied()
-        .filter(|&mu| mu > 1e-7 && mu < 1.0 - 1e-7)
+        .filter(|&mu| mu > 1e-7 && mu < 1.0)
         .collect();
     cuts.sort_unstable_by(f64::total_cmp);
-    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    cuts.dedup_by(|a, b| (*b - *a).abs() <= 1e-15);
     let mut bounds = Vec::with_capacity(cuts.len() + 2);
     bounds.push(0.0);
     bounds.extend(cuts);
@@ -5890,11 +6047,11 @@ fn sheet_quadrature_nodes(
                 (start + span * t, span)
             };
             let w_mu = 2.0 * mu * jac * step;
-            let mu_f = (mu as f32).clamp(1e-7, 1.0);
-            let radius = (1.0 - mu_f * mu_f).sqrt();
+            let mu = mu.clamp(1e-7, 1.0);
+            let radius = (1.0 - mu * mu).max(0.0).sqrt();
             for (j, &(sin, cos)) in axes.iter().enumerate() {
                 nodes.push((
-                    Vec3::new(radius * cos, radius * sin, mu_f),
+                    DVec3::new(radius * f64::from(cos), radius * f64::from(sin), mu).as_vec3(),
                     w_mu * az_weights[j],
                 ));
             }
@@ -5962,7 +6119,7 @@ struct SheetFuzzContributor {
 
 #[derive(Debug, Clone)]
 struct ThinSheetFuzzLayer {
-    cosines: Box<[f32]>,
+    cosines: Box<[f64]>,
     azimuths: Box<[f32]>,
     contributors: Box<[SheetFuzzContributor]>,
     sample_trans_prob: f32,
@@ -5978,19 +6135,29 @@ impl ThinSheetFuzzLayer {
         let coat = bsdf.coat.as_deref();
         let coat_sheet = bsdf.coat_sheet_layer.as_deref();
         let all_critical = sheet_critical_cosines(bsdf, optics, coat);
-        let brackets = critical_brackets(all_critical.clone());
-        let mut cosines: Vec<f32> = (0..=elev_count)
-            .map(|i| (i as f32 / elev_count as f32).powi(2).max(1e-7))
+        let brackets = critical_brackets_f64(all_critical.clone());
+        let mut cosines: Vec<f64> = (0..=elev_count)
+            .map(|i| (i as f64 / elev_count as f64).powi(2).max(1e-7))
             .collect();
-        for &(_, lo, hi) in &brackets {
+        for &(mu_c, lo, hi) in &brackets {
             cosines.push(lo);
             cosines.push(hi);
-            for offset in [1e-4_f32, 5e-4, 2e-3, 8e-3, 3e-2] {
-                cosines.push((lo - offset).max(1e-7));
-                cosines.push((hi + offset).min(1.0));
+            let cap = (1.0 - mu_c).max(0.0);
+            if cap < 1e-2 {
+                for t in [0.25_f64, 0.5, 0.75] {
+                    cosines.push((hi + cap * t * t).min(1.0));
+                }
+                for offset in [cap, 4.0 * cap, 16.0 * cap, 1e-3, 1e-2] {
+                    cosines.push((lo - offset).max(1e-7));
+                }
+            } else {
+                for offset in [1e-4_f64, 5e-4, 2e-3, 8e-3, 3e-2] {
+                    cosines.push((lo - offset).max(1e-7));
+                    cosines.push((hi + offset).min(1.0));
+                }
             }
         }
-        cosines.sort_unstable_by(f32::total_cmp);
+        cosines.sort_unstable_by(f64::total_cmp);
         cosines.dedup();
         let cosines = cosines.into_boxed_slice();
         let azimuths: Box<[f32]> = if anisotropic {
@@ -6009,7 +6176,10 @@ impl ThinSheetFuzzLayer {
             let idx = (x as usize).min(255);
             survival_lut[idx] + (survival_lut[idx + 1] - survival_lut[idx]) * (x - idx as f32)
         };
-        let row_survivals: Vec<f32> = cosines.iter().map(|&mu| 1.0 - fuzz.energy(mu)).collect();
+        let row_survivals: Vec<f32> = cosines
+            .iter()
+            .map(|&mu| 1.0 - fuzz.energy(mu as f32))
+            .collect();
 
         let quad = sheet_quadrature_nodes(&all_critical, anisotropic, 96);
         let quad_survivals: Vec<f32> = quad.iter().map(|&(w, _)| survival_at(w.z)).collect();
@@ -6090,7 +6260,7 @@ impl ThinSheetFuzzLayer {
         });
         let metal_lut = has_metal.then(|| {
             CosineLookup::build(optics.critical_cosines(1.0, false), 256, |cos| {
-                optics.metal_fresnel(cos as f32, bsdf.metal, bsdf.specular) * bsdf.metal_weight
+                optics.metal_fresnel(cos, bsdf.metal, bsdf.specular) * bsdf.metal_weight
             })
         });
         let trans_lut = has_trans.then(|| {
@@ -6196,15 +6366,23 @@ impl ThinSheetFuzzLayer {
         } else {
             64_u32
         };
-        let diff_samples: Vec<(Vec3, Rgb, Rgb, Rgb, f32)> = if has_diff_or_sub {
+        let diff_cdf = diff_layer.and_then(|l| l.survival_cdf.as_ref());
+        let inv_diff_count = (diff_count as f64).recip();
+        let diff_samples: Vec<(Vec3, f32, Rgb, Rgb, Rgb, f32)> = if has_diff_or_sub {
             (0..diff_count)
                 .map(|k| {
-                    let wi = cosine_sample(SobolSampler::new([0, 0], k, 0x3b17).next_2d());
+                    let u_dir = SobolSampler::new([0, 0], k, 0x3b17).next_2d();
+                    let (wi, q_weight) = if let Some(cdf) = diff_cdf {
+                        cdf.sample_with_weight(u_dir)
+                    } else {
+                        (cosine_sample(u_dir), 1.0)
+                    };
+                    let w_sample = (q_weight * inv_diff_count) as f32;
                     let s_op = Rgb::ONE - bsdf.thin_opaque_albedo(optics, wi);
                     let tc = coat.map_or(Rgb::ONE, |c| c.leg_transmission(wi));
                     let b = diff_layer.map_or(Rgb::ZERO, |l| l.blocked_direction(wi));
                     let s_i = survival_at(wi.z);
-                    (wi, s_op, tc, b, s_i)
+                    (wi, w_sample, s_op, tc, b, s_i)
                 })
                 .collect()
         } else {
@@ -6219,12 +6397,14 @@ impl ThinSheetFuzzLayer {
             || (bsdf.smooth && bsdf.metal_weight > 0.0);
         let spec_ms_scale = self_spec_ms_scale(bsdf, optics);
 
-        let eval_row = |i: usize, mu: f32| -> Vec<[Rgb; 7]> {
-            let radius = (1.0 - mu * mu).sqrt();
+        let eval_row = |i: usize, mu: f64| -> Vec<[Rgb; 7]> {
+            let radius = (1.0 - mu * mu).max(0.0).sqrt();
             let s_o = row_survivals[i];
             let mut row = Vec::with_capacity(columns);
             for &(sin, cos) in &axes {
-                let wo = Vec3::new(radius * cos, radius * sin, mu);
+                let wo_d =
+                    DVec3::new(radius * f64::from(cos), radius * f64::from(sin), mu).normalize();
+                let wo = wo_d.as_vec3();
                 // Per-contributor fuzz deficits:
                 // 0=Coat(r), 1=Spec(r), 2=Metal(r), 3=Diffuse(r),
                 // 4=Subsurface(r), 5=Transmission(t), 6=Subsurface(t).
@@ -6249,12 +6429,6 @@ impl ThinSheetFuzzLayer {
 
                 // 1. Single-scatter specular + metal via shared GGX VNDF disks.
                 if refl_lut.is_some() || metal_lut.is_some() {
-                    let wo_d = DVec3::new(
-                        f64::from(radius) * f64::from(cos),
-                        f64::from(radius) * f64::from(sin),
-                        f64::from(mu),
-                    )
-                    .normalize();
                     let sampler = bsdf.ggx.visible_sampler(wo);
                     let masking = bsdf.ggx.outgoing_masking(wo);
                     let mut s_spec = Rgb::ZERO;
@@ -6304,12 +6478,6 @@ impl ThinSheetFuzzLayer {
 
                 // 2. Single-scatter sheet transmission via transmission_ggx VNDF disks.
                 if let Some(lut) = &trans_lut {
-                    let wo_d = DVec3::new(
-                        f64::from(radius) * f64::from(cos),
-                        f64::from(radius) * f64::from(sin),
-                        f64::from(mu),
-                    )
-                    .normalize();
                     let t_ggx = optics.transmission_ggx;
                     let sampler = t_ggx.visible_sampler(wo);
                     let masking = t_ggx.outgoing_masking(wo);
@@ -6465,7 +6633,7 @@ impl ThinSheetFuzzLayer {
 
                 // 6. Exact delta contribution (zero variance).
                 if has_any_delta {
-                    let f_wo = Interface::new(f64::from(wo.z), bsdf.ior[0]).reflectance;
+                    let f_wo = Interface::new(mu, bsdf.ior[0]).reflectance;
                     let v_r = bsdf.delta_values(Side(false), wo, reflect(wo, Vec3::Z), f_wo, 1.0);
                     fuzzed_all += (v_r.specular + v_r.coat) * s_o;
                     if bsdf.defer_sheet_fuzz {
@@ -6484,13 +6652,12 @@ impl ThinSheetFuzzLayer {
                     let s_op_wo = Rgb::ONE - bsdf.thin_opaque_albedo(optics, wo);
                     let b_wo = diff_layer.map_or(Rgb::ZERO, |l| l.blocked_direction(wo));
                     let avg_def = diff_layer.map_or(Rgb::ZERO, |l| l.average_deficit);
-                    let inv_d = (diff_samples.len() as f32).recip();
                     let mut sum_diff = Rgb::ZERO;
                     let mut sum_sub_r = Rgb::ZERO;
                     let mut sum_sub_t = Rgb::ZERO;
                     let mut sum_fz = Rgb::ZERO;
                     let mut sum_other = Rgb::ZERO;
-                    for &(wi, s_op_wi, tc_wi, b_wi, s_i) in &diff_samples {
+                    for &(wi, w_sample, s_op_wi, tc_wi, b_wi, s_i) in &diff_samples {
                         let surv = multiply_color(s_op_wo, s_op_wi);
                         let layer_ret = if bsdf.multiscatter && avg_def != Rgb::ZERO {
                             let bo = b_wo.to_array();
@@ -6527,7 +6694,7 @@ impl ThinSheetFuzzLayer {
                             let w_diff = multiply_color(
                                 multiply_color(scale_color(base, bsdf.diffuse_weight), surv),
                                 att_r,
-                            );
+                            ) * w_sample;
                             if bsdf.defer_sheet_fuzz {
                                 sum_fz += w_diff * s_o.min(s_i);
                                 if s_i < s_o {
@@ -6543,7 +6710,8 @@ impl ThinSheetFuzzLayer {
                                     * PI;
                             sub += multiply_color(optics.subsurface_color, layer_ret);
                             let sub_base =
-                                multiply_color(multiply_color(optics.subsurface, sub), surv);
+                                multiply_color(multiply_color(optics.subsurface, sub), surv)
+                                    * w_sample;
                             let att_t = if let Some(coat) = coat {
                                 Rgb::ONE * (1.0 - coat.weight)
                                     + scale_color(multiply_color(tc_wo, tc_wi), coat.weight)
@@ -6570,11 +6738,11 @@ impl ThinSheetFuzzLayer {
                             }
                         }
                     }
-                    d[3] += sum_diff * inv_d;
-                    d[4] += sum_sub_r * inv_d;
-                    d[6] += sum_sub_t * inv_d;
-                    fuzzed_all += sum_fz * inv_d;
-                    other_total += sum_other * inv_d;
+                    d[3] += sum_diff;
+                    d[4] += sum_sub_r;
+                    d[6] += sum_sub_t;
+                    fuzzed_all += sum_fz;
+                    other_total += sum_other;
                 }
 
                 let avail = (Rgb::ONE * s_o - fuzzed_all - minimum(other_total, Rgb::ONE) * s_o)
@@ -6679,13 +6847,14 @@ impl ThinSheetFuzzLayer {
                 || (optics.reflection_continuous == 0.0 && optics.transmission_continuous == 0.0)))
             .then(|| {
                 CosineLookup::build(all_critical.clone(), 256, |cos| {
-                    let mu = (cos as f32).clamp(1e-7, 1.0);
-                    let s_o = (1.0 - fuzz.energy(mu)).max(0.0);
+                    let mu = cos.clamp(1e-7, 1.0);
+                    let s_o = (1.0 - fuzz.energy(mu as f32)).max(0.0);
                     if s_o <= 0.0 {
                         return Rgb::ZERO;
                     }
-                    let w_up = Vec3::new((1.0 - mu * mu).max(0.0).sqrt(), 0.0, mu);
-                    let f_w = Interface::new(f64::from(mu), bsdf.ior[0]).reflectance;
+                    let sin = (1.0 - mu * mu).max(0.0).sqrt();
+                    let w_up = DVec3::new(sin, 0.0, mu).as_vec3();
+                    let f_w = Interface::new(mu, bsdf.ior[0]).reflectance;
                     let v_r = bsdf.delta_values_unfuzzed(
                         Side(false),
                         w_up,
@@ -6729,26 +6898,31 @@ impl ThinSheetFuzzLayer {
             }
         } else {
             for (k, contrib) in layer.contributors.iter().enumerate() {
-                let mut m = Rgb::ZERO;
+                let mut m = [0.0_f64; 3];
                 for (i, pair) in layer.cosines.windows(2).enumerate() {
                     let [a, b] = [pair[0], pair[1]];
                     for j in 0..columns {
                         let az_weight = if columns == 1 {
                             1.0
                         } else {
-                            (layer.azimuths[(j + 1).min(columns - 1)]
-                                - layer.azimuths[j.saturating_sub(1)])
-                                / (2.0 * quadrant)
+                            f64::from(
+                                layer.azimuths[(j + 1).min(columns - 1)]
+                                    - layer.azimuths[j.saturating_sub(1)],
+                            ) / (2.0 * f64::from(quadrant))
                         };
                         let scale = (b - a) * az_weight / 3.0;
                         let lo = i * columns + j;
                         let hi = (i + 1) * columns + j;
-                        m += (contrib.deficit[lo] * (2.0 * a + b)
-                            + contrib.deficit[hi] * (a + 2.0 * b))
-                            * scale;
+                        let w_lo = (2.0 * a + b) * scale;
+                        let w_hi = (a + 2.0 * b) * scale;
+                        let dl = contrib.deficit[lo].to_array();
+                        let dh = contrib.deficit[hi].to_array();
+                        for c in 0..3 {
+                            m[c] += f64::from(dl[c]) * w_lo + f64::from(dh[c]) * w_hi;
+                        }
                     }
                 }
-                means[k] = m;
+                means[k] = Rgb::from_array(m.map(|v| v as f32));
             }
         }
         let mut kept = Vec::with_capacity(n_contrib);
@@ -6781,14 +6955,14 @@ impl ThinSheetFuzzLayer {
     }
 
     fn lookup_grid(&self, grid: &[Rgb], w: Vec3) -> Rgb {
-        let mu = w.z.abs();
+        let mu = precise_abs_z(w);
         let upper = self
             .cosines
             .partition_point(|&x| x < mu)
             .clamp(1, self.cosines.len() - 1);
         let lower = upper - 1;
         let t = ((mu - self.cosines[lower]) / (self.cosines[upper] - self.cosines[lower]))
-            .clamp(0.0, 1.0);
+            .clamp(0.0, 1.0) as f32;
         let columns = self.azimuths.len();
         if columns == 1 {
             return grid[lower] + (grid[upper] - grid[lower]) * t;
@@ -6824,19 +6998,19 @@ impl ThinSheetFuzzLayer {
         if !self.has_delta {
             return (raw, [1.0; 3]);
         }
-        let mu = w.z.abs().max(1e-7);
+        let mu = precise_abs_z(w).max(1e-7);
         let cap = if let Some(lut) = &self.delta_cap_lut {
-            lut.eval(f64::from(mu))
+            lut.eval(mu)
         } else {
             let Some(optics) = bsdf.thin.as_deref() else {
                 return (raw, [1.0; 3]);
             };
-            let s_o = (1.0 - fuzz.energy(mu)).max(0.0);
+            let s_o = (1.0 - fuzz.energy(mu as f32)).max(0.0);
             if s_o <= 0.0 {
                 return (raw, [0.0; 3]);
             }
-            let w_up = Vec3::new(w.x, w.y, mu);
-            let f_w = Interface::new(f64::from(mu), bsdf.ior[0]).reflectance;
+            let w_up = Vec3::new(w.x, w.y, w.z.abs().max(1e-7));
+            let f_w = Interface::new(mu, bsdf.ior[0]).reflectance;
             let v_r =
                 bsdf.delta_values_unfuzzed(Side(false), w_up, reflect(w_up, Vec3::Z), f_w, 1.0);
             let v_t = if bsdf.transmits() && optics.transmission_continuous < 1.0 {
@@ -7020,7 +7194,7 @@ fn self_spec_ms_scale(bsdf: &OpenPbrBsdf, optics: &ThinOptics) -> Rgb {
 
 #[derive(Debug, Clone)]
 struct CoatSheetLayer {
-    cosines: Box<[f32]>,
+    cosines: Box<[f64]>,
     azimuths: Box<[f32]>,
     trapped: Box<[Rgb]>,
     mean_delta: Rgb,
@@ -7029,13 +7203,11 @@ struct CoatSheetLayer {
     // [SpecularReflection, Metallic, Diffuse, Subsurface(r), DielectricTransmission, Subsurface(t)].
     shares: [Rgb; 6],
     sample_trans_prob: f32,
-    mu_min: f32,
-    critical_mu: f32,
+    mu_min: f64,
+    critical_mu: f64,
     smooth_deltas: bool,
     delta_cap_lut: Option<CosineLookup>,
-    bin_edges: Box<[f32]>,
-    bin_cdf: Box<[f64]>,
-    bin_pdf_scale: Box<[f32]>,
+    elevation_cdf: Option<ElevationCdf>,
 }
 
 impl CoatSheetLayer {
@@ -7049,17 +7221,17 @@ impl CoatSheetLayer {
         let optics = bsdf.thin.as_deref()?;
         let quadrant = std::f32::consts::FRAC_PI_2;
         let elev_count = if anisotropic { 16 } else { 24 };
-        let mut cosines: Vec<f32> = (0..=elev_count)
-            .map(|i| (i as f32 / elev_count as f32).powi(2).max(1e-7))
+        let mut cosines: Vec<f64> = (0..=elev_count)
+            .map(|i| (i as f64 / elev_count as f64).powi(2).max(1e-7))
             .collect();
         let critical = Interface::critical_cosine(coat.eta);
         let critical_mu = if coat.smooth {
-            critical.map_or(0.0, |m| (m as f32).clamp(1e-7, 1.0))
+            critical.map_or(0.0, |m| m.clamp(1e-7, 1.0))
         } else {
             0.0
         };
         let all_critical = sheet_critical_cosines(bsdf, optics, Some(coat));
-        let brackets = critical_brackets(all_critical.clone());
+        let brackets = critical_brackets_f64(all_critical.clone());
         for &(mu_c, lo, hi) in &brackets {
             cosines.push(lo);
             cosines.push(hi);
@@ -7073,7 +7245,7 @@ impl CoatSheetLayer {
                         * coat.eta)
                         .clamp(1e-5, 0.25);
                     for factor in [0.25_f64, 0.5, 1.0, 2.0, 4.0, 8.0] {
-                        let knot = (mu_c + width * factor) as f32;
+                        let knot = mu_c + width * factor;
                         if knot > 1e-7 && knot < 1.0 {
                             cosines.push(knot);
                         }
@@ -7082,27 +7254,37 @@ impl CoatSheetLayer {
                         0.01_f64, 0.025, 0.045, 0.07, 0.10, 0.14, 0.19, 0.25, 0.33, 0.43, 0.55,
                         0.70, 0.85,
                     ] {
-                        let knot = (mu_c + span * t * t) as f32;
+                        let knot = mu_c + span * t * t;
                         if knot > 1e-7 && knot < 1.0 {
                             cosines.push(knot);
                         }
                     }
                 } else {
                     for t in [0.05_f64, 0.15, 0.3, 0.5] {
-                        let knot = (mu_c + span * t * t) as f32;
+                        let knot = mu_c + span * t * t;
                         if knot > 1e-7 && knot < 1.0 {
                             cosines.push(knot);
                         }
                     }
                 }
             } else {
-                for offset in [1e-4_f32, 4e-4, 1.5e-3, 5e-3, 1.5e-2, 4e-2] {
-                    cosines.push((lo - offset).max(1e-7));
-                    cosines.push((hi + offset).min(1.0));
+                let cap = (1.0 - mu_c).max(0.0);
+                if cap < 1e-2 {
+                    for t in [0.25_f64, 0.5, 0.75] {
+                        cosines.push((hi + cap * t * t).min(1.0));
+                    }
+                    for offset in [cap, 4.0 * cap, 16.0 * cap, 1e-3, 1e-2] {
+                        cosines.push((lo - offset).max(1e-7));
+                    }
+                } else {
+                    for offset in [1e-4_f64, 4e-4, 1.5e-3, 5e-3, 1.5e-2, 4e-2] {
+                        cosines.push((lo - offset).max(1e-7));
+                        cosines.push((hi + offset).min(1.0));
+                    }
                 }
             }
         }
-        cosines.sort_unstable_by(f32::total_cmp);
+        cosines.sort_unstable_by(f64::total_cmp);
         cosines.dedup();
         let azimuths: Box<[f32]> = if anisotropic {
             (0..=6).map(|i| quadrant * i as f32 / 6.0).collect()
@@ -7132,7 +7314,7 @@ impl CoatSheetLayer {
         });
         let metal_lut = has_metal.then(|| {
             CosineLookup::build(optics.critical_cosines(1.0, false), 256, |cos| {
-                optics.metal_fresnel(cos as f32, bsdf.metal, bsdf.specular) * bsdf.metal_weight
+                optics.metal_fresnel(cos, bsdf.metal, bsdf.specular) * bsdf.metal_weight
             })
         });
         let trans_lut = has_trans.then(|| {
@@ -7176,15 +7358,22 @@ impl CoatSheetLayer {
             .thin_diffuse_layer
             .as_ref()
             .and_then(|layers| layers[0].as_ref());
-        let diff_samples: Vec<(Vec3, Rgb, Rgb, f32, Rgb)> = if has_diff_or_sub {
+        let diff_cdf = diff_layer.and_then(|l| l.survival_cdf.as_ref());
+        let diff_samples: Vec<(Vec3, f32, Rgb, Rgb, f32, Rgb)> = if has_diff_or_sub {
             (0..128_u32)
                 .map(|k| {
-                    let wi = cosine_sample(SobolSampler::new([0, 0], k, 0x3b17).next_2d());
+                    let u_dir = SobolSampler::new([0, 0], k, 0x3b17).next_2d();
+                    let (wi, q_weight) = if let Some(cdf) = diff_cdf {
+                        cdf.sample_with_weight(u_dir)
+                    } else {
+                        (cosine_sample(u_dir), 1.0)
+                    };
+                    let w_sample = (q_weight / 128.0) as f32;
                     let s_op = Rgb::ONE - bsdf.thin_opaque_albedo(optics, wi);
                     let a_leg = coat.leg_absorption(wi);
                     let r_c = coat.reflectance(wi);
                     let b = diff_layer.map_or(Rgb::ZERO, |l| l.blocked_direction(wi));
-                    (wi, s_op, a_leg, r_c, b)
+                    (wi, w_sample, s_op, a_leg, r_c, b)
                 })
                 .collect()
         } else {
@@ -7194,11 +7383,13 @@ impl CoatSheetLayer {
         let disks = &visible_disks()[..256];
         let inv_disks = (disks.len() as f32).recip();
 
-        let eval_row = |mu: f32| -> Vec<(Rgb, [Rgb; 6], Rgb)> {
-            let radius = (1.0 - mu * mu).sqrt();
+        let eval_row = |mu: f64| -> Vec<(Rgb, [Rgb; 6], Rgb)> {
+            let radius = (1.0 - mu * mu).max(0.0).sqrt();
             let mut row = Vec::with_capacity(columns);
             for &(sin, cos) in &axes {
-                let wo = Vec3::new(radius * cos, radius * sin, mu);
+                let wo_d =
+                    DVec3::new(radius * f64::from(cos), radius * f64::from(sin), mu).normalize();
+                let wo = wo_d.as_vec3();
                 let mut trapped = Rgb::ZERO;
                 let mut escaped = Rgb::ZERO;
                 // Per-lobe substrate albedos:
@@ -7206,18 +7397,17 @@ impl CoatSheetLayer {
                 // 4: DielectricTransmission, 5: Subsurface (t).
                 let mut a_slots = [Rgb::ZERO; 6];
 
-                // 1. Diffuse + subsurface via precomputed Sobol cosine directions.
+                // 1. Diffuse + subsurface via precomputed Sobol directions.
                 if !diff_samples.is_empty() {
                     let s_op_wo = Rgb::ONE - bsdf.thin_opaque_albedo(optics, wo);
                     let b_wo = diff_layer.map_or(Rgb::ZERO, |l| l.blocked_direction(wo));
                     let avg_def = diff_layer.map_or(Rgb::ZERO, |l| l.average_deficit);
-                    let inv_d = (diff_samples.len() as f32).recip();
                     let mut d_trp = Rgb::ZERO;
                     let mut d_esc = Rgb::ZERO;
                     let mut d_diff = Rgb::ZERO;
                     let mut d_sub_r = Rgb::ZERO;
                     let mut d_sub_t = Rgb::ZERO;
-                    for &(wi, s_op_wi, a_leg, r_c, b_wi) in &diff_samples {
+                    for &(wi, w_sample, s_op_wi, a_leg, r_c, b_wi) in &diff_samples {
                         let surv = multiply_color(s_op_wo, s_op_wi);
                         let layer_ret = if bsdf.multiscatter && avg_def != Rgb::ZERO {
                             let bo = b_wo.to_array();
@@ -7243,7 +7433,8 @@ impl CoatSheetLayer {
                                 bsdf.multiscatter,
                             ) * PI;
                             base += multiply_color(bsdf.diffuse_return_color, layer_ret);
-                            let w = multiply_color(scale_color(base, bsdf.diffuse_weight), surv);
+                            let w = multiply_color(scale_color(base, bsdf.diffuse_weight), surv)
+                                * w_sample;
                             let arr = multiply_color(w, ad_r);
                             d_trp += arr * r_c;
                             d_esc += arr * (1.0 - r_c);
@@ -7255,7 +7446,8 @@ impl CoatSheetLayer {
                                     * PI;
                             sub += multiply_color(optics.subsurface_color, layer_ret);
                             let sub_base =
-                                multiply_color(multiply_color(optics.subsurface, sub), surv);
+                                multiply_color(multiply_color(optics.subsurface, sub), surv)
+                                    * w_sample;
                             let w_r = scale_color(sub_base, optics.subsurface_reflect);
                             let w_t = scale_color(sub_base, optics.subsurface_transmit);
                             let arr = multiply_color(w_r, ad_r) + multiply_color(w_t, a_leg);
@@ -7265,21 +7457,15 @@ impl CoatSheetLayer {
                             d_sub_t += w_t;
                         }
                     }
-                    trapped += d_trp * inv_d;
-                    escaped += d_esc * inv_d;
-                    a_slots[2] += d_diff * inv_d;
-                    a_slots[3] += d_sub_r * inv_d;
-                    a_slots[5] += d_sub_t * inv_d;
+                    trapped += d_trp;
+                    escaped += d_esc;
+                    a_slots[2] += d_diff;
+                    a_slots[3] += d_sub_r;
+                    a_slots[5] += d_sub_t;
                 }
 
                 // 2. Single-scatter specular + metal via shared GGX VNDF disks.
                 if refl_lut.is_some() || metal_lut.is_some() {
-                    let wo_d = DVec3::new(
-                        f64::from(radius) * f64::from(cos),
-                        f64::from(radius) * f64::from(sin),
-                        f64::from(mu),
-                    )
-                    .normalize();
                     let sampler = bsdf.ggx.visible_sampler(wo);
                     let masking = bsdf.ggx.outgoing_masking(wo);
                     let mut s_trp = Rgb::ZERO;
@@ -7322,12 +7508,6 @@ impl CoatSheetLayer {
 
                 // 3. Single-scatter sheet transmission via transmission_ggx VNDF disks.
                 if let Some(lut) = &trans_lut {
-                    let wo_d = DVec3::new(
-                        f64::from(radius) * f64::from(cos),
-                        f64::from(radius) * f64::from(sin),
-                        f64::from(mu),
-                    )
-                    .normalize();
                     let t_ggx = optics.transmission_ggx;
                     let sampler = t_ggx.visible_sampler(wo);
                     let masking = t_ggx.outgoing_masking(wo);
@@ -7468,7 +7648,7 @@ impl CoatSheetLayer {
                 let (q, rho_node) = if smooth_deltas {
                     // All-delta cavity paths are summed analytically in delta_values.
                     // Restore only the continuous and delta-to-continuous remainder.
-                    let f_coat = Interface::new(f64::from(mu), coat.eta).reflectance;
+                    let f_coat = Interface::new(mu, coat.eta).reflectance;
                     let a_leg_wo = coat.leg_absorption(wo);
                     let a_two_wo = multiply_color(a_leg_wo, a_leg_wo).to_array();
                     let s_d = unit(smooth_rs + smooth_ts).to_array();
@@ -7500,7 +7680,7 @@ impl CoatSheetLayer {
             row
         };
 
-        let eval_many = |mus: &[f32]| -> Vec<Vec<(Rgb, [Rgb; 6], Rgb)>> {
+        let eval_many = |mus: &[f64]| -> Vec<Vec<(Rgb, [Rgb; 6], Rgb)>> {
             if lanes > 1 && mus.len() >= 4 {
                 let chunk = mus.len().div_ceil(lanes);
                 let eval_ref = &eval_row;
@@ -7532,11 +7712,12 @@ impl CoatSheetLayer {
             if added_total >= 24 {
                 break;
             }
-            let mut candidates: Vec<(usize, f32)> = Vec::new();
+            let mut candidates: Vec<(usize, f64)> = Vec::new();
             for i in 0..cosines.len() - 1 {
                 let lo = cosines[i];
                 let hi = cosines[i + 1];
-                if hi - lo <= 1e-5 {
+                let min_span = if 1.0 - hi < 1e-3 { 1e-12 } else { 1e-5 };
+                if hi - lo <= min_span {
                     continue;
                 }
                 let steep = (0..columns).any(|j| {
@@ -7562,7 +7743,7 @@ impl CoatSheetLayer {
             if candidates.is_empty() {
                 break;
             }
-            let mid_mus: Vec<f32> = candidates.iter().map(|&(_, m)| m).collect();
+            let mid_mus: Vec<f64> = candidates.iter().map(|&(_, m)| m).collect();
             let mid_rows = eval_many(&mid_mus);
             let mut to_insert = Vec::new();
             for ((idx, mid), mid_row) in candidates.into_iter().zip(mid_rows) {
@@ -7616,31 +7797,41 @@ impl CoatSheetLayer {
             }
         }
 
-        let mut a_avg = [Rgb::ZERO; 6];
-        let mut rho_avg = Rgb::ZERO;
+        let mut a_avg = [[0.0_f64; 3]; 6];
+        let mut rho_avg = [0.0_f64; 3];
         for (i, pair) in cosines.windows(2).enumerate() {
             let [a, b] = [pair[0], pair[1]];
             for j in 0..columns {
                 let az_weight = if columns == 1 {
                     1.0
                 } else {
-                    (azimuths[(j + 1).min(columns - 1)] - azimuths[j.saturating_sub(1)])
-                        / (2.0 * quadrant)
+                    f64::from(azimuths[(j + 1).min(columns - 1)] - azimuths[j.saturating_sub(1)])
+                        / (2.0 * f64::from(quadrant))
                 };
                 let scale = (b - a) * az_weight / 3.0;
                 let lo = i * columns + j;
                 let hi = (i + 1) * columns + j;
-                let w_lo = 2.0 * a + b;
-                let w_hi = a + 2.0 * b;
+                let w_lo = (2.0 * a + b) * scale;
+                let w_hi = (a + 2.0 * b) * scale;
                 for k in 0..6 {
-                    a_avg[k] += (slot_grid[lo][k] * w_lo + slot_grid[hi][k] * w_hi) * scale;
+                    let sl = slot_grid[lo][k].to_array();
+                    let sh = slot_grid[hi][k].to_array();
+                    for c in 0..3 {
+                        a_avg[k][c] += f64::from(sl[c]) * w_lo + f64::from(sh[c]) * w_hi;
+                    }
                 }
-                rho_avg += (rho_grid[lo] * w_lo + rho_grid[hi] * w_hi) * scale;
+                let rl = rho_grid[lo].to_array();
+                let rh = rho_grid[hi].to_array();
+                for c in 0..3 {
+                    rho_avg[c] += f64::from(rl[c]) * w_lo + f64::from(rh[c]) * w_hi;
+                }
             }
         }
+        let a_avg: [Rgb; 6] = std::array::from_fn(|k| Rgb::from_array(a_avg[k].map(|v| v as f32)));
+        let rho_avg = Rgb::from_array(rho_avg.map(|v| v as f32));
 
         let mu_min = if coat.smooth {
-            critical.map_or(0.0, |m| (m as f32).next_down().max(0.0))
+            critical.map_or(0.0, |m| m.next_down().max(0.0))
         } else {
             0.0
         };
@@ -7649,11 +7840,12 @@ impl CoatSheetLayer {
                 || (optics.reflection_continuous == 0.0 && optics.transmission_continuous == 0.0)))
             .then(|| {
                 CosineLookup::build(all_critical.clone(), 256, |cos| {
-                    let mu = (cos as f32).clamp(1e-7, 1.0);
-                    let w_up = Vec3::new((1.0 - mu * mu).max(0.0).sqrt(), 0.0, mu);
+                    let mu = cos.clamp(1e-7, 1.0);
+                    let sin = (1.0 - mu * mu).max(0.0).sqrt();
+                    let w_up = DVec3::new(sin, 0.0, mu).as_vec3();
                     let (r_spec_d, r_metal_d, t_sheet_d) =
                         bsdf.smooth_sheet_deltas(optics, Side(false), w_up);
-                    let f_coat = Interface::new(f64::from(mu), coat.eta).reflectance;
+                    let f_coat = Interface::new(mu, coat.eta).reflectance;
                     let a_leg = coat.leg_absorption(w_up);
                     let a_two = multiply_color(a_leg, a_leg).to_array();
                     let s_d = unit(r_spec_d + r_metal_d + t_sheet_d).to_array();
@@ -7679,9 +7871,7 @@ impl CoatSheetLayer {
             critical_mu,
             smooth_deltas,
             delta_cap_lut,
-            bin_edges: Box::default(),
-            bin_cdf: Box::default(),
-            bin_pdf_scale: Box::default(),
+            elevation_cdf: None,
         };
 
         // Integrate mean_delta, coat reflectance, and round-trip coat absorption
@@ -7738,81 +7928,33 @@ impl CoatSheetLayer {
             _ => 0.0,
         };
         // Build an exact piecewise-constant elevation CDF in mu^2 over the
-        // escape cone [mu_min, 1] matching coat.leg_transmission(w) * at(w),
-        // keeping variance low even when trapped return peaks near mu_c.
-        let mut bin_edges: Vec<f32> = Vec::with_capacity(layer.cosines.len() + 1);
-        bin_edges.push(mu_min);
-        for &mu in &layer.cosines {
-            if mu > mu_min && mu <= 1.0 {
-                bin_edges.push(mu);
+        // escape cone [mu_min, 1] matching coat.leg_transmission(w) * effective_q(w),
+        // with a relative defensive floor so narrow critical cones retain full
+        // sampling density and low variance.
+        let elevation_cdf = ElevationCdf::from_knots(&layer.cosines, mu_min, 0.01, |mu| {
+            let rad = (1.0 - mu * mu).max(0.0).sqrt();
+            let mut row_max = 0.0_f64;
+            for &(sin, cos) in &axes {
+                let w = DVec3::new(rad * f64::from(cos), rad * f64::from(sin), mu).as_vec3();
+                let d = multiply_color(coat.leg_transmission(w), layer.effective_q(bsdf, coat, w))
+                    .to_array()
+                    .into_iter()
+                    .fold(0.0_f32, f32::max);
+                row_max = row_max.max(f64::from(d));
             }
-        }
-        if *bin_edges.last().unwrap() < 1.0 {
-            bin_edges.push(1.0);
-        }
-        let num_bins = bin_edges.len().saturating_sub(1);
-        let mut bin_weights = Vec::with_capacity(num_bins);
-        let mut total_weight = 0.0_f64;
-        for pair in bin_edges.windows(2) {
-            let [a, b] = [pair[0], pair[1]];
-            let d_mu2 = (f64::from(b) * f64::from(b) - f64::from(a) * f64::from(a)).max(0.0);
-            let mut avg_delta = 0.0_f64;
-            for &frac in &[0.25_f64, 0.75] {
-                let mu_s = (f64::from(a) * f64::from(a) + frac * d_mu2)
-                    .sqrt()
-                    .clamp(1e-7, 1.0) as f32;
-                let rad = (1.0 - mu_s * mu_s).sqrt();
-                let mut row_max = 0.0_f32;
-                for &(sin, cos) in &axes {
-                    let w = Vec3::new(rad * cos, rad * sin, mu_s);
-                    let d =
-                        multiply_color(coat.leg_transmission(w), layer.effective_q(bsdf, coat, w))
-                            .to_array()
-                            .into_iter()
-                            .fold(0.0_f32, f32::max);
-                    row_max = row_max.max(d);
-                }
-                avg_delta += 0.5 * f64::from(row_max);
-            }
-            let w = d_mu2 * (avg_delta + 1e-4);
-            bin_weights.push((w, d_mu2));
-            total_weight += w;
-        }
-        let mut bin_cdf = Vec::with_capacity(num_bins + 1);
-        let mut bin_pdf_scale = Vec::with_capacity(num_bins);
-        bin_cdf.push(0.0);
-        let mut accum = 0.0_f64;
-        for (w, d_mu2) in bin_weights {
-            let prob = if total_weight > 0.0 {
-                w / total_weight
-            } else {
-                0.0
-            };
-            accum += prob;
-            bin_cdf.push(accum);
-            let scale_k = if d_mu2 > 0.0 {
-                (prob / (f64::from(PI) * d_mu2)) as f32
-            } else {
-                0.0
-            };
-            bin_pdf_scale.push(scale_k);
-        }
-        if let Some(last) = bin_cdf.last_mut() {
-            *last = 1.0;
-        }
+            row_max
+        });
 
         layer.mean_delta = mean_delta;
         layer.scale = scale;
         layer.shares = shares;
         layer.sample_trans_prob = sample_trans_prob;
-        layer.bin_edges = bin_edges.into_boxed_slice();
-        layer.bin_cdf = bin_cdf.into_boxed_slice();
-        layer.bin_pdf_scale = bin_pdf_scale.into_boxed_slice();
+        layer.elevation_cdf = elevation_cdf;
         Some(layer)
     }
 
     fn at(&self, w: Vec3) -> Rgb {
-        let mu = w.z.abs();
+        let mu = precise_abs_z(w);
         let upper = self
             .cosines
             .partition_point(|&x| x < mu)
@@ -7825,10 +7967,10 @@ impl CoatSheetLayer {
             let u_lo = (self.cosines[lower] - self.critical_mu).max(0.0).sqrt();
             let u_hi = (self.cosines[upper] - self.critical_mu).max(0.0).sqrt();
             let u = (mu - self.critical_mu).max(0.0).sqrt();
-            ((u - u_lo) / (u_hi - u_lo).max(f32::MIN_POSITIVE)).clamp(0.0, 1.0)
+            ((u - u_lo) / (u_hi - u_lo).max(f64::MIN_POSITIVE)).clamp(0.0, 1.0) as f32
         } else {
             ((mu - self.cosines[lower]) / (self.cosines[upper] - self.cosines[lower]))
-                .clamp(0.0, 1.0)
+                .clamp(0.0, 1.0) as f32
         };
         let columns = self.azimuths.len();
         if columns == 1 {
@@ -7856,16 +7998,16 @@ impl CoatSheetLayer {
         if !self.smooth_deltas {
             return q;
         }
-        let mu = w.z.abs().max(1e-7);
+        let mu = precise_abs_z(w).max(1e-7);
         if let Some(lut) = &self.delta_cap_lut {
-            return minimum(q, lut.eval(f64::from(mu)));
+            return minimum(q, lut.eval(mu));
         }
         let Some(optics) = bsdf.thin.as_deref() else {
             return q;
         };
-        let w_up = Vec3::new(w.x, w.y, mu);
+        let w_up = Vec3::new(w.x, w.y, w.z.abs().max(1e-7));
         let (r_spec_d, r_metal_d, t_sheet_d) = bsdf.smooth_sheet_deltas(optics, Side(false), w_up);
-        let f_coat = Interface::new(f64::from(mu), coat.eta).reflectance;
+        let f_coat = Interface::new(mu, coat.eta).reflectance;
         let a_leg = coat.leg_absorption(w_up);
         let a_two = multiply_color(a_leg, a_leg).to_array();
         let s_d = unit(r_spec_d + r_metal_d + t_sheet_d).to_array();
@@ -7895,29 +8037,24 @@ impl CoatSheetLayer {
     }
 
     fn pdf(&self, wi: Vec3) -> f32 {
-        let mu = wi.z.abs();
-        if self.mu_min > 0.0 && mu <= self.mu_min {
-            return 0.0;
-        }
         let hemi = if wi.z > 0.0 {
             1.0 - self.sample_trans_prob
         } else {
             self.sample_trans_prob
         };
-        if !self.bin_pdf_scale.is_empty() {
-            let idx = self
-                .bin_edges
-                .partition_point(|&e| e < mu)
-                .saturating_sub(1)
-                .min(self.bin_pdf_scale.len() - 1);
-            return hemi * mu * self.bin_pdf_scale[idx];
+        if let Some(cdf) = &self.elevation_cdf {
+            return hemi * cdf.pdf(wi);
+        }
+        let mu = precise_abs_z(wi);
+        if self.mu_min > 0.0 && mu <= self.mu_min {
+            return 0.0;
         }
         let norm = if self.mu_min > 0.0 {
-            PI * (1.0 - self.mu_min * self.mu_min)
+            std::f64::consts::PI * (1.0 - self.mu_min) * (1.0 + self.mu_min)
         } else {
-            PI
+            std::f64::consts::PI
         };
-        hemi * mu / norm
+        hemi * (mu / norm) as f32
     }
 
     fn sample_with_lobe(
@@ -7928,24 +8065,10 @@ impl CoatSheetLayer {
         u: f32,
         u_dir: [f32; 2],
     ) -> (Vec3, LobeKind) {
-        let wi = if !self.bin_pdf_scale.is_empty() {
-            let target = f64::from(u_dir[0].clamp(0.0, 1.0 - f32::EPSILON));
-            let upper = self
-                .bin_cdf
-                .partition_point(|&c| c <= target)
-                .clamp(1, self.bin_pdf_scale.len());
-            let idx = upper - 1;
-            let lo_cdf = self.bin_cdf[idx];
-            let span = (self.bin_cdf[upper] - lo_cdf).max(1e-12);
-            let t = ((target - lo_cdf) / span).clamp(0.0, 1.0);
-            let a = f64::from(self.bin_edges[idx]);
-            let b = f64::from(self.bin_edges[upper]);
-            let mu = (a * a + t * (b * b - a * a)).sqrt().clamp(1e-7, 1.0) as f32;
-            let radius = (1.0 - mu * mu).max(0.0).sqrt();
-            let (sin, cos) = (std::f32::consts::TAU * u_dir[1]).sin_cos();
-            Vec3::new(radius * cos, radius * sin, mu)
+        let wi = if let Some(cdf) = &self.elevation_cdf {
+            cdf.sample(u_dir)
         } else if self.mu_min > 0.0 {
-            cosine_cone_sample(self.mu_min, u_dir)
+            ElevationCdf::cone(self.mu_min).sample(u_dir)
         } else {
             cosine_sample(u_dir)
         };

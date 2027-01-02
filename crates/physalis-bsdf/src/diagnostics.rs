@@ -181,10 +181,15 @@ pub struct DeltaEvent {
 
 /// Returns the nonzero ideal reflection and transmission events in the XZ plane.
 ///
-/// The reference angle follows [lobe_cross_section]. Invalid angles, grazing
-/// incidence return no events. Rough interfaces only report index-matched
-/// transmission, which is straight through regardless of roughness.
-/// Metallic and specular reflection are reported separately when both contribute.
+/// The reference angle follows [lobe_cross_section]. Invalid angles and grazing
+/// incidence return no events. On solid rough interfaces, only index-matched
+/// transmission is reported as an impulse, which is straight through regardless
+/// of roughness. Near-smooth thin-walled sheets also report partial reflection
+/// and straight-through transmission impulses while their effective squared
+/// roughness (for reflection, and IOR-scaled for transmission, such as at
+/// `specular_roughness = 0.005` and `IOR = 1.5`) remains below the continuous
+/// transition threshold (`1e-4`). Metallic and specular reflection are reported
+/// separately when both contribute.
 #[must_use]
 pub fn delta_events(bsdf: &OpenPbrBsdf, theta_i: f32) -> Vec<DeltaEvent> {
     reference_direction(theta_i).map_or_else(Vec::new, |incident| bsdf.ideal_events(incident))

@@ -48,21 +48,37 @@ fn amplitudes(n0: f64, n1: f64, q0: f64, q1: f64) -> [f64; 2] {
 }
 
 impl Film {
+    #[cfg(test)]
     pub fn airy(self, cosine: f64, n0: f64, substrate: [f64; 3]) -> Rgb {
         let cosine = cosine.clamp(0.0, 1.0);
+        let transverse = n0 * n0 * (1.0 - cosine) * (1.0 + cosine);
+        self.airy_transverse(transverse, n0, substrate)
+    }
+
+    pub fn airy_transverse(self, transverse: f64, n0: f64, substrate: [f64; 3]) -> Rgb {
+        let transverse = transverse.max(0.0);
+        let q0_squared = n0 * n0 - transverse;
+        if q0_squared <= 0.0 {
+            return Rgb::ONE;
+        }
+        let q0 = q0_squared.sqrt();
         let n1 = self.ior;
         if self.thickness == 0.0 || n0 == n1 {
-            return Rgb::from_array(
-                substrate.map(|n2| Interface::new(cosine, n2 / n0).reflectance),
-            );
+            return Rgb::from_array(substrate.map(|n2| {
+                let q2_squared = n2 * n2 - transverse;
+                if q2_squared <= 0.0 {
+                    1.0
+                } else {
+                    crate::microfacet::dielectric_fresnel(q0 / n0, q2_squared.sqrt() / n2, n0, n2)
+                }
+            }));
         }
-        let transverse = n0 * n0 * (1.0 - cosine * cosine);
         let q1_squared = n1 * n1 - transverse;
-        if q1_squared <= 0.0 || cosine == 0.0 {
+        if q1_squared <= 0.0 {
             return Rgb::ONE;
         }
         let q1 = q1_squared.sqrt();
-        let first = amplitudes(n0, n1, n0 * cosine, q1);
+        let first = amplitudes(n0, n1, q0, q1);
         let mut dc = [0.0; 3];
         let mut coefficients = [[0.0; 2]; 3];
         let mut products = [[0.0; 2]; 3];
@@ -293,6 +309,16 @@ pub(crate) fn precise_abs_z(w: Vec3) -> f64 {
 fn integrated_segment(a: f64, left: f32, b: f64, right: f32) -> f64 {
     let (left, right) = (f64::from(left), f64::from(right));
     (b - a) * ((2.0 * a + b) * left + (a + 2.0 * b) * right) / 3.0
+}
+
+pub(crate) fn critical_brackets_f64(mut critical: Vec<f64>) -> Vec<(f64, f64, f64)> {
+    critical.retain(|&mu| mu > 1e-7 && mu < 1.0);
+    critical.sort_unstable_by(f64::total_cmp);
+    critical.dedup_by(|a, b| (*b - *a).abs() <= 1e-15);
+    critical
+        .into_iter()
+        .map(|mu_c| (mu_c, mu_c.next_down().max(1e-7), mu_c.next_up().min(1.0)))
+        .collect()
 }
 
 pub(crate) fn critical_brackets(mut critical: Vec<f64>) -> Vec<(f64, f32, f32)> {
@@ -1452,7 +1478,37 @@ impl ThinOptics {
         critical
     }
 
+    pub fn survival_cone_min(&self, eta: f64, inside: bool) -> f64 {
+        let n_inc = if inside { self.substrate_ior } else { 1.0 };
+        let mut ratio = eta.min(1.0);
+        if let Some(film) = self.film {
+            let n_cut = if inside {
+                let max_exit = if self.coat_weight <= 0.0 {
+                    1.0
+                } else if self.coat_weight >= 1.0 {
+                    self.ambient
+                } else {
+                    1.0_f64.max(self.ambient)
+                };
+                film.ior.min(max_exit)
+            } else {
+                let mut n_cut = film.ior.min(self.substrate_ior);
+                if self.coat_weight >= 1.0 {
+                    n_cut = n_cut.min(self.ambient);
+                }
+                n_cut
+            };
+            ratio = ratio.min(n_cut / n_inc);
+        }
+        if ratio < 1.0 {
+            (1.0 - ratio * ratio).max(0.0).sqrt()
+        } else {
+            0.0
+        }
+    }
+
     pub fn dielectric_fresnel(&self, cos: f64, eta: f64, inside: bool) -> Rgb {
+        let cos = cos.clamp(0.0, 1.0);
         let f = Interface::new(cos, eta).reflectance;
         let bare = Rgb::from_array([f; 3]);
         let Some(film) = self.film else { return bare };
@@ -1460,14 +1516,20 @@ impl ThinOptics {
             return bare;
         }
         // The legacy reflective lobe folds coat coverage into its effective
-        // IOR. The film needs the absolute substrate index at both interfaces.
+        // IOR. The film needs the absolute substrate index at both interfaces,
+        // and Snell's law preserves the transverse momentum invariant directly
+        // across coat refraction without a cosine round-trip.
         let base = self.substrate_ior;
+        let transverse = if inside {
+            base * base * (1.0 - cos) * (1.0 + cos)
+        } else {
+            (1.0 - cos) * (1.0 + cos)
+        };
         let evaluate = |ambient| {
             if inside {
-                film.airy(cos, base, [ambient; 3])
+                film.airy_transverse(transverse, base, [ambient; 3])
             } else {
-                let cosine = Interface::new(cos, ambient).transmitted_cosine;
-                film.airy(cosine, ambient, [base; 3])
+                film.airy_transverse(transverse, ambient, [base; 3])
             }
         };
         let uncovered = evaluate(1.0);
@@ -1479,17 +1541,18 @@ impl ThinOptics {
         unit(covered)
     }
 
-    pub fn metal_fresnel(&self, cos: f32, f0: Rgb, tint: Rgb) -> Rgb {
+    pub fn metal_fresnel(&self, cos: f64, f0: Rgb, tint: Rgb) -> Rgb {
         use crate::energy::conductor_fresnel;
-        let bare = conductor_fresnel(f0, tint, cos);
+        let cos = cos.clamp(0.0, 1.0);
+        let bare = conductor_fresnel(f0, tint, cos as f32);
         let Some(film) = self.film else { return bare };
         let substrate = f0.to_array().map(|f| {
             let root = f64::from(f).clamp(0.0, 0.999_999).sqrt();
             (1.0 + root) / (1.0 - root)
         });
-        let evaluate = |ambient| {
-            let cosine = Interface::new(f64::from(cos), ambient).transmitted_cosine;
-            film.airy(cosine, ambient, substrate.map(|ior| ior * ambient))
+        let transverse = (1.0 - cos) * (1.0 + cos);
+        let evaluate = |ambient: f64| {
+            film.airy_transverse(transverse, ambient, substrate.map(|ior| ior * ambient))
         };
         let uncovered = evaluate(1.0);
         let airy = if self.coat_weight > 0.0 && self.ambient != 1.0 {
@@ -1497,7 +1560,7 @@ impl ThinOptics {
         } else {
             uncovered
         };
-        let schlick = (1.0 - cos.clamp(0.0, 1.0)).powi(5);
+        let schlick = (1.0 - cos).powi(5) as f32;
         let untinted = (f0 + (Rgb::ONE - f0) * schlick).to_array();
         let bare_channels = bare.to_array();
         let tint = Rgb::from_array(std::array::from_fn(|c| {
