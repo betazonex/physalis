@@ -2022,16 +2022,16 @@ impl OpenPbrBsdf {
     }
 
     // Index-matched solid glass and thin sheets can have simultaneous discrete
-    // and continuous components. Reserve support even at an angular zero.
-    fn thin_events(&self, optics: &ThinOptics, side: Side, wo: Vec3) -> [f32; 4] {
+    // and continuous components. Return exact unquantized weights and activity
+    // masks so the caller can quantize them jointly with all other groups.
+    fn thin_event_weights(
+        &self,
+        optics: &ThinOptics,
+        side: Side,
+        wo: Vec3,
+    ) -> ([f64; 4], [bool; 4]) {
         let orig_side = side;
         let side = Self::thin_side(optics, side);
-        if !optics.thin_walled
-            && optics.reflection_continuous == 1.0
-            && optics.transmission_continuous == 1.0
-        {
-            return [0.0, 0.0, 1.0, 0.0];
-        }
         let (r, t) = self.thin_coefficients(optics, side, precise_abs_z(wo));
         let reflection = f64::from(optics.reflection_continuous);
         let transmission = f64::from(optics.transmission_continuous);
@@ -2080,7 +2080,7 @@ impl OpenPbrBsdf {
             can_reflect && reflection > 0.0,
             self.transmits() && transmission > 0.0,
         ];
-        group_probabilities(
+        (
             std::array::from_fn(|i| if active[i] { weights[i] } else { 0.0 }),
             active,
         )
@@ -2360,7 +2360,7 @@ impl OpenPbrBsdf {
         side: Side,
         wo: Vec3,
         wi: Vec3,
-        [diffuse, metal, dielectric]: [f32; 3],
+        [diffuse, metal, rc, tc]: [f32; 4],
     ) -> f32 {
         let orig_side = side;
         let side = Self::thin_side(optics, side);
@@ -2394,11 +2394,15 @@ impl OpenPbrBsdf {
             };
             pdf += metal * (p_fuzz * (wi.z / PI) + (1.0 - p_fuzz) * base_density);
         }
-        if dielectric == 0.0 {
+        if rc == 0.0 && tc == 0.0 {
             return pdf;
         }
         let eta = self.thin_eta(optics, side);
         if !optics.thin_walled && optics.transmission_continuous == 1.0 {
+            let dielectric = rc;
+            if dielectric == 0.0 {
+                return pdf;
+            }
             let p_fuzz = self.thin_dielectric_fuzz_prob(optics, orig_side, wo);
             let (p, t) = self.thin_dielectric_loss(optics, side, wo);
             let vndf: f32 = if reflected {
@@ -2439,49 +2443,52 @@ impl OpenPbrBsdf {
             let base_density = p * compensation + (1.0 - p) * vndf;
             let fuzz_density = if reflected { wi.z / PI } else { 0.0 };
             pdf + dielectric * (p_fuzz * fuzz_density + (1.0 - p_fuzz) * base_density)
-        } else {
-            let [_, _, r, t] = self.thin_events(optics, orig_side, wo);
-            pdf + dielectric
-                * if reflected {
-                    let p_fuzz = self.thin_dielectric_fuzz_prob(optics, orig_side, wo);
-                    let (p, sheet_frac) = self.thin_reflection_loss(optics, side, wo);
-                    let single = glossy(self.ggx);
-                    let base_rc = if p > 0.0 {
-                        let loss_pdf = if optics.thin_walled
-                            && optics.transmission_weight > 0.0
-                            && optics.transmission_weight < 1.0
-                        {
-                            let op_pdf = if sheet_frac < 1.0 {
-                                optics.opaque_dielectric.as_ref().unwrap().loss_pdf(wi)
-                            } else {
-                                0.0
-                            };
-                            let sh_pdf = if sheet_frac > 0.0 {
-                                optics.dielectric[0].as_ref().unwrap().loss_pdf(wi)
-                            } else {
-                                0.0
-                            };
-                            (1.0 - sheet_frac) * op_pdf + sheet_frac * sh_pdf
-                        } else {
-                            optics.dielectric[side.index()]
-                                .as_ref()
-                                .unwrap()
-                                .loss_pdf(wi)
-                        };
-                        p * loss_pdf + (1.0 - p) * single
+        } else if reflected {
+            if rc == 0.0 {
+                return pdf;
+            }
+            let p_fuzz = self.thin_dielectric_fuzz_prob(optics, orig_side, wo);
+            let (p, sheet_frac) = self.thin_reflection_loss(optics, side, wo);
+            let single = glossy(self.ggx);
+            let base_rc = if p > 0.0 {
+                let loss_pdf = if optics.thin_walled
+                    && optics.transmission_weight > 0.0
+                    && optics.transmission_weight < 1.0
+                {
+                    let op_pdf = if sheet_frac < 1.0 {
+                        optics.opaque_dielectric.as_ref().unwrap().loss_pdf(wi)
                     } else {
-                        single
+                        0.0
                     };
-                    r * (p_fuzz * (wi.z / PI) + (1.0 - p_fuzz) * base_rc)
-                } else {
-                    let p_t = self.thin_sheet_transmission_loss(optics, wo);
-                    let single = glossy(optics.transmission_ggx);
-                    t * if p_t > 0.0 {
-                        p_t * optics.sheet_transmission.as_ref().unwrap().loss_pdf(wi)
-                            + (1.0 - p_t) * single
+                    let sh_pdf = if sheet_frac > 0.0 {
+                        optics.dielectric[0].as_ref().unwrap().loss_pdf(wi)
                     } else {
-                        single
-                    }
+                        0.0
+                    };
+                    (1.0 - sheet_frac) * op_pdf + sheet_frac * sh_pdf
+                } else {
+                    optics.dielectric[side.index()]
+                        .as_ref()
+                        .unwrap()
+                        .loss_pdf(wi)
+                };
+                p * loss_pdf + (1.0 - p) * single
+            } else {
+                single
+            };
+            pdf + rc * (p_fuzz * (wi.z / PI) + (1.0 - p_fuzz) * base_rc)
+        } else {
+            if tc == 0.0 {
+                return pdf;
+            }
+            let p_t = self.thin_sheet_transmission_loss(optics, wo);
+            let single = glossy(optics.transmission_ggx);
+            pdf + tc
+                * if p_t > 0.0 {
+                    p_t * optics.sheet_transmission.as_ref().unwrap().loss_pdf(wi)
+                        + (1.0 - p_t) * single
+                } else {
+                    single
                 }
         }
     }
@@ -2594,51 +2601,43 @@ impl OpenPbrBsdf {
                     }
                 }
             }
-            Group::Dielectric(component) => {
-                let [rd, td, rc, tc] = self.thin_events(optics, orig_side, wo);
-                if rd > 0.0 && component < rd {
-                    (None, LobeKind::SpecularReflection)
-                } else if td > 0.0 && (component < rd + td || rc + tc == 0.0) {
-                    (None, LobeKind::DielectricTransmission)
-                } else if rc > 0.0 && (component < rd + td + rc || tc == 0.0) {
-                    let p_fuzz = self.thin_dielectric_fuzz_prob(optics, orig_side, wo);
-                    let u_rc = remap(component - (rd + td), rc);
-                    let wi = if u_rc < p_fuzz {
-                        cosine_sample([u, v])
-                    } else {
-                        let u_rc = remap(u_rc - p_fuzz, 1.0 - p_fuzz);
-                        let (p, sheet_frac) = self.thin_reflection_loss(optics, side, wo);
-                        if u_rc < p {
-                            if optics.thin_walled
-                                && optics.transmission_weight > 0.0
-                                && optics.transmission_weight < 1.0
-                                && u_rc >= p * sheet_frac
-                            {
-                                optics.opaque_dielectric.as_ref()?.sample_loss([u, v])
-                            } else {
-                                optics.dielectric[side.index()]
-                                    .as_ref()?
-                                    .sample_loss([u, v])
-                            }
-                        } else {
-                            let h = self.ggx.sample_visible(wo, [u, v]);
-                            wi_z(reflect(wo, h))
-                        }
-                    };
-                    (Some(wi), LobeKind::SpecularReflection)
-                } else if tc > 0.0 {
-                    let p_t = self.thin_sheet_transmission_loss(optics, wo);
-                    let u_tc = remap(component - (rd + td + rc), tc);
-                    let wi = if u_tc < p_t {
-                        flip_z(optics.sheet_transmission.as_ref()?.sample_loss([u, v]))
-                    } else {
-                        let h = optics.transmission_ggx.sample_visible(wo, [u, v]);
-                        flip_z(wi_z(reflect(wo, h)))
-                    };
-                    (Some(wi), LobeKind::DielectricTransmission)
+            Group::DielectricDeltaReflect => (None, LobeKind::SpecularReflection),
+            Group::DielectricDeltaTransmit => (None, LobeKind::DielectricTransmission),
+            Group::Dielectric(u_rc) => {
+                let p_fuzz = self.thin_dielectric_fuzz_prob(optics, orig_side, wo);
+                let wi = if u_rc < p_fuzz {
+                    cosine_sample([u, v])
                 } else {
-                    return None;
-                }
+                    let u_rc = remap(u_rc - p_fuzz, 1.0 - p_fuzz);
+                    let (p, sheet_frac) = self.thin_reflection_loss(optics, side, wo);
+                    if u_rc < p {
+                        if optics.thin_walled
+                            && optics.transmission_weight > 0.0
+                            && optics.transmission_weight < 1.0
+                            && u_rc >= p * sheet_frac
+                        {
+                            optics.opaque_dielectric.as_ref()?.sample_loss([u, v])
+                        } else {
+                            optics.dielectric[side.index()]
+                                .as_ref()?
+                                .sample_loss([u, v])
+                        }
+                    } else {
+                        let h = self.ggx.sample_visible(wo, [u, v]);
+                        wi_z(reflect(wo, h))
+                    }
+                };
+                (Some(wi), LobeKind::SpecularReflection)
+            }
+            Group::DielectricTransmit(u_tc) => {
+                let p_t = self.thin_sheet_transmission_loss(optics, wo);
+                let wi = if u_tc < p_t {
+                    flip_z(optics.sheet_transmission.as_ref()?.sample_loss([u, v]))
+                } else {
+                    let h = optics.transmission_ggx.sample_visible(wo, [u, v]);
+                    flip_z(wi_z(reflect(wo, h)))
+                };
+                (Some(wi), LobeKind::DielectricTransmission)
             }
             Group::Coat(_)
             | Group::Fuzz(_)
@@ -2660,7 +2659,7 @@ impl OpenPbrBsdf {
                 return 0.0;
             }
             let albedo = self.opaque_exterior_energy.as_ref().map_or_else(
-                || Interface::new(f64::from(w.z), self.opaque_exterior_ior).reflectance,
+                || Interface::new(precise_abs_z(w), self.opaque_exterior_ior).reflectance,
                 |(table, cross)| {
                     let a = table.at(w);
                     if self.multiscatter {
@@ -2673,7 +2672,7 @@ impl OpenPbrBsdf {
             return albedo.min(1.0);
         }
         let albedo = self.dielectric_energy.as_ref().map_or_else(
-            || Interface::new(f64::from(w.z), side.eta(self.ior[side.index()])).reflectance,
+            || Interface::new(precise_abs_z(w), side.eta(self.ior[side.index()])).reflectance,
             |energy| {
                 let i = side.index();
                 let a = energy.sides[i].at(w);
@@ -2813,19 +2812,27 @@ impl OpenPbrBsdf {
         [
             diffuse,
             metal,
+            _rd,
+            _td,
             dielectric,
+            sheet_trans,
             coat,
             fuzz,
             coat_sheet,
             sheet_fuzz,
             interior_fuzz,
-        ]: [f32; 8],
+        ]: [f32; 11],
     ) -> f32 {
-        let base = [diffuse, metal, dielectric];
         let mut pdf = if let Some(optics) = &self.thin {
-            self.pdf_thin(optics, side, wo, wi, base)
+            self.pdf_thin(
+                optics,
+                side,
+                wo,
+                wi,
+                [diffuse, metal, dielectric, sheet_trans],
+            )
         } else {
-            self.pdf_base(side, wo, wi, base)
+            self.pdf_base(side, wo, wi, [diffuse, metal, dielectric])
         };
         if coat > 0.0 {
             pdf += coat * self.coat.as_ref().unwrap().pdf(wo, wi);
@@ -2981,7 +2988,7 @@ impl OpenPbrBsdf {
                     .sample_group(side, local, group, u_dir, mode, bare_p)?
             };
             let values = if sample.is_delta {
-                let event = |bsdf: &Self, probs: [f32; 8]| {
+                let event = |bsdf: &Self, probs: [f32; 11]| {
                     bsdf.delta(side, local, sample.lobe, mode, probs)
                         .filter(|(candidate, _)| candidate.pdf > 0.0 && candidate.wi == sample.wi)
                         .map_or((0.0, LobeValues::default()), |(candidate, values)| {
@@ -3023,7 +3030,7 @@ impl OpenPbrBsdf {
         group: Group,
         u_dir: [f32; 2],
         mode: TransportMode,
-        probabilities: [f32; 8],
+        probabilities: [f32; 11],
     ) -> Option<(BsdfSample, LobeValues)> {
         let (wi, lobe) = match group {
             Group::Coat(u) => {
@@ -3155,7 +3162,8 @@ impl OpenPbrBsdf {
             let value = if wi.z < 0.0 {
                 self.transmitted_value(1.0 - fresnel, transmission_scale(mode, eta))
             } else {
-                let [metal, specular] = self.mirror_weights(side, wo.z, fresnel);
+                let f_refl = self.exterior_smooth_reflectance(side, precise_abs_z(wo), fresnel);
+                let [metal, specular] = self.mirror_weights(side, wo.z, f_refl);
                 metal + specular
             };
             Some(BsdfSample {
@@ -3227,12 +3235,12 @@ impl OpenPbrBsdf {
                 (wi_z(w), LobeKind::SpecularReflection)
             }
             Group::Dielectric(_) if self.smooth || self.ior[side.index()] == 1.0 => {
-                let f_abs =
-                    Interface::new(f64::from(wo.z), side.eta(self.ior[side.index()])).reflectance;
+                let mu = precise_abs_z(wo);
+                let f_abs = Interface::new(mu, side.eta(self.ior[side.index()])).reflectance;
                 let f = if f_abs == 1.0 {
                     1.0
                 } else {
-                    self.exterior_smooth_reflectance(side, f64::from(wo.z), f_abs)
+                    self.exterior_smooth_reflectance(side, mu, f_abs)
                 };
                 let lobe = if u_dir[0] < self.transmission_probability(side, f) {
                     LobeKind::DielectricTransmission
@@ -3242,7 +3250,10 @@ impl OpenPbrBsdf {
                 return Some((None, lobe));
             }
             Group::Dielectric(u) => self.sample_dielectric(side, wo, u, u_dir)?,
-            Group::Coat(_)
+            Group::DielectricDeltaReflect
+            | Group::DielectricDeltaTransmit
+            | Group::DielectricTransmit(_)
+            | Group::Coat(_)
             | Group::Fuzz(_)
             | Group::CoatSheet(_)
             | Group::SheetFuzz(_)
@@ -3265,10 +3276,32 @@ impl OpenPbrBsdf {
         }
     }
 
-    fn sampling_probabilities(&self, side: Side, wo: Vec3) -> [f32; 8] {
+    fn uses_thin_event_slots(&self) -> bool {
+        self.thin
+            .as_ref()
+            .is_some_and(|o| o.thin_walled || o.transmission_continuous < 1.0)
+    }
+
+    fn slot_min_bins(&self, side: Side, slot: usize) -> u32 {
+        match slot {
+            0 | 2 | 3 | 7 | 10 => 1,
+            1 if self.smooth => 1,
+            1 => 4,
+            4 if self.uses_thin_event_slots() => 4,
+            4 if self.thin.is_none() && (self.smooth || self.ior[side.index()] == 1.0) => 1,
+            4 => 16,
+            5 => 2,
+            6 if self.coat.as_ref().is_some_and(|c| c.smooth) => 1,
+            6 => 2,
+            8 | 9 => 64,
+            _ => 1,
+        }
+    }
+
+    fn region_weights(&self, side: Side, wo: Vec3) -> ([f64; 11], [bool; 11]) {
         let [mut diffuse, metal, mut dielectric] = self.mixture[side.index()];
         let mut dielectric_scale = 1.0_f64;
-        let thin_weighted = if let Some(optics) = &self.thin
+        if let Some(optics) = &self.thin
             && diffuse > 0.0
             && dielectric > 0.0
         {
@@ -3282,7 +3315,6 @@ impl OpenPbrBsdf {
             if !self.transmits() {
                 dielectric *= r.max(0.05);
             }
-            true
         } else if !side.0
             && dielectric > 0.0
             && self.has_opaque_exterior_blend()
@@ -3290,10 +3322,7 @@ impl OpenPbrBsdf {
             && !self.transmits()
         {
             dielectric_scale = f64::from(self.transmission_weight);
-            true
-        } else {
-            false
-        };
+        }
         let exterior = self.has_exterior_layers(side) && self.has_layers();
         let coat = if exterior {
             self.coat.as_ref().map_or(0.0, |coat| coat.probability(wo))
@@ -3330,65 +3359,101 @@ impl OpenPbrBsdf {
         } else {
             0.0
         };
-        if coat == 0.0
-            && fuzz == 0.0
-            && coat_sheet == 0.0
-            && sheet_fuzz == 0.0
-            && interior_fuzz == 0.0
-            && !thin_weighted
-        {
-            return [diffuse, metal, dielectric, 0.0, 0.0, 0.0, 0.0, 0.0];
-        }
-        // Reserve bins across the whole mixture. Nested remapping could make
-        // a one-bin substrate branch unreachable after reserving layer bins.
         let under_fuzz = 1.0 - f64::from(fuzz);
         let non_sheet_fuzz = under_fuzz * (1.0 - f64::from(sheet_fuzz));
         let non_coat = non_sheet_fuzz * (1.0 - f64::from(coat));
         let non_interior_fuzz = 1.0 - f64::from(interior_fuzz);
         let base = non_coat * (1.0 - f64::from(coat_sheet)) * non_interior_fuzz;
-        let weights = [
-            f64::from(diffuse) * base,
-            f64::from(metal) * base,
-            f64::from(dielectric) * dielectric_scale * base,
-            f64::from(coat) * non_sheet_fuzz,
-            f64::from(fuzz),
-            f64::from(coat_sheet) * non_coat,
-            f64::from(sheet_fuzz) * under_fuzz,
-            f64::from(interior_fuzz),
+        let w_diff = f64::from(diffuse) * base;
+        let w_metal = f64::from(metal) * base;
+        let w_diel = f64::from(dielectric) * dielectric_scale * base;
+        let w_coat = f64::from(coat) * non_sheet_fuzz;
+        let w_fuzz = f64::from(fuzz);
+        let w_cs = f64::from(coat_sheet) * non_coat;
+        let w_sf = f64::from(sheet_fuzz) * under_fuzz;
+        let w_if = f64::from(interior_fuzz);
+
+        let mut weights = [
+            w_diff, w_metal, 0.0, 0.0, 0.0, 0.0, w_coat, w_fuzz, w_cs, w_sf, w_if,
         ];
-        group_probabilities(weights, weights.map(|weight| weight > 0.0))
-    }
-
-    fn slot_min_bins(&self, slot: usize) -> u32 {
-        match slot {
-            0 | 4 | 7 => 1,
-            1 if self.smooth => 1,
-            3 if self.coat.as_ref().is_some_and(|c| c.smooth) => 1,
-            _ => 16,
+        let mut active = [
+            w_diff > 0.0,
+            w_metal > 0.0,
+            false,
+            false,
+            false,
+            false,
+            w_coat > 0.0,
+            w_fuzz > 0.0,
+            w_cs > 0.0,
+            w_sf > 0.0,
+            w_if > 0.0,
+        ];
+        if w_diel > 0.0 {
+            if let Some(optics) = &self.thin
+                && (optics.thin_walled || optics.transmission_continuous < 1.0)
+            {
+                let (ev_w, ev_active) = self.thin_event_weights(optics, side, wo);
+                let ev_sum: f64 = ev_w.iter().sum();
+                let ev_count = ev_active.into_iter().filter(|&a| a).count();
+                for k in 0..4 {
+                    if ev_active[k] {
+                        active[2 + k] = true;
+                        weights[2 + k] = if ev_sum > 0.0 {
+                            w_diel * (ev_w[k] / ev_sum)
+                        } else if ev_count > 0 {
+                            w_diel / ev_count as f64
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+            } else {
+                active[4] = true;
+                weights[4] = w_diel;
+            }
         }
+        (weights, active)
     }
 
-    fn flat_mix_probabilities(&self, mix: &BareMix, side: Side, wo: Vec3) -> ([f32; 8], [f32; 8]) {
+    fn sampling_probabilities(&self, side: Side, wo: Vec3) -> [f32; 11] {
+        let (weights, active) = self.region_weights(side, wo);
+        let min_bins = std::array::from_fn(|i| {
+            if active[i] {
+                self.slot_min_bins(side, i)
+            } else {
+                0
+            }
+        });
+        quantize_probabilities(weights, min_bins, 1 << 23)
+    }
+
+    fn flat_mix_probabilities(
+        &self,
+        mix: &BareMix,
+        side: Side,
+        wo: Vec3,
+    ) -> ([f32; 11], [f32; 11]) {
         let cov = self.sampling_probabilities(side, wo);
         let bare = mix.bare.sampling_probabilities(side, wo);
         let w_cov = f64::from(mix.weight);
         let w_bare = 1.0 - w_cov;
-        let mut weights = [0.0_f64; 16];
-        let mut min_bins = [0_u32; 16];
-        for i in 0..8 {
+        let mut weights = [0.0_f64; 22];
+        let mut min_bins = [0_u32; 22];
+        for i in 0..11 {
             if cov[i] > 0.0 {
                 weights[i] = w_cov * f64::from(cov[i]);
-                min_bins[i] = self.slot_min_bins(i);
+                min_bins[i] = self.slot_min_bins(side, i);
             }
             if bare[i] > 0.0 {
-                weights[8 + i] = w_bare * f64::from(bare[i]);
-                min_bins[8 + i] = mix.bare.slot_min_bins(i);
+                weights[11 + i] = w_bare * f64::from(bare[i]);
+                min_bins[11 + i] = mix.bare.slot_min_bins(side, i);
             }
         }
-        let flat = group_probabilities_min_bins(weights, min_bins);
+        let flat = quantize_probabilities(weights, min_bins, 1 << 24);
         (
             std::array::from_fn(|i| flat[i]),
-            std::array::from_fn(|i| flat[8 + i]),
+            std::array::from_fn(|i| flat[11 + i]),
         )
     }
 
@@ -3396,87 +3461,53 @@ impl OpenPbrBsdf {
         match slot {
             0 => Group::Diffuse,
             1 => Group::Metal(u_remapped),
-            2 => Group::Dielectric(u_remapped),
-            3 => Group::Coat(u_remapped),
-            4 => Group::Fuzz(u_remapped),
-            5 => Group::CoatSheet(u_remapped),
-            6 => Group::SheetFuzz(u_remapped),
+            2 => Group::DielectricDeltaReflect,
+            3 => Group::DielectricDeltaTransmit,
+            4 => Group::Dielectric(u_remapped),
+            5 => Group::DielectricTransmit(u_remapped),
+            6 => Group::Coat(u_remapped),
+            7 => Group::Fuzz(u_remapped),
+            8 => Group::CoatSheet(u_remapped),
+            9 => Group::SheetFuzz(u_remapped),
             _ => Group::InteriorFuzz,
         }
     }
 
-    fn select_flat(cov_p: [f32; 8], bare_p: [f32; 8], u: f32) -> Option<(bool, Group)> {
+    fn select_flat(cov_p: [f32; 11], bare_p: [f32; 11], u: f32) -> Option<(bool, Group)> {
         let mut edge = 0.0_f32;
         let mut last_active = None;
-        for k in 0..16 {
-            let p = if k < 8 { cov_p[k] } else { bare_p[k - 8] };
+        for k in 0..22 {
+            let p = if k < 11 { cov_p[k] } else { bare_p[k - 11] };
             if p <= 0.0 {
                 continue;
             }
             let next = edge + p;
             last_active = Some((k, edge, p));
             if u < next {
-                return Some((k < 8, Self::group_for_slot(k % 8, remap(u - edge, p))));
+                return Some((k < 11, Self::group_for_slot(k % 11, remap(u - edge, p))));
             }
             edge = next;
         }
         let (k, edge, p) = last_active?;
-        Some((k < 8, Self::group_for_slot(k % 8, remap(u - edge, p))))
+        Some((k < 11, Self::group_for_slot(k % 11, remap(u - edge, p))))
     }
 
-    fn select(
-        [
-            diffuse,
-            metal,
-            dielectric,
-            coat,
-            fuzz,
-            coat_sheet,
-            sheet_fuzz,
-            interior_fuzz,
-        ]: [f32; 8],
-        u: f32,
-    ) -> Option<Group> {
-        if coat == 0.0
-            && fuzz == 0.0
-            && coat_sheet == 0.0
-            && sheet_fuzz == 0.0
-            && interior_fuzz == 0.0
-        {
-            return Self::select_base([diffuse, metal, dielectric], u);
+    fn select(probs: [f32; 11], u: f32) -> Option<Group> {
+        let mut edge = 0.0_f32;
+        let mut last_active = None;
+        for (k, p) in probs.into_iter().enumerate() {
+            if p <= 0.0 {
+                continue;
+            }
+            let next = edge + p;
+            last_active = Some((k, edge, p));
+            if u < next {
+                return Some(Self::group_for_slot(k, remap(u - edge, p)));
+            }
+            edge = next;
         }
-        let metal_end = diffuse + metal;
-        let base_end = metal_end + dielectric;
-        let coat_end = base_end + coat;
-        let fuzz_end = coat_end + fuzz;
-        let coat_sheet_end = fuzz_end + coat_sheet;
-        let sheet_fuzz_end = coat_sheet_end + sheet_fuzz;
-        if u < diffuse {
-            Some(Group::Diffuse)
-        } else if metal > 0.0
-            && (u < metal_end
-                || dielectric + coat + fuzz + coat_sheet + sheet_fuzz + interior_fuzz == 0.0)
-        {
-            Some(Group::Metal(remap(u - diffuse, metal)))
-        } else if dielectric > 0.0
-            && (u < base_end || coat + fuzz + coat_sheet + sheet_fuzz + interior_fuzz == 0.0)
-        {
-            Some(Group::Dielectric(remap(u - metal_end, dielectric)))
-        } else if coat > 0.0
-            && (u < coat_end || fuzz + coat_sheet + sheet_fuzz + interior_fuzz == 0.0)
-        {
-            Some(Group::Coat(remap(u - base_end, coat)))
-        } else if fuzz > 0.0 && (u < fuzz_end || coat_sheet + sheet_fuzz + interior_fuzz == 0.0) {
-            Some(Group::Fuzz(remap(u - coat_end, fuzz)))
-        } else if coat_sheet > 0.0 && (u < coat_sheet_end || sheet_fuzz + interior_fuzz == 0.0) {
-            Some(Group::CoatSheet(remap(u - fuzz_end, coat_sheet)))
-        } else if sheet_fuzz > 0.0 && (u < sheet_fuzz_end || interior_fuzz == 0.0) {
-            Some(Group::SheetFuzz(remap(u - coat_sheet_end, sheet_fuzz)))
-        } else if interior_fuzz > 0.0 {
-            Some(Group::InteriorFuzz)
-        } else {
-            None
-        }
+        let (k, edge, p) = last_active?;
+        Some(Self::group_for_slot(k, remap(u - edge, p)))
     }
 
     fn sample_dielectric(
@@ -3506,9 +3537,9 @@ impl OpenPbrBsdf {
                 )
             });
         }
-        let h = self.ggx.sample_visible(wo, u_dir);
+        let (h, cos) = self.ggx.sample_visible_with_cosine(wo, u_dir);
         let eta = side.eta(self.ior[side.index()]);
-        let interface = Interface::new(f64::from(wo.dot(h)), eta);
+        let interface = Interface::new(cos, eta);
         if remap(u - p, 1.0 - p) < self.transmission_probability(side, interface.reflectance) {
             let wi = interface.refract(wo, h, eta);
             Some((flip_z(wi_z(wi)), LobeKind::DielectricTransmission))
@@ -3691,7 +3722,7 @@ impl OpenPbrBsdf {
         }
         if wi.z > 0.0 {
             if self.thin.is_none() && self.smooth {
-                let f_refl = self.exterior_smooth_reflectance(side, f64::from(wo.z), f);
+                let f_refl = self.exterior_smooth_reflectance(side, precise_abs_z(wo), f);
                 [values.metallic, values.specular] = self.mirror_weights(side, wo.z, f_refl);
                 if self.has_layers() && self.metal_weight > 0.0 {
                     let support = conductor_fresnel(self.metal, self.specular, wo.z);
@@ -3856,7 +3887,7 @@ impl OpenPbrBsdf {
         wo: Vec3,
         lobe: LobeKind,
         mode: TransportMode,
-        [_, metal, dielectric, coat, _, _, _, _]: [f32; 8],
+        [_, metal, rd, td, diel_base, _, coat, _, _, _, _]: [f32; 11],
     ) -> Option<(BsdfSample, LobeValues)> {
         let coat = if self.coat.as_ref().is_some_and(|coat| coat.smooth) {
             coat
@@ -3866,24 +3897,23 @@ impl OpenPbrBsdf {
         let (wi, pdf, eta, fresnel) = if let Some(optics) = &self.thin {
             let eta = self.thin_eta(optics, side);
             let interface = Interface::new(precise_abs_z(wo), eta);
-            let [r, t, ..] = self.thin_events(optics, side, wo);
             if lobe == LobeKind::DielectricTransmission {
                 let (wi, eta) = if optics.thin_walled {
                     (-wo, 1.0)
                 } else {
                     (interface.refract(wo, Vec3::Z, eta), eta)
                 };
-                (wi, dielectric * t, eta, interface.reflectance)
+                (wi, td, eta, interface.reflectance)
             } else {
                 (
                     reflect(wo, Vec3::Z),
-                    if self.smooth { metal } else { 0.0 } + dielectric * r + coat,
+                    if self.smooth { metal } else { 0.0 } + rd + coat,
                     1.0,
                     interface.reflectance,
                 )
             }
         } else {
-            self.delta_geometry(side, wo, lobe, [metal, dielectric, coat])
+            self.delta_geometry(side, wo, lobe, [metal, diel_base, coat])
         };
         let values = self.delta_values(side, wo, wi, fresnel, transmission_scale(mode, eta));
         Some((
@@ -3911,7 +3941,10 @@ impl TryFrom<OpenPbrParams> for OpenPbrBsdf {
 enum Group {
     Diffuse,
     Metal(f32),
+    DielectricDeltaReflect,
+    DielectricDeltaTransmit,
     Dielectric(f32),
+    DielectricTransmit(f32),
     Coat(f32),
     Fuzz(f32),
     CoatSheet(f32),
@@ -4122,9 +4155,33 @@ impl ElevationCdf {
         };
         let (sin_phi, cos_phi) = (std::f64::consts::TAU * f64::from(v)).sin_cos();
         let mut wi = DVec3::new(radius * cos_phi, radius * sin_phi, mu).as_vec3();
-        if self.edges[0] > 0.0 && precise_abs_z(wi) <= self.edges[0] {
-            let shrink = 1.0 - 4.0 * f32::EPSILON;
-            wi = Vec3::new(wi.x * shrink, wi.y * shrink, wi.z).normalize();
+        if self.edges[0] > 0.0 {
+            let ok = |w: Vec3| direction(w).is_some_and(|n| precise_abs_z(n) > self.edges[0]);
+            if !ok(wi) {
+                let mut cand = wi;
+                for _ in 0..8 {
+                    cand = if cand.z < 1.0 {
+                        let next_z = cand.z.next_up().min(1.0);
+                        let r_xy = cand.x.hypot(cand.y);
+                        let next_r = ((1.0 - f64::from(next_z)) * (1.0 + f64::from(next_z)))
+                            .max(0.0)
+                            .sqrt() as f32;
+                        if r_xy > 0.0 && next_r > 0.0 {
+                            let scale = next_r / r_xy;
+                            Vec3::new(cand.x * scale, cand.y * scale, next_z)
+                        } else {
+                            Vec3::Z
+                        }
+                    } else {
+                        let shrink = 1.0 - 4.0 * f32::EPSILON;
+                        Vec3::new(cand.x * shrink, cand.y * shrink, cand.z)
+                    };
+                    if ok(cand) {
+                        break;
+                    }
+                }
+                wi = if ok(cand) { cand } else { Vec3::Z };
+            }
         }
         let weight = if self.pdf_scale[idx] > 0.0 {
             (std::f64::consts::PI * self.pdf_scale[idx]).recip()
@@ -4152,38 +4209,60 @@ impl ElevationCdf {
     }
 }
 
-// The sampler supplies a 24-bit uniform. Store interval widths on that
-// same grid so that the branch boundaries and reported probabilities agree.
-fn group_probabilities_min_bins<const N: usize>(weights: [f64; N], min_bins: [u32; N]) -> [f32; N] {
-    const BINS: u32 = 1 << 24;
-    let reserved_total: u32 = min_bins.into_iter().sum();
+// The sampler supplies a 24-bit uniform. Store interval widths on an exact
+// power-of-two grid so branch boundaries and reported probabilities agree,
+// while preserving exact proportionality when slots exceed their floor.
+fn quantize_probabilities<const N: usize>(
+    weights: [f64; N],
+    min_bins: [u32; N],
+    total_bins: u32,
+) -> [f32; N] {
     let sum = weights.iter().sum::<f64>();
-    let remaining = f64::from(BINS - reserved_total);
-    let last = min_bins.iter().rposition(|&bins| bins > 0);
-    let mut cumulative = 0.0;
-    let mut edge = 0_u32;
-    let mut reserved = 0_u32;
-    std::array::from_fn(|i| {
+    let active_count = min_bins.into_iter().filter(|&b| b > 0).count();
+    let mut bins = [0_u32; N];
+    if active_count == 0 {
+        return [0.0; N];
+    }
+    let scale = f64::from(total_bins);
+    for i in 0..N {
         if min_bins[i] == 0 {
-            return 0.0;
+            continue;
         }
-        reserved += min_bins[i];
-        cumulative += weights[i];
-        let next = if Some(i) == last {
-            BINS
-        } else if sum > 0.0 {
-            (remaining * (cumulative / sum)).round() as u32 + reserved
+        let target = if sum > 0.0 {
+            (scale * (weights[i] / sum)).round() as u32
         } else {
-            reserved
+            total_bins / active_count as u32
         };
-        let bins = next - edge;
-        edge = next;
-        bins as f32 / BINS as f32
-    })
+        bins[i] = target.max(min_bins[i]);
+    }
+    let mut current: i64 = bins.iter().map(|&b| i64::from(b)).sum();
+    let goal = i64::from(total_bins);
+    while current > goal {
+        let excess_amt = (current - goal) as u32;
+        let best = (0..N)
+            .filter(|&i| bins[i] > min_bins[i])
+            .max_by_key(|&i| bins[i] - min_bins[i]);
+        let Some(idx) = best else {
+            break;
+        };
+        let take = excess_amt.min(bins[idx] - min_bins[idx]);
+        bins[idx] -= take;
+        current -= i64::from(take);
+    }
+    while current < goal {
+        let need = (goal - current) as u32;
+        let best = (0..N).filter(|&i| min_bins[i] > 0).max_by_key(|&i| bins[i]);
+        let Some(idx) = best else {
+            break;
+        };
+        bins[idx] += need;
+        current += i64::from(need);
+    }
+    bins.map(|b| b as f32 / total_bins as f32)
 }
 
 fn group_probabilities<const N: usize>(weights: [f64; N], active: [bool; N]) -> [f32; N] {
-    group_probabilities_min_bins(weights, active.map(u32::from))
+    quantize_probabilities(weights, active.map(u32::from), 1 << 24)
 }
 
 const MAX_REMAPPED_UNIFORM: f32 = 1.0_f32.next_down();

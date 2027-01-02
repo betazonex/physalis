@@ -7258,3 +7258,214 @@ fn thin_film_coat_boundary_interior_fuzz_and_flat_mix_reachability() {
         assert!(max_pdf_err < 1e-6);
     }
 }
+
+#[test]
+fn thin_film_bare_glass_flat_events_and_cone_edge_reachability() {
+    // Bare solid glass and partial-film solid glass share precise_abs_z at specular_ior=0.01.
+    {
+        let wo = Vec3::new(0.0099995, 0.0, 0.99995).normalize();
+        let theta = wo.x.atan2(wo.z);
+        let bare = material(OpenPbrParams {
+            specular_ior: 0.01,
+            transmission_weight: 1.0,
+            specular_roughness: 0.0,
+            ..OpenPbrParams::default()
+        });
+        let events = delta_events(&bare, theta);
+        let trans_event = events
+            .iter()
+            .find(|e| e.lobe == LobeKind::DielectricTransmission)
+            .expect("bare smooth glass must have transmission impulse");
+        assert!(
+            trans_event.weight.to_array()[0] > 0.45,
+            "unexpected bare transmission weight: {:?}",
+            trans_event.weight
+        );
+        let mut refl_draws = 0_u32;
+        let mut trans_draws = 0_u32;
+        let mut total = [0.0_f64; 3];
+        let trials = 4096_u32;
+        for i in 0..trials {
+            let mut rng = SobolSampler::new([81, 82], i, 17);
+            let sample = bare
+                .sample_with_mode(wo, rng.next_1d(), rng.next_2d(), TransportMode::Importance)
+                .unwrap();
+            assert!(sample.is_delta && sample.pdf > 0.0);
+            if sample.wi.z > 0.0 {
+                refl_draws += 1;
+            } else {
+                trans_draws += 1;
+            }
+            for (c, v) in sample.value.to_array().into_iter().enumerate() {
+                total[c] += f64::from(v) / f64::from(sample.pdf);
+            }
+        }
+        let est = total.map(|v| v / f64::from(trials));
+        let half_film = material(OpenPbrParams {
+            specular_ior: 0.01,
+            transmission_weight: 1.0,
+            specular_roughness: 0.0,
+            thin_film_weight: 0.5,
+            ..OpenPbrParams::default()
+        });
+        let report = white_furnace(&half_film, &[theta], 65_536, 17).unwrap();
+        let a_half = report.samples[0].directional_albedo.to_array();
+        println!(
+            "Bare/half-film glass critical boundary (ior=0.01, wo={wo:?}): bare refl/trans={refl_draws}/{trans_draws}, bare_est={est:?}, half_film_65536={a_half:?}"
+        );
+        assert!(refl_draws > 0 && trans_draws > 0);
+        for c in 0..3 {
+            assert!((est[c] - 1.0).abs() < 1e-4, "bare_est={est:?}");
+            assert!((a_half[c] - 1.0).abs() < 0.005, "half_film={a_half:?}");
+        }
+        assert!(report.conserves_energy(0.01), "{report:?}");
+    }
+
+    // Flat (region, group, event) 24-bit grid: rare bare transmission impulse at 1.0_f32.next_down().
+    {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: true,
+            transmission_weight: 1.0,
+            specular_roughness: 0.0,
+            specular_ior: 1.5,
+            thin_film_ior: 0.4,
+            thin_film_weight: 1.0_f32.next_down(),
+            ..OpenPbrParams::default()
+        });
+        let wo = Vec3::new((1.0 - 0.01_f32 * 0.01).sqrt(), 0.0, 0.01);
+        let theta = wo.x.atan2(wo.z);
+        let events = delta_events(&bsdf, theta);
+        let trans_event = events
+            .iter()
+            .find(|e| e.lobe == LobeKind::DielectricTransmission)
+            .expect("bare transmission impulse must exist");
+        assert!(trans_event.weight.luminance() > 0.0);
+
+        let bin = (1.0_f64 / f64::from(1_u32 << 24)) as f32;
+        let mut hit_refl = false;
+        let mut hit_trans = None;
+        for k in 0_u32..32 {
+            for u_lobe in [k as f32 * bin, 1.0 - (k + 1) as f32 * bin] {
+                if !(0.0..1.0).contains(&u_lobe) {
+                    continue;
+                }
+                let sample = bsdf.sample(wo, u_lobe, [0.5, 0.5]).unwrap();
+                assert!(sample.is_delta && sample.pdf > 0.0);
+                if sample.lobe == LobeKind::SpecularReflection {
+                    hit_refl = true;
+                } else if sample.lobe == LobeKind::DielectricTransmission {
+                    assert_eq!(sample.wi, -wo);
+                    for (a, b) in sample
+                        .value
+                        .to_array()
+                        .into_iter()
+                        .zip(trans_event.weight.to_array())
+                    {
+                        assert!(
+                            (a - b).abs() / b.max(1e-30) < 1e-5,
+                            "sample={a:e}, delta_event={b:e}"
+                        );
+                    }
+                    hit_trans = Some((u_lobe, sample.pdf, sample.value.to_array()));
+                }
+            }
+        }
+        let (u_hit, trans_pdf, trans_val) =
+            hit_trans.expect("rare bare transmission impulse must be reachable on 24-bit grid");
+        println!(
+            "Rare bare sheet transmission impulse (w=1-2^-24, wo.z=0.01): hit at u={u_hit:.8}, pdf={trans_pdf:.8e}, value={trans_val:?}, hit_refl={hit_refl}"
+        );
+        assert!(hit_refl);
+    }
+
+    // Flat (region, group, event) 24-bit grid: matched sheet continuous reflection at tiny coverage.
+    for transmission_weight in [0.0_f32, 1.0_f32] {
+        for coverage in [1e-10_f32, f32::from_bits(1)] {
+            let bsdf = material(OpenPbrParams {
+                geometry_thin_walled: true,
+                transmission_weight,
+                specular_ior: 1.0,
+                specular_roughness: 0.001,
+                thin_film_weight: coverage,
+                ..OpenPbrParams::default()
+            });
+            let wo = Vec3::Z;
+            let pdf_normal = bsdf.pdf(wo, wo);
+            assert!(pdf_normal > 0.0);
+
+            let bin = (1.0_f64 / f64::from(1_u32 << 24)) as f32;
+            let mut hit_cont_refl = None;
+            let mut max_pdf_err = 0.0_f32;
+            for k in 0_u32..64 {
+                let u_lobe = k as f32 * bin;
+                let sample = bsdf.sample(wo, u_lobe, [0.5, 0.5]).unwrap();
+                if !sample.is_delta {
+                    let queried = bsdf.pdf(wo, sample.wi);
+                    max_pdf_err =
+                        max_pdf_err.max((sample.pdf - queried).abs() / sample.pdf.max(queried));
+                    assert_eq!(sample.value, bsdf.eval(wo, sample.wi));
+                    if sample.lobe == LobeKind::SpecularReflection {
+                        hit_cont_refl = Some((k, sample.pdf, queried));
+                    }
+                }
+            }
+            let (k_hit, s_pdf, q_pdf) = hit_cont_refl.unwrap_or_else(|| {
+                panic!(
+                    "matched sheet continuous reflection unreachable for trans={transmission_weight}, coverage={coverage:e}"
+                )
+            });
+            println!(
+                "Matched sheet continuous reflection (trans={transmission_weight}, coverage={coverage:e}): pdf(Z,Z)={pdf_normal:.8}, hit at bin={k_hit}, sample.pdf={s_pdf:.8}, queried={q_pdf:.8}, max_pdf_err={max_pdf_err:.8}"
+            );
+            assert!(max_pdf_err < 1e-6);
+        }
+    }
+
+    // Transmitted subsurface sole bin at g=(-1.0_f32).next_up() and thin_film_ior=0.02 stays inside cone.
+    {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: true,
+            specular_roughness: 0.0,
+            thin_film_weight: 1.0,
+            thin_film_ior: 0.02,
+            subsurface_weight: 0.1,
+            subsurface_color: [1.0; 3],
+            subsurface_scatter_anisotropy: (-1.0_f32).next_up(),
+            ..OpenPbrParams::default()
+        });
+        let wo = Vec3::Z;
+        let pdf_neg = bsdf.pdf(wo, -wo);
+        assert!(pdf_neg > 0.0, "expected positive pdf(Z, -Z), got {pdf_neg}");
+        let mut max_pdf_err = 0.0_f32;
+        let mut min_sample_pdf = f32::INFINITY;
+        for i in 0..1024_u32 {
+            let v = match i {
+                0 => 0.0,
+                1 => 0.25,
+                2 => 0.5,
+                3 => 0.75,
+                4 => 1.0_f32.next_down(),
+                _ => SobolSampler::new([83, 84], i, 0).next_1d(),
+            };
+            let sample = bsdf
+                .sample(wo, 0.0, [1.0_f32.next_down(), v])
+                .unwrap_or_else(|| panic!("cone-edge sample returned None at v={v}"));
+            assert_eq!(sample.lobe, LobeKind::Subsurface);
+            assert!(!sample.is_delta);
+            assert!(
+                sample.wi.z < 0.0,
+                "expected transmitted hemisphere, got {:?}",
+                sample.wi
+            );
+            assert!(sample.pdf.is_finite() && sample.pdf > 0.0);
+            let queried = bsdf.pdf(wo, sample.wi);
+            max_pdf_err = max_pdf_err.max((sample.pdf - queried).abs() / sample.pdf.max(queried));
+            min_sample_pdf = min_sample_pdf.min(sample.pdf);
+            assert_eq!(sample.value, bsdf.eval(wo, sample.wi));
+        }
+        println!(
+            "Sole transmitted subsurface cone-edge (film_ior=0.02, sub=0.1, g=-0.99999994): 1024/1024 Some, pdf(Z,-Z)={pdf_neg:.6e}, min_sample_pdf={min_sample_pdf:.6e}, max_pdf_err={max_pdf_err:.8}"
+        );
+        assert!(max_pdf_err < 1e-6);
+    }
+}
