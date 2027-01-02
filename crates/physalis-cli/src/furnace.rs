@@ -60,6 +60,7 @@ impl Furnace {
                     self.mtlx_material.as_deref(),
                     self.material_index,
                     self.meters_per_scene_unit,
+                    "--mtlx-material",
                 )?
             } else {
                 self.preset

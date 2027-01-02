@@ -159,7 +159,7 @@ pub(crate) fn luminance_to_nits(value: f32, unit: Option<LuminanceUnit>) -> Opti
 ///
 /// When `meters_per_scene_unit` matches a standard MaterialX distance unit exactly, the value is
 /// exported directly in that unit to preserve bit-exact round-trips. Otherwise, the value is
-/// scaled to meters.
+/// scaled to meters, flushing subnormal results to zero.
 #[must_use]
 pub(crate) fn scene_distance_export_unit(
     scene_value: f32,
@@ -172,7 +172,12 @@ pub(crate) fn scene_distance_export_unit(
     }
     let meters = (f64::from(scene_value) * meters_per_scene_unit) as f32;
     if meters.is_finite() {
-        Some(("meter", if meters == 0.0 { 0.0 } else { meters }))
+        let meters = if meters == 0.0 || meters.is_subnormal() {
+            0.0
+        } else {
+            meters
+        };
+        Some(("meter", meters))
     } else {
         None
     }
@@ -184,4 +189,54 @@ pub(crate) fn is_valid_scene_unit_scale(meters_per_scene_unit: f64) -> bool {
     meters_per_scene_unit.is_finite()
         && !meters_per_scene_unit.is_subnormal()
         && meters_per_scene_unit > 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use physalis_bsdf::OpenPbrParams;
+
+    use super::*;
+    use crate::{
+        ExportOptions, ParseOptions, export_openpbr_with_options, parse_openpbr_with_options,
+    };
+
+    #[test]
+    fn nonstandard_scale_flushes_subnormal_meters_before_round_trip() {
+        let meters_per_scene_unit = 0.5;
+        let min_normal = f32::MIN_POSITIVE;
+        let material = OpenPbrParams {
+            transmission_depth: min_normal,
+            subsurface_radius: 2.0 * min_normal,
+            ..OpenPbrParams::default()
+        };
+        assert_eq!(
+            scene_distance_export_unit(material.transmission_depth, meters_per_scene_unit),
+            Some(("meter", 0.0))
+        );
+        assert_eq!(
+            scene_distance_export_unit(material.subsurface_radius, meters_per_scene_unit),
+            Some(("meter", min_normal))
+        );
+        let source = export_openpbr_with_options(
+            &material,
+            &ExportOptions {
+                meters_per_scene_unit,
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        let imported = parse_openpbr_with_options(
+            &source,
+            &ParseOptions {
+                meters_per_scene_unit,
+                ..ParseOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(imported.params.transmission_depth, 0.0);
+        assert_eq!(
+            imported.params.subsurface_radius,
+            material.subsurface_radius
+        );
+    }
 }

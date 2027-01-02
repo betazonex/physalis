@@ -141,6 +141,7 @@ impl SceneSource {
                     &path,
                     self.mtlx_material.as_deref(),
                     self.meters_per_scene_unit,
+                    "--mtlx-material",
                 )?;
                 let mut preview = presets::scene(Preset::MaterialBall, aspect)?;
                 preview.materials[0] = loaded.params;
@@ -158,6 +159,7 @@ impl SceneSource {
                 self.mtlx_material.as_deref(),
                 0,
                 self.meters_per_scene_unit,
+                "--mtlx-material",
             )?;
             let material_count = scene.materials.len();
             let slot = scene.materials.get_mut(self.material_index).ok_or_else(|| {
