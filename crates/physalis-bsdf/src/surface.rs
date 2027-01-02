@@ -199,6 +199,13 @@ impl Default for BsdfOptions {
     }
 }
 
+#[derive(Debug, Clone)]
+struct BareMix {
+    bare: Box<OpenPbrBsdf>,
+    weight: f32,
+    proposal: f32,
+}
+
 /// Validated OpenPBR core material with precomputed GGX directional albedos.
 ///
 /// Directions point away from the surface in a right-handed local frame with
@@ -249,7 +256,7 @@ pub struct OpenPbrBsdf {
     interior_fuzz: Option<Box<InteriorFuzzLayer>>,
     fuzz: Option<Box<Fuzz>>,
     thin: Option<Box<ThinOptics>>,
-    bare_mix: Option<(Box<Self>, f32)>,
+    bare_mix: Option<BareMix>,
     diffuse_fraction: f32,
     layered: bool,
     defer_sheet_fuzz: bool,
@@ -417,7 +424,11 @@ impl OpenPbrBsdf {
                 bare.thin_sheet_fuzz = bare.build_thin_sheet_fuzz_layer(lanes);
                 bare.interior_fuzz = bare.build_interior_fuzz_layer(lanes);
             }
-            bsdf.bare_mix = Some((Box::new(bare), params.thin_film_weight));
+            bsdf.bare_mix = Some(BareMix {
+                bare: Box::new(bare),
+                weight: params.thin_film_weight,
+                proposal: region_proposal_probability(params.thin_film_weight),
+            });
         } else {
             // Build the unfuzzed coat-sheet cavity first, then measure reciprocal
             // fuzz compensation over the combined coated sheet.
@@ -1158,7 +1169,7 @@ impl OpenPbrBsdf {
         if self
             .bare_mix
             .as_ref()
-            .is_some_and(|(bare, _)| bare.has_continuous_lobe(wo))
+            .is_some_and(|mix| mix.bare.has_continuous_lobe(wo))
         {
             return true;
         }
@@ -1258,9 +1269,10 @@ impl OpenPbrBsdf {
 
     fn evaluate_local(&self, side: Side, wo: Vec3, wi: Vec3, mode: TransportMode) -> LobeValues {
         let covered = self.evaluate_region(side, wo, wi, mode);
-        self.bare_mix.as_ref().map_or(covered, |(bare, weight)| {
-            bare.evaluate_region(side, wo, wi, mode)
-                .blend(covered, *weight)
+        self.bare_mix.as_ref().map_or(covered, |mix| {
+            mix.bare
+                .evaluate_region(side, wo, wi, mode)
+                .blend(covered, mix.weight)
         })
     }
 
@@ -2233,24 +2245,24 @@ impl OpenPbrBsdf {
                 .opaque_dielectric
                 .as_ref()
                 .filter(|t| t.mean_loss != Rgb::ZERO)
-                .map_or(0.0, |t| {
-                    t.at(wo).loss.to_array().into_iter().fold(0.0_f32, f32::max)
-                        * (1.0 - optics.transmission_weight)
+                .map_or(0.0_f64, |t| {
+                    f64::from(t.at(wo).loss.to_array().into_iter().fold(0.0_f32, f32::max))
+                        * (1.0 - f64::from(optics.transmission_weight))
                 });
             let sheet_loss = optics.dielectric[0]
                 .as_ref()
                 .filter(|t| t.mean_loss != Rgb::ZERO)
-                .map_or(0.0, |t| {
-                    t.at(wo).loss.to_array().into_iter().fold(0.0_f32, f32::max)
-                        * optics.transmission_weight
+                .map_or(0.0_f64, |t| {
+                    f64::from(t.at(wo).loss.to_array().into_iter().fold(0.0_f32, f32::max))
+                        * f64::from(optics.transmission_weight)
                 });
             let total = opaque_loss + sheet_loss;
             if total <= 0.0 {
                 return (0.0, 1.0);
             }
-            let p = total.clamp(0.02, 0.8);
+            let p = (total as f32).clamp(0.02, 0.8);
             let sheet_frac = match (opaque_loss > 0.0, sheet_loss > 0.0) {
-                (true, true) => (sheet_loss / total).clamp(0.02, 0.98),
+                (true, true) => ((sheet_loss / total) as f32).clamp(0.02, 0.98),
                 (false, true) => 1.0,
                 _ => 0.0,
             };
@@ -2290,16 +2302,19 @@ impl OpenPbrBsdf {
             return (0.0, 0.0);
         }
         let cross = optics.cross_scatter[side.index()];
-        let refl_color = loss
-            * (Rgb::ONE - cross)
-            * self.dielectric_tint(side)
-            * self.reflection_weight[side.index()];
+        let refl_color = scale_color(
+            multiply_color(
+                multiply_color(loss, Rgb::ONE - cross),
+                self.dielectric_tint(side),
+            ),
+            self.reflection_weight[side.index()],
+        );
         let trans_color = if self.transmits()
             && optics.dielectric[1 - side.index()]
                 .as_ref()
                 .is_some_and(|other| other.mean_loss != Rgb::ZERO)
         {
-            loss * cross * self.transmission
+            multiply_color(multiply_color(loss, cross), self.transmission)
         } else {
             Rgb::ZERO
         };
@@ -2775,8 +2790,13 @@ impl OpenPbrBsdf {
 
     fn pdf_local(&self, side: Side, wo: Vec3, wi: Vec3) -> f32 {
         let covered = self.pdf_region(side, wo, wi);
-        self.bare_mix.as_ref().map_or(covered, |(bare, weight)| {
-            (1.0 - weight) * bare.pdf_region(side, wo, wi) + weight * covered
+        self.bare_mix.as_ref().map_or(covered, |mix| {
+            let p_covered = f64::from(mix.proposal);
+            let p_bare = 1.0 - p_covered;
+            positive_float(
+                p_bare * f64::from(mix.bare.pdf_region(side, wo, wi))
+                    + p_covered * f64::from(covered),
+            )
         })
     }
 
@@ -2952,13 +2972,16 @@ impl OpenPbrBsdf {
         u_dir: [f32; 2],
         mode: TransportMode,
     ) -> Option<(BsdfSample, LobeValues)> {
-        if let Some((bare, weight)) = &self.bare_mix {
-            let weight = *weight;
+        if let Some(mix) = &self.bare_mix {
+            let weight = mix.weight;
+            let p_covered = mix.proposal;
+            let p_bare = 1.0 - p_covered;
             let (side, local) = sample_input(wo, u_lobe, u_dir)?;
-            let (mut sample, _) = if u_lobe < weight {
-                self.sample_region(wo, remap(u_lobe, weight), u_dir, mode)?
+            let (mut sample, _) = if u_lobe < p_covered {
+                self.sample_region(wo, remap(u_lobe, p_covered), u_dir, mode)?
             } else {
-                bare.sample_region(wo, remap(u_lobe - weight, 1.0 - weight), u_dir, mode)?
+                mix.bare
+                    .sample_region(wo, remap(u_lobe - p_covered, p_bare), u_dir, mode)?
             };
             let values = if sample.is_delta {
                 let event = |bsdf: &Self| {
@@ -2974,9 +2997,12 @@ impl OpenPbrBsdf {
                         (candidate.pdf, values)
                     })
                 };
-                let (bare_pdf, bare_values) = event(bare);
+                let (bare_pdf, bare_values) = event(&mix.bare);
                 let (covered_pdf, covered_values) = event(self);
-                sample.pdf = (1.0 - weight) * bare_pdf + weight * covered_pdf;
+                sample.pdf = positive_float(
+                    f64::from(p_bare) * f64::from(bare_pdf)
+                        + f64::from(p_covered) * f64::from(covered_pdf),
+                );
                 bare_values.blend(covered_values, weight)
             } else {
                 let wi = side.orient(direction(sample.wi)?);
@@ -3241,6 +3267,7 @@ impl OpenPbrBsdf {
 
     fn sampling_probabilities(&self, side: Side, wo: Vec3) -> [f32; 8] {
         let [mut diffuse, metal, mut dielectric] = self.mixture[side.index()];
+        let mut dielectric_scale = 1.0_f64;
         let thin_weighted = if let Some(optics) = &self.thin
             && diffuse > 0.0
             && dielectric > 0.0
@@ -3262,7 +3289,7 @@ impl OpenPbrBsdf {
             && self.opaque_exterior_ior == 1.0
             && !self.transmits()
         {
-            dielectric *= self.transmission_weight;
+            dielectric_scale = f64::from(self.transmission_weight);
             true
         } else {
             false
@@ -3322,7 +3349,7 @@ impl OpenPbrBsdf {
         let weights = [
             f64::from(diffuse) * base,
             f64::from(metal) * base,
-            f64::from(dielectric) * base,
+            f64::from(dielectric) * dielectric_scale * base,
             f64::from(coat) * non_sheet_fuzz,
             f64::from(fuzz),
             f64::from(coat_sheet) * non_coat,
@@ -3638,12 +3665,12 @@ impl OpenPbrBsdf {
 
     pub(crate) fn ideal_events(&self, wo: Vec3) -> Vec<crate::diagnostics::DeltaEvent> {
         let mut covered = self.ideal_region(wo);
-        if let Some((bare, weight)) = &self.bare_mix {
+        if let Some(mix) = &self.bare_mix {
             for event in &mut covered {
-                event.weight = scale_color(event.weight, *weight);
+                event.weight = scale_color(event.weight, mix.weight);
             }
-            for mut event in bare.ideal_region(wo) {
-                event.weight = scale_color(event.weight, 1.0 - weight);
+            for mut event in mix.bare.ideal_region(wo) {
+                event.weight = scale_color(event.weight, 1.0 - mix.weight);
                 if let Some(existing) = covered.iter_mut().find(|existing| {
                     existing.direction == event.direction && existing.lobe == event.lobe
                 }) {
@@ -3946,6 +3973,11 @@ fn group_probabilities<const N: usize>(weights: [f64; N], active: [bool; N]) -> 
         edge = next;
         bins as f32 / BINS as f32
     })
+}
+
+fn region_proposal_probability(weight: f32) -> f32 {
+    let w = f64::from(weight);
+    group_probabilities([w, 1.0 - w], [true, true])[0]
 }
 
 const MAX_REMAPPED_UNIFORM: f32 = 1.0 - f32::EPSILON;

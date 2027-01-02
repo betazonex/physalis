@@ -6340,3 +6340,129 @@ fn thin_sheet_subsurface_fuzz_return_preserves_neutral_glass_lobes() {
         );
     }
 }
+
+#[test]
+fn thin_film_subnormal_and_near_unit_coverage_preserves_finite_pdf_and_energy() {
+    let subnormal = f32::from_bits(1);
+    let near_unit = 1.0 - f32::EPSILON;
+    let boundary_u = [
+        0.0_f32,
+        subnormal,
+        1e-8_f32,
+        5e-8_f32,
+        1e-7_f32,
+        0.5_f32,
+        1.0 - 2.0 * f32::EPSILON,
+        near_unit,
+    ];
+    let u_dirs = [[0.0_f32, 0.0], [0.25, 0.37], [0.75, 0.81], [0.999999, 0.5]];
+
+    for thin_walled in [false, true] {
+        for roughness in [0.0_f32, 0.2_f32] {
+            for coverage in [subnormal, near_unit] {
+                let bsdf = material(OpenPbrParams {
+                    geometry_thin_walled: thin_walled,
+                    specular_ior: 1.0,
+                    specular_roughness: roughness,
+                    transmission_weight: 1.0,
+                    thin_film_weight: coverage,
+                    ..OpenPbrParams::default()
+                });
+
+                // Exact 2-spp boundary seed check.
+                let two_spp = white_furnace(&bsdf, &[0.0], 2, 3_052_579_836_232_902_212).unwrap();
+                let s0 = &two_spp.samples[0];
+                for ch in s0
+                    .directional_albedo
+                    .to_array()
+                    .into_iter()
+                    .chain(s0.radiance.to_array())
+                {
+                    assert!(
+                        ch.is_finite() && ch >= 0.0,
+                        "thin_walled={thin_walled}, r={roughness}, cov={coverage:e} non-finite 2-spp result: {s0:?}"
+                    );
+                }
+
+                // Boundary u_lobe proposal & PDF positivity / consistency checks.
+                let mut max_pdf_err = 0.0_f32;
+                let mut min_positive_pdf = f32::INFINITY;
+                for &u_lobe in &boundary_u {
+                    for &u_dir in &u_dirs {
+                        if let Some(sample) = bsdf.sample(Vec3::Z, u_lobe, u_dir) {
+                            assert!(
+                                sample.pdf.is_finite() && sample.pdf > 0.0,
+                                "thin_walled={thin_walled}, r={roughness}, cov={coverage:e}, u={u_lobe:e}: non-positive pdf {sample:?}"
+                            );
+                            min_positive_pdf = min_positive_pdf.min(sample.pdf);
+                            for ch in sample.value.to_array() {
+                                assert!(
+                                    ch.is_finite() && (ch / sample.pdf).is_finite(),
+                                    "thin_walled={thin_walled}, r={roughness}, cov={coverage:e}, u={u_lobe:e}: non-finite weight {sample:?}"
+                                );
+                            }
+                            if !sample.is_delta {
+                                let queried = bsdf.pdf(Vec3::Z, sample.wi);
+                                assert!(
+                                    queried.is_finite() && queried > 0.0,
+                                    "thin_walled={thin_walled}, r={roughness}, cov={coverage:e}: zero queried pdf for {sample:?}"
+                                );
+                                max_pdf_err = max_pdf_err.max(
+                                    (sample.pdf - queried).abs() / sample.pdf.max(queried).max(1.0),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Full furnace energy conservation check.
+                let report =
+                    white_furnace(&bsdf, &[0.0, 60.0_f32.to_radians()], 65_536, 0).unwrap();
+                let a0 = report.samples[0].directional_albedo.to_array();
+                let a60 = report.samples[1].directional_albedo.to_array();
+                println!(
+                    "Extreme thin-film coverage (sheet={thin_walled}, r={roughness}, cov={coverage:e}): 2spp_0deg={:?}, 65k_0deg={a0:?}, 65k_60deg={a60:?}, min_pdf={min_positive_pdf:.3e}, pdf_err={max_pdf_err:.8}",
+                    s0.directional_albedo.to_array()
+                );
+                assert!(
+                    report.conserves_energy(0.01),
+                    "thin_walled={thin_walled}, r={roughness}, cov={coverage:e}: {report:?}"
+                );
+                for sample in &report.samples {
+                    for ch in sample.directional_albedo.to_array() {
+                        assert!(
+                            ch.is_finite() && (0.99..=1.01).contains(&ch),
+                            "thin_walled={thin_walled}, r={roughness}, cov={coverage:e} out of [0.99, 1.01]: {sample:?}"
+                        );
+                    }
+                }
+                assert!(
+                    max_pdf_err < 1e-5,
+                    "thin_walled={thin_walled}, r={roughness}, cov={coverage:e} pdf_err={max_pdf_err}"
+                );
+            }
+        }
+    }
+
+    // Subnormal transmission_weight on opaque exterior blend must also keep positive PDF support.
+    let subnormal_tw = material(OpenPbrParams {
+        specular_weight: 0.0,
+        specular_ior: 1.5,
+        specular_roughness: 0.2,
+        transmission_weight: subnormal,
+        transmission_color: [0.0; 3],
+        ..OpenPbrParams::default()
+    });
+    for &u_lobe in &boundary_u {
+        if let Some(sample) = subnormal_tw.sample(Vec3::Z, u_lobe, [0.25, 0.37]) {
+            assert!(sample.pdf.is_finite() && sample.pdf > 0.0, "{sample:?}");
+            let queried = subnormal_tw.pdf(Vec3::Z, sample.wi);
+            assert!(
+                (sample.pdf - queried).abs() / sample.pdf.max(queried).max(1.0) < 1e-5,
+                "sample={sample:?}, queried={queried}"
+            );
+        }
+    }
+    let tw_report = white_furnace(&subnormal_tw, &[0.0], 8192, 0).unwrap();
+    assert!(tw_report.conserves_energy(0.01), "{tw_report:?}");
+}
