@@ -16,9 +16,9 @@ fn sensitivity_weights() -> &'static [[f64; 3]; 4] {
     static WEIGHTS: OnceLock<[[f64; 3]; 4]> = OnceLock::new();
     WEIGHTS.get_or_init(|| {
         // Gaussian XYZ spectral sensitivity fit from Belcour–Barla / MaterialX
-        // 1.39.4 (mx_microfacet_specular.glsl:270-286, evaluated in CIE RGB
-        // illuminant E there), transformed here into linear Rec.709 primaries
-        // and normalized to a white illuminant.
+        // 1.39.4 (mx_eval_sensitivity in mx_microfacet_specular.glsl:295-305,
+        // evaluated in CIE RGB illuminant E there), transformed here into
+        // linear Rec.709 primaries and normalized to a white illuminant.
         let amplitudes = [5.4856e-13, 4.4201e-13, 5.2481e-13, 9.7470e-14];
         let matrix = [
             [3.2406, -0.9689, 0.0557],
@@ -448,6 +448,63 @@ impl DirectionalTable {
         (cosines, azimuths, disk_count)
     }
 
+    fn refine_fringe_cosines(cosines: &mut Vec<f32>, ggx: Ggx, lookups: &[&CosineLookup]) {
+        // Refine intervals where coherent Airy fringes survive GGX convolution
+        // so off-grid substrate screening tracks the pointwise specular lobe.
+        let min_alpha = ggx.narrow_alpha();
+        if min_alpha >= 0.08 {
+            return;
+        }
+        let tol = if ggx.is_anisotropic() { 0.006 } else { 0.003 };
+        let max_extra = if ggx.is_anisotropic() { 96 } else { 192 };
+        let mut added = 0usize;
+        for _ in 0..8 {
+            if added >= max_extra {
+                break;
+            }
+            let mut inserts = Vec::new();
+            for pair in cosines.windows(2) {
+                let [a, b] = [pair[0], pair[1]];
+                let span = b - a;
+                if span <= 1e-4 {
+                    continue;
+                }
+                let mid = 0.5 * (a + b);
+                let sin = (1.0 - mid * mid).max(0.0).sqrt();
+                let ggx_width = min_alpha * sin;
+                if span <= ggx_width * 0.5 {
+                    continue;
+                }
+                let mut max_err = 0.0_f32;
+                for lookup in lookups {
+                    let fa = lookup.eval(a).to_array();
+                    let fb = lookup.eval(b).to_array();
+                    for &frac in &[0.25_f32, 0.5, 0.75] {
+                        let fm = lookup.eval(a + frac * span).to_array();
+                        for c in 0..3 {
+                            let chord = fa[c] + (fb[c] - fa[c]) * frac;
+                            max_err = max_err.max((fm[c] - chord).abs());
+                        }
+                    }
+                }
+                let eff_tol = tol * (1.0 + (ggx_width / span).powi(2));
+                if max_err > eff_tol {
+                    inserts.push(mid);
+                    added += 1;
+                    if added >= max_extra {
+                        break;
+                    }
+                }
+            }
+            if inserts.is_empty() {
+                break;
+            }
+            cosines.extend(inserts);
+            cosines.sort_unstable_by(f32::total_cmp);
+            cosines.dedup();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         ggx: Ggx,
@@ -461,8 +518,9 @@ impl DirectionalTable {
     ) -> Self {
         // The angle lookup amortizes the Airy Fourier transform across all VNDF rows.
         const FRESNEL_INTERVALS: usize = 1536;
-        let (cosines, azimuths, disk_count) = Self::grid(ggx, &critical, fine_critical);
+        let (mut cosines, azimuths, disk_count) = Self::grid(ggx, &critical, fine_critical);
         let lookup = CosineLookup::build(critical, FRESNEL_INTERVALS, fresnel);
+        Self::refine_fringe_cosines(&mut cosines, ggx, &[&lookup]);
         let columns = azimuths.len();
         let mut nodes = Vec::with_capacity(cosines.len() * columns);
         let mut fuzz_single = if fuzz.is_some() {
@@ -586,9 +644,10 @@ impl DirectionalTable {
         const FRESNEL_INTERVALS: usize = 1536;
         let mut critical = critical_a.clone();
         critical.extend(critical_b.iter().copied());
-        let (cosines, azimuths, disk_count) = Self::grid(ggx, &critical, false);
+        let (mut cosines, azimuths, disk_count) = Self::grid(ggx, &critical, false);
         let lookup_a = CosineLookup::build(critical_a, FRESNEL_INTERVALS, fresnel_a);
         let lookup_b = CosineLookup::build(critical_b, FRESNEL_INTERVALS, fresnel_b);
+        Self::refine_fringe_cosines(&mut cosines, ggx, &[&lookup_a, &lookup_b]);
         let columns = azimuths.len();
         let axes: Vec<_> = azimuths.iter().map(|phi| phi.sin_cos()).collect();
         let disks = &visible_disks()[..disk_count];
