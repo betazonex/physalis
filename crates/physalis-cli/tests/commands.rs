@@ -358,6 +358,12 @@ fn furnace_sweep_reports_the_canonical_matrix() {
         ("fuzz_diffuse", &[0.0, 0.5, 1.0], 4),
         ("fuzz_metal", &[0.0, 0.5, 1.0], 4),
         ("coat_fuzz_mixed", &[0.0, 0.25, 0.6], 4),
+        ("film_dielectric", &[0.0, 0.25, 0.5, 0.8], 8),
+        ("film_conductor", &[0.0, 0.25, 0.5, 0.8], 4),
+        ("film_coat_fuzz", &[0.0, 0.25, 0.5, 0.8], 4),
+        ("film_glass", &[0.0, 0.25, 0.5, 0.8], 8),
+        ("thin_sheet", &[0.0, 0.005, 0.25, 0.5, 0.8], 8),
+        ("thin_subsurface", &[0.0, 0.005, 0.25, 0.5, 0.8], 8),
     ];
     let mut cases = cases.iter();
     for &(name, roughnesses, angles) in matrix {

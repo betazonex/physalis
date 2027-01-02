@@ -19,13 +19,14 @@ pub(crate) enum Curve {
 }
 
 impl Curve {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Lobe(LobeKind::Diffuse),
         Self::Lobe(LobeKind::SpecularReflection),
         Self::Lobe(LobeKind::Metallic),
         Self::Lobe(LobeKind::DielectricTransmission),
         Self::Lobe(LobeKind::Coat),
         Self::Lobe(LobeKind::Fuzz),
+        Self::Lobe(LobeKind::Subsurface),
         Self::Total,
     ];
 
@@ -38,6 +39,7 @@ impl Curve {
             Self::Lobe(LobeKind::DielectricTransmission) => "Dielectric transmission",
             Self::Lobe(LobeKind::Coat) => "Coat",
             Self::Lobe(LobeKind::Fuzz) => "Fuzz",
+            Self::Lobe(LobeKind::Subsurface) => "Subsurface",
         }
     }
 
@@ -50,6 +52,7 @@ impl Curve {
             Self::Lobe(LobeKind::DielectricTransmission) => Color::from_rgb8(107, 199, 255),
             Self::Lobe(LobeKind::Coat) => Color::from_rgb8(245, 212, 82),
             Self::Lobe(LobeKind::Fuzz) => Color::from_rgb8(163, 138, 252),
+            Self::Lobe(LobeKind::Subsurface) => Color::from_rgb8(79, 219, 212),
         }
     }
 
@@ -62,6 +65,7 @@ impl Curve {
             Self::Total => 4,
             Self::Lobe(LobeKind::Coat) => 5,
             Self::Lobe(LobeKind::Fuzz) => 6,
+            Self::Lobe(LobeKind::Subsurface) => 7,
         }
     }
 
@@ -86,7 +90,7 @@ pub(crate) struct PolarOptions {
     pub(crate) theta_degrees: f32,
     pub(crate) weighted: bool,
     pub(crate) logarithmic: bool,
-    visible: [bool; 7],
+    visible: [bool; 8],
 }
 
 impl Default for PolarOptions {
@@ -95,7 +99,7 @@ impl Default for PolarOptions {
             theta_degrees: 30.0,
             weighted: false,
             logarithmic: false,
-            visible: [true; 7],
+            visible: [true; 8],
         }
     }
 }

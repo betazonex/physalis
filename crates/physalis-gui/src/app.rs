@@ -500,6 +500,7 @@ fn detail(label: &str, value: impl std::fmt::Display) -> Element<'static, Messag
 fn lobe_label(lobe: LobeKind) -> &'static str {
     match lobe {
         LobeKind::Diffuse => "Diffuse",
+        LobeKind::Subsurface => "Subsurface",
         LobeKind::SpecularReflection => "Specular reflection",
         LobeKind::Metallic => "Metallic",
         LobeKind::DielectricTransmission => "Dielectric transmission",

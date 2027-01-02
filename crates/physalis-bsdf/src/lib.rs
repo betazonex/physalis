@@ -7,6 +7,7 @@ mod energy;
 mod layers;
 mod microfacet;
 mod surface;
+mod thin;
 
 pub use surface::{
     BsdfEval, BsdfOptions, BsdfSample, InvalidMaterial, LobeKind, LobeValues, OpenPbrBsdf,
@@ -66,11 +67,11 @@ macro_rules! openpbr_params {
 openpbr_params! {
     /// Uniform OpenPBR Surface 1.1.1 inputs in linear RGB.
     ///
-    /// The BSDF evaluates base and specular inputs along with transmission weight
-    /// and color, coat, and fuzz. Thin-walled mode affects coat attenuation
-    /// on transmission paths. Other transmission inputs, subsurface, thin film,
-    /// emission, and opacity are stored for later use. Geometry supplies the
-    /// shading normal and tangent.
+    /// The BSDF evaluates base and specular scattering, transmission weight
+    /// and color, coat, fuzz, and thin-film iridescence. Thin-walled mode
+    /// provides thin-sheet transmission and two-sided subsurface scattering.
+    /// Volume subsurface transport and other transmission inputs are reserved
+    /// for later use. Geometry supplies the shading normal and tangent.
     ///
     /// Missing serialized inputs use the OpenPBR defaults. Legacy scenes with
     /// `specular_ior_level` fold twice that value into `specular_weight`.

@@ -1,6 +1,6 @@
 use std::f32::consts::{PI, TAU};
 
-use physalis_math::Vec3;
+use physalis_math::{DVec3, Vec3};
 
 pub(crate) fn cosine_sample([u, v]: [f32; 2]) -> Vec3 {
     let (sin, cos) = (TAU * v).sin_cos();
@@ -50,8 +50,8 @@ impl Interface {
     }
 
     pub fn refract(&self, wo: Vec3, h: Vec3, eta: f64) -> Vec3 {
-        let wo = wo.as_dvec3();
-        let h = h.as_dvec3();
+        let wo = wo.as_dvec3().normalize();
+        let h = h.as_dvec3().normalize();
         (-wo / eta + (wo.dot(h) / eta - self.transmitted_cosine) * h).as_vec3()
     }
 }
@@ -174,6 +174,13 @@ impl Ggx {
         self.visible_sampler(wo).sample(cosine_sample(u))
     }
 
+    pub fn sample_visible_with_cosine(self, wo: Vec3, u: [f32; 2]) -> (Vec3, f64) {
+        self.visible_sampler(wo).sample_disk_with_cosine(
+            &VisibleDisk::new(cosine_sample(u)),
+            wo.as_dvec3().normalize(),
+        )
+    }
+
     pub fn visible_sampler(self, wo: Vec3) -> VisibleSampler {
         let view = Vec3::new(self.alpha_x * wo.x, self.alpha_y * wo.y, wo.z).normalize();
         let tangent = if self.anisotropic {
@@ -252,6 +259,20 @@ impl VisibleSampler {
         )
         .normalize()
     }
+
+    pub fn sample_disk_with_cosine(&self, disk: &VisibleDisk, wo: DVec3) -> (Vec3, f64) {
+        let blend = 0.5 * (1.0 + self.view.z);
+        let y = (1.0 - blend) * disk.edge + blend * disk.y;
+        let z = (1.0 - disk.x * disk.x - y * y).max(0.0).sqrt();
+        let normal = disk.x * self.tangent + y * self.bitangent + z * self.view;
+        let half = DVec3::new(
+            f64::from(self.alpha_x) * f64::from(normal.x),
+            f64::from(self.alpha_y) * f64::from(normal.y),
+            f64::from(normal.z.max(0.0)),
+        )
+        .normalize();
+        (half.as_vec3(), wo.dot(half).clamp(0.0, 1.0))
+    }
 }
 
 // Normalize in f64 before adding to avoid cancellation at grazing angles.
@@ -268,7 +289,7 @@ pub(crate) fn reflection_half(wo: Vec3, wi: Vec3) -> Option<(Vec3, f64)> {
 
 pub(crate) struct Refraction {
     pub half: Vec3,
-    pub cos_out: f32,
+    pub cos_out: f64,
     pub jacobian: f32,
     pub fresnel: f32,
 }
@@ -277,8 +298,8 @@ impl Refraction {
     pub fn new(wo: Vec3, wi: Vec3, [incident, transmitted]: [f64; 2]) -> Option<Self> {
         // In either direction the same index-weighted vectors cancel near
         // index matching. Use that common sum for the normal and Jacobian.
-        let wo = wo.as_dvec3();
-        let wi = wi.as_dvec3();
+        let wo = wo.as_dvec3().normalize();
+        let wi = wi.as_dvec3().normalize();
         let sum = incident * wo + transmitted * wi;
         let half = sum.try_normalize()? * sum.z.signum();
         let cos_out = wo.dot(half);
@@ -288,7 +309,7 @@ impl Refraction {
         }
         Some(Self {
             half: half.as_vec3(),
-            cos_out: cos_out as f32,
+            cos_out,
             jacobian: (transmitted * transmitted * cos_in / sum.length_squared()) as f32,
             fresnel: dielectric_fresnel(cos_out, cos_in, incident, transmitted),
         })

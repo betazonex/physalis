@@ -16,7 +16,7 @@ const COSINE_INTERVALS: usize = 128;
 const QUADRATURE_COUNT: usize = 2048;
 const INTERNAL_QUADRATURE_COUNT: usize = QUADRATURE_COUNT + 1024;
 
-fn visible_disks() -> &'static [VisibleDisk] {
+pub(crate) fn visible_disks() -> &'static [VisibleDisk] {
     static DISKS: OnceLock<Box<[VisibleDisk]>> = OnceLock::new();
     DISKS.get_or_init(|| {
         (0..INTERNAL_QUADRATURE_COUNT as u32)
