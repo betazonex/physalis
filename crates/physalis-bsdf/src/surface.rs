@@ -343,7 +343,7 @@ impl OpenPbrBsdf {
                 (bsdf, Some(coat), bare)
             })
         } else if let Some(bare_p) = bare_params.as_ref().filter(|_| lanes >= 4) {
-            let bare_lanes = lanes / 2;
+            let bare_lanes = ((lanes * 3) / 8).max(1);
             let base_lanes = lanes - bare_lanes;
             std::thread::scope(|scope| {
                 let bare_worker = std::thread::Builder::new()
@@ -394,7 +394,7 @@ impl OpenPbrBsdf {
             // reciprocal fuzz compensation over the combined coated sheet.
             // Run covered and bare regions in parallel when threads are available.
             if lanes >= 2 {
-                let bare_lanes = lanes / 2;
+                let bare_lanes = ((lanes * 3) / 8).max(1);
                 let cov_lanes = lanes - bare_lanes;
                 std::thread::scope(|scope| {
                     let bare_worker = scope.spawn(|| {
@@ -556,9 +556,8 @@ impl OpenPbrBsdf {
                 (table, scale)
             })
         };
-        let defer_sheet_fuzz = thin.as_ref().is_some_and(|optics| optics.thin_walled)
-            && params.coat_weight > 0.0
-            && params.coat_ior != 1.0;
+        let defer_sheet_fuzz =
+            thin.as_ref().is_some_and(|optics| optics.thin_walled) && fuzz.is_some();
         let (conductor_energy, dielectric_energy, opaque_exterior_energy) = if let Some(optics) =
             &mut thin
         {
@@ -636,7 +635,11 @@ impl OpenPbrBsdf {
                             ggx,
                             optics.critical_cosines(eta, side.0),
                             coupled.then_some(eta),
-                            None,
+                            if !side.0 && options.multiscatter {
+                                fuzz
+                            } else {
+                                None
+                            },
                             false,
                             false,
                             table_lanes,
@@ -803,6 +806,14 @@ impl OpenPbrBsdf {
             });
             exchange *= escape;
             optics.cross_scatter = budget.map(|b| unit(divide_color(exchange, b)));
+        }
+        if let Some(optics) = &mut thin
+            && !optics.thin_walled
+            && options.multiscatter
+            && let Some(fuzz) = fuzz
+            && let Some(front) = optics.dielectric[0].as_mut()
+        {
+            front.add_multiscatter_fuzz_deficit(fuzz, Rgb::ONE - optics.cross_scatter[0]);
         }
         let metal_fuzz_layer = if thin.is_none()
             && let Some(fuzz) = fuzz
@@ -1239,15 +1250,17 @@ impl OpenPbrBsdf {
         }
         if let Some(fuzz) = &self.fuzz {
             let attenuation = self.fuzz_attenuation(side, wo, wi);
-            // Coated thin sheets defer all fuzz screening and compensation
-            // until after coat attenuation and cavity return so the cavity
-            // sees an unfuzzed substrate and outer fuzz acts once.
+            // Thin sheets defer all fuzz screening and compensation until after
+            // coat attenuation and cavity return so the cavity sees an unfuzzed
+            // substrate and outer fuzz acts once regardless of coat weight.
             if self.defer_sheet_fuzz {
                 lobes.diffuse = scale_color(lobes.diffuse, attenuation);
                 lobes.subsurface = scale_color(lobes.subsurface, attenuation);
                 lobes.metallic = scale_color(lobes.metallic, attenuation);
             }
-            lobes.specular = scale_color(lobes.specular, attenuation);
+            if self.thin.is_none() || self.defer_sheet_fuzz {
+                lobes.specular = scale_color(lobes.specular, attenuation);
+            }
             lobes.transmission = scale_color(lobes.transmission, attenuation);
             lobes.coat = scale_color(lobes.coat, attenuation);
             if coat_sheet_subsurface != Rgb::ZERO {
@@ -1258,6 +1271,13 @@ impl OpenPbrBsdf {
                 if wi.z > 0.0 {
                     if self.coat.is_some() && lobes.specular == Rgb::ZERO {
                         lobes.coat += returned;
+                    } else if lobes.specular == Rgb::ZERO
+                        && lobes.metallic == Rgb::ZERO
+                        && self.diffuse_weight > 0.0
+                    {
+                        lobes.diffuse += returned;
+                    } else if lobes.specular == Rgb::ZERO && self.metal_weight > 0.0 {
+                        lobes.metallic += returned;
                     } else {
                         lobes.specular += returned;
                     }
@@ -1711,7 +1731,7 @@ impl OpenPbrBsdf {
         }))
     }
 
-    fn thin_metal_fuzz_return(&self, table: &DirectionalTable, wo: Vec3, wi: Vec3) -> Rgb {
+    fn thin_fuzz_return(&self, table: &DirectionalTable, wo: Vec3, wi: Vec3) -> Rgb {
         if !self.multiscatter {
             return Rgb::ZERO;
         }
@@ -1826,12 +1846,30 @@ impl OpenPbrBsdf {
                     } else {
                         self.directional_return(optics.dielectric[side.index()].as_ref(), wo, wi)
                     };
-                    lobes.specular = (r * single
+                    let base_spec = (r * single
                         + multiple
                             * (Rgb::ONE - optics.cross_scatter[side.index()])
                             * self.dielectric_tint(side)
                             * self.reflection_weight[side.index()])
                         * optics.reflection_continuous;
+                    let mut specular = if self.defer_sheet_fuzz {
+                        base_spec
+                    } else {
+                        scale_color(base_spec, self.fuzz_attenuation(orig_side, wo, wi))
+                    };
+                    if !self.defer_sheet_fuzz
+                        && !optics.thin_walled
+                        && !side.0
+                        && self.has_exterior_layers(orig_side)
+                        && self.fuzz.is_some()
+                        && let Some(table) = optics.dielectric[0].as_ref()
+                    {
+                        specular += multiply_color(
+                            self.thin_fuzz_return(table, wo, wi),
+                            self.dielectric_tint(side),
+                        ) * (self.reflection_weight[0] * optics.reflection_continuous);
+                    }
+                    lobes.specular = specular;
                 }
                 if let Some(table) = &optics.metal {
                     let base_metal = (optics.metal_fresnel(cos as f32, self.metal, self.specular)
@@ -1847,7 +1885,7 @@ impl OpenPbrBsdf {
                         && self.has_exterior_layers(orig_side)
                         && self.fuzz.is_some()
                     {
-                        metallic += self.thin_metal_fuzz_return(table, wo, wi) * self.metal_weight;
+                        metallic += self.thin_fuzz_return(table, wo, wi) * self.metal_weight;
                     }
                     lobes.metallic = metallic;
                 }
@@ -2001,7 +2039,11 @@ impl OpenPbrBsdf {
     }
 
     fn thin_metal_fuzz_prob(&self, optics: &ThinOptics, side: Side, wo: Vec3) -> f32 {
-        if !self.multiscatter || !self.has_exterior_layers(side) || self.fuzz.is_none() {
+        if self.defer_sheet_fuzz
+            || !self.multiscatter
+            || !self.has_exterior_layers(side)
+            || self.fuzz.is_none()
+        {
             return 0.0;
         }
         let Some(table) = &optics.metal else {
@@ -2011,6 +2053,37 @@ impl OpenPbrBsdf {
             return 0.0;
         }
         let max_delta = (table.fuzz_deficit_at(wo) * self.metal_weight)
+            .to_array()
+            .into_iter()
+            .fold(0.0_f32, f32::max);
+        if max_delta > 0.0 {
+            max_delta.clamp(0.02, 0.5)
+        } else {
+            0.0
+        }
+    }
+
+    fn thin_dielectric_fuzz_prob(&self, optics: &ThinOptics, side: Side, wo: Vec3) -> f32 {
+        if self.defer_sheet_fuzz
+            || !self.multiscatter
+            || optics.thin_walled
+            || side.0
+            || !self.has_exterior_layers(side)
+            || self.fuzz.is_none()
+            || self.reflection_weight[0] == 0.0
+            || optics.reflection_continuous == 0.0
+        {
+            return 0.0;
+        }
+        let Some(table) = optics.dielectric[0].as_ref() else {
+            return 0.0;
+        };
+        if table.mean_fuzz_deficit == Rgb::ZERO {
+            return 0.0;
+        }
+        let scale =
+            self.dielectric_tint(side) * (self.reflection_weight[0] * optics.reflection_continuous);
+        let max_delta = multiply_color(table.fuzz_deficit_at(wo), scale)
             .to_array()
             .into_iter()
             .fold(0.0_f32, f32::max);
@@ -2235,6 +2308,7 @@ impl OpenPbrBsdf {
         }
         let eta = self.thin_eta(optics, side);
         if !optics.thin_walled && optics.transmission_continuous == 1.0 {
+            let p_fuzz = self.thin_dielectric_fuzz_prob(optics, orig_side, wo);
             let (p, t) = self.thin_dielectric_loss(optics, side, wo);
             let vndf: f32 = if reflected {
                 [wi, flip_z(wi)]
@@ -2276,14 +2350,17 @@ impl OpenPbrBsdf {
             } else {
                 0.0
             };
-            pdf + dielectric * (p * compensation + (1.0 - p) * vndf)
+            let base_density = p * compensation + (1.0 - p) * vndf;
+            let fuzz_density = if reflected { wi.z / PI } else { 0.0 };
+            pdf + dielectric * (p_fuzz * fuzz_density + (1.0 - p_fuzz) * base_density)
         } else {
             let [_, _, r, t] = self.thin_events(optics, orig_side, wo);
             pdf + dielectric
                 * if reflected {
+                    let p_fuzz = self.thin_dielectric_fuzz_prob(optics, orig_side, wo);
                     let (p, sheet_frac) = self.thin_reflection_loss(optics, side, wo);
                     let single = glossy(self.ggx);
-                    r * if p > 0.0 {
+                    let base_rc = if p > 0.0 {
                         let loss_pdf = if optics.thin_walled
                             && optics.transmission_weight > 0.0
                             && optics.transmission_weight < 1.0
@@ -2308,7 +2385,8 @@ impl OpenPbrBsdf {
                         p * loss_pdf + (1.0 - p) * single
                     } else {
                         single
-                    }
+                    };
+                    r * (p_fuzz * (wi.z / PI) + (1.0 - p_fuzz) * base_rc)
                 } else {
                     let p_t = self.thin_sheet_transmission_loss(optics, wo);
                     let single = glossy(optics.transmission_ggx);
@@ -2374,46 +2452,52 @@ impl OpenPbrBsdf {
             Group::Dielectric(component)
                 if !optics.thin_walled && optics.transmission_continuous == 1.0 =>
             {
-                let (p, t) = self.thin_dielectric_loss(optics, side, wo);
-                if component < p {
-                    if component < p * t {
-                        (
-                            Some(flip_z(
-                                optics.dielectric[1 - side.index()]
-                                    .as_ref()?
-                                    .sample_loss([u, v]),
-                            )),
-                            LobeKind::DielectricTransmission,
-                        )
-                    } else {
-                        (
-                            Some(
-                                optics.dielectric[side.index()]
-                                    .as_ref()?
-                                    .sample_loss([u, v]),
-                            ),
-                            LobeKind::SpecularReflection,
-                        )
-                    }
+                let p_fuzz = self.thin_dielectric_fuzz_prob(optics, orig_side, wo);
+                if component < p_fuzz {
+                    (Some(cosine_sample([u, v])), LobeKind::SpecularReflection)
                 } else {
-                    let remapped = remap(component - p, 1.0 - p);
-                    let h = self.ggx.sample_visible(wo, [u, v]);
-                    let cos = f64::from(wo.dot(h));
-                    let interface = Interface::new(cos, eta);
-                    if remapped
-                        < self.thin_solid_transmission_prob(
-                            optics,
-                            side,
-                            cos,
-                            interface.reflectance,
-                        )
-                    {
-                        (
-                            Some(flip_z(wi_z(interface.refract(wo, h, eta)))),
-                            LobeKind::DielectricTransmission,
-                        )
+                    let component = remap(component - p_fuzz, 1.0 - p_fuzz);
+                    let (p, t) = self.thin_dielectric_loss(optics, side, wo);
+                    if component < p {
+                        if component < p * t {
+                            (
+                                Some(flip_z(
+                                    optics.dielectric[1 - side.index()]
+                                        .as_ref()?
+                                        .sample_loss([u, v]),
+                                )),
+                                LobeKind::DielectricTransmission,
+                            )
+                        } else {
+                            (
+                                Some(
+                                    optics.dielectric[side.index()]
+                                        .as_ref()?
+                                        .sample_loss([u, v]),
+                                ),
+                                LobeKind::SpecularReflection,
+                            )
+                        }
                     } else {
-                        (Some(wi_z(reflect(wo, h))), LobeKind::SpecularReflection)
+                        let remapped = remap(component - p, 1.0 - p);
+                        let h = self.ggx.sample_visible(wo, [u, v]);
+                        let cos = f64::from(wo.dot(h));
+                        let interface = Interface::new(cos, eta);
+                        if remapped
+                            < self.thin_solid_transmission_prob(
+                                optics,
+                                side,
+                                cos,
+                                interface.reflectance,
+                            )
+                        {
+                            (
+                                Some(flip_z(wi_z(interface.refract(wo, h, eta)))),
+                                LobeKind::DielectricTransmission,
+                            )
+                        } else {
+                            (Some(wi_z(reflect(wo, h))), LobeKind::SpecularReflection)
+                        }
                     }
                 }
             }
@@ -2424,23 +2508,29 @@ impl OpenPbrBsdf {
                 } else if td > 0.0 && (component < rd + td || rc + tc == 0.0) {
                     (None, LobeKind::DielectricTransmission)
                 } else if rc > 0.0 && (component < rd + td + rc || tc == 0.0) {
-                    let (p, sheet_frac) = self.thin_reflection_loss(optics, side, wo);
+                    let p_fuzz = self.thin_dielectric_fuzz_prob(optics, orig_side, wo);
                     let u_rc = remap(component - (rd + td), rc);
-                    let wi = if u_rc < p {
-                        if optics.thin_walled
-                            && optics.transmission_weight > 0.0
-                            && optics.transmission_weight < 1.0
-                            && u_rc >= p * sheet_frac
-                        {
-                            optics.opaque_dielectric.as_ref()?.sample_loss([u, v])
-                        } else {
-                            optics.dielectric[side.index()]
-                                .as_ref()?
-                                .sample_loss([u, v])
-                        }
+                    let wi = if u_rc < p_fuzz {
+                        cosine_sample([u, v])
                     } else {
-                        let h = self.ggx.sample_visible(wo, [u, v]);
-                        wi_z(reflect(wo, h))
+                        let u_rc = remap(u_rc - p_fuzz, 1.0 - p_fuzz);
+                        let (p, sheet_frac) = self.thin_reflection_loss(optics, side, wo);
+                        if u_rc < p {
+                            if optics.thin_walled
+                                && optics.transmission_weight > 0.0
+                                && optics.transmission_weight < 1.0
+                                && u_rc >= p * sheet_frac
+                            {
+                                optics.opaque_dielectric.as_ref()?.sample_loss([u, v])
+                            } else {
+                                optics.dielectric[side.index()]
+                                    .as_ref()?
+                                    .sample_loss([u, v])
+                            }
+                        } else {
+                            let h = self.ggx.sample_visible(wo, [u, v]);
+                            wi_z(reflect(wo, h))
+                        }
                     };
                     (Some(wi), LobeKind::SpecularReflection)
                 } else if tc > 0.0 {
@@ -2844,8 +2934,12 @@ impl OpenPbrBsdf {
                 let lobe = if wi.z > 0.0 {
                     if self.coat.is_some() {
                         LobeKind::Coat
-                    } else {
+                    } else if self.reflection_weight[0] > 0.0 {
                         LobeKind::SpecularReflection
+                    } else if self.metal_weight > 0.0 {
+                        LobeKind::Metallic
+                    } else {
+                        LobeKind::Diffuse
                     }
                 } else if self.transmits() {
                     LobeKind::DielectricTransmission

@@ -3512,6 +3512,139 @@ fn fuzz_white_furnace_and_reciprocity_across_thin_film_coverages() {
         }
         assert!(recip_err < 1e-6, "ab={ab:?} ba={ba:?}");
     }
+
+    // Rough solid dielectric + thin film + fuzz (exterior reflection fuzz deficit return)
+    let angle_30 = 30.0_f32.to_radians();
+    for weight in [0.0_f32, 0.5, 1.0] {
+        let bsdf = material(OpenPbrParams {
+            base_color: [1.0; 3],
+            specular_roughness: 0.8,
+            fuzz_weight: 1.0,
+            thin_film_weight: weight,
+            thin_film_ior: 0.7,
+            ..OpenPbrParams::default()
+        });
+        let report =
+            white_furnace(&bsdf, &[0.0, angle_30, 60.0_f32.to_radians()], 262_144, 0).unwrap();
+        let a30 = report.samples[1].directional_albedo.to_array();
+        let se30 = report.samples[1].standard_error.to_array();
+        let mut max_recip = 0.0_f32;
+        let mut max_pdf_err = 0.0_f32;
+        for i in 0..2048_u32 {
+            let mut rng = SobolSampler::new([29, 30], i, 0);
+            let wo = sphere(rng.next_2d());
+            let wo = Vec3::new(wo.x, wo.y, wo.z.abs().max(1e-4)).normalize();
+            let wi = sphere(rng.next_2d());
+            let wi = Vec3::new(wi.x, wi.y, wi.z.abs().max(1e-4)).normalize();
+            let fwd = bsdf.eval(wo, wi).to_array();
+            let rev = bsdf.eval(wi, wo).to_array();
+            for c in 0..3 {
+                max_recip = max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+            }
+            if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                && !sample.is_delta
+            {
+                let pdf = bsdf.pdf(wo, sample.wi);
+                max_pdf_err =
+                    max_pdf_err.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf).max(1.0));
+            }
+        }
+        println!(
+            "Rough solid dielectric + thin film + fuzz (w={weight}): 30deg={a30:?} (SE {se30:?}), excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+            report.max_excess
+        );
+        assert!(report.conserves_energy(0.01), "w={weight}: {report:?}");
+        for sample in &report.samples {
+            for ch in sample.directional_albedo.to_array() {
+                assert!(
+                    (0.99..=1.01).contains(&ch),
+                    "rough solid dielectric + fuzz w={weight} out of [0.99, 1.01]: {sample:?}"
+                );
+            }
+        }
+        assert!(max_recip < 1e-5, "w={weight} recip={max_recip}");
+        assert!(max_pdf_err < 1e-5, "w={weight} pdf_err={max_pdf_err}");
+    }
+
+    // Thin-walled zero-coat vs tiny-coat continuity under fuzz for both diffuse and full subsurface
+    for subsurface_weight in [0.0_f32, 1.0] {
+        let mut front_albedos = Vec::new();
+        let mut back_albedos = Vec::new();
+        for coat_weight in [0.0_f32, 1e-5] {
+            let bsdf = material(OpenPbrParams {
+                geometry_thin_walled: true,
+                base_color: [1.0; 3],
+                subsurface_color: [1.0; 3],
+                subsurface_weight,
+                specular_roughness: 0.8,
+                coat_weight,
+                fuzz_weight: 1.0,
+                fuzz_roughness: 0.9,
+                thin_film_weight: 1.0,
+                thin_film_ior: 2.4,
+                ..OpenPbrParams::default()
+            });
+            let report = white_furnace(&bsdf, &[0.0, PI], 262_144, 0).unwrap();
+            let a0 = report.samples[0].directional_albedo.to_array();
+            let se0 = report.samples[0].standard_error.to_array();
+            let a180 = report.samples[1].directional_albedo.to_array();
+            let se180 = report.samples[1].standard_error.to_array();
+            let mut max_recip = 0.0_f32;
+            let mut max_pdf_err = 0.0_f32;
+            for i in 0..2048_u32 {
+                let mut rng = SobolSampler::new([31, 32], i, 0);
+                let wo = sphere(rng.next_2d());
+                let wi = sphere(rng.next_2d());
+                let fwd = bsdf.eval(wo, wi).to_array();
+                let rev = bsdf.eval(wi, wo).to_array();
+                for c in 0..3 {
+                    max_recip =
+                        max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+                }
+                if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                    && !sample.is_delta
+                {
+                    let pdf = bsdf.pdf(wo, sample.wi);
+                    max_pdf_err =
+                        max_pdf_err.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf).max(1.0));
+                }
+            }
+            println!(
+                "Thin-walled zero-coat fuzz continuity (sub={subsurface_weight}, coat={coat_weight}): 0deg={a0:?} (SE {se0:?}), 180deg={a180:?} (SE {se180:?}), excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+                report.max_excess
+            );
+            assert!(
+                report.conserves_energy(0.01),
+                "sub={subsurface_weight}, coat={coat_weight}: {report:?}"
+            );
+            for ch in a0.into_iter().chain(a180) {
+                assert!(
+                    (0.99..=1.01).contains(&ch),
+                    "sub={subsurface_weight}, coat={coat_weight} out of [0.99, 1.01]: 0deg={a0:?}, 180deg={a180:?}"
+                );
+            }
+            assert!(
+                max_recip < 1e-5,
+                "sub={subsurface_weight}, coat={coat_weight} recip={max_recip}"
+            );
+            assert!(
+                max_pdf_err < 1e-5,
+                "sub={subsurface_weight}, coat={coat_weight} pdf_err={max_pdf_err}"
+            );
+            front_albedos.push(a0);
+            back_albedos.push(a180);
+        }
+        for c in 0..3 {
+            assert!(
+                (front_albedos[0][c] - front_albedos[1][c]).abs() < 0.005,
+                "sub={subsurface_weight} 0deg coat_weight=0 vs 1e-5 jump: {front_albedos:?}"
+            );
+            assert!(
+                (back_albedos[0][c] - back_albedos[1][c]).abs() < 0.005,
+                "sub={subsurface_weight} 180deg coat_weight=0 vs 1e-5 jump: {back_albedos:?}"
+            );
+        }
+    }
 }
 
 #[test]

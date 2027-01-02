@@ -438,10 +438,8 @@ impl DirectionalTable {
         // narrows. Use a nested Sobol prefix for each quadrature size.
         let disk_count = if aspect < 0.02 {
             SAMPLES / 4
-        } else if aspect < 0.2 {
-            SAMPLES / 2
         } else if ggx.is_anisotropic() {
-            3 * SAMPLES / 4
+            SAMPLES / 2
         } else if has_critical {
             2 * SAMPLES
         } else {
@@ -730,7 +728,43 @@ impl DirectionalTable {
         self.cosine_cdf = cosine_cdf;
     }
 
+    fn recompute_mean_fuzz_deficit(&mut self) {
+        let columns = self.azimuths.len();
+        let quadrant = FRAC_PI_2;
+        let mut mean_fuzz_deficit = Rgb::ZERO;
+        for (i, pair) in self.cosines.windows(2).enumerate() {
+            let [a, b] = [pair[0], pair[1]];
+            for j in 0..columns {
+                let azimuth_weight = if columns == 1 {
+                    1.0
+                } else {
+                    (self.azimuths[(j + 1).min(columns - 1)] - self.azimuths[j.saturating_sub(1)])
+                        / (2.0 * quadrant)
+                };
+                mean_fuzz_deficit += (self.fuzz_deficit[i * columns + j] * (2.0 * a + b)
+                    + self.fuzz_deficit[(i + 1) * columns + j] * (a + 2.0 * b))
+                    * ((b - a) * azimuth_weight / 3.0);
+            }
+        }
+        self.mean_fuzz_deficit = mean_fuzz_deficit;
+    }
+
     fn build_fuzz_deficit(&mut self, fuzz: &Fuzz, multiscatter: bool, fuzz_single: &[Rgb]) {
+        self.fuzz_deficit = fuzz_single
+            .iter()
+            .map(|&v| v.clamped_non_negative())
+            .collect();
+        if multiscatter {
+            self.add_multiscatter_fuzz_deficit(fuzz, Rgb::ONE);
+        } else {
+            self.recompute_mean_fuzz_deficit();
+        }
+    }
+
+    pub fn add_multiscatter_fuzz_deficit(&mut self, fuzz: &Fuzz, scale: Rgb) {
+        if self.fuzz_deficit.is_empty() || self.mean_loss == Rgb::ZERO || scale == Rgb::ZERO {
+            return;
+        }
         let columns = self.azimuths.len();
         let quadrant = FRAC_PI_2;
         let survivals: Vec<f32> = self
@@ -753,54 +787,33 @@ impl DirectionalTable {
             })
             .collect();
         let mean_loss = self.mean_loss.to_array();
-        let mut fuzz_deficit = Vec::with_capacity(self.nodes.len());
         for (i, &s_o) in survivals.iter().enumerate() {
-            let ms_factor = if multiscatter {
-                let mut integral = [0.0_f64; 3];
-                for (k, pair) in self.cosines.windows(2).enumerate() {
-                    let [a, b] = [pair[0], pair[1]];
-                    let dl = (s_o - s_o.min(survivals[k])).max(0.0);
-                    let dr = (s_o - s_o.min(survivals[k + 1])).max(0.0);
-                    let left = row_mean_loss[k].to_array();
-                    let right = row_mean_loss[k + 1].to_array();
-                    for c in 0..3 {
-                        integral[c] += integrated_segment(a, dl * left[c], b, dr * right[c]);
-                    }
+            let mut integral = [0.0_f64; 3];
+            for (k, pair) in self.cosines.windows(2).enumerate() {
+                let [a, b] = [pair[0], pair[1]];
+                let dl = (s_o - s_o.min(survivals[k])).max(0.0);
+                let dr = (s_o - s_o.min(survivals[k + 1])).max(0.0);
+                let left = row_mean_loss[k].to_array();
+                let right = row_mean_loss[k + 1].to_array();
+                for c in 0..3 {
+                    integral[c] += integrated_segment(a, dl * left[c], b, dr * right[c]);
                 }
-                Rgb::from_array(std::array::from_fn(|c| {
-                    if mean_loss[c] > 0.0 {
-                        (integral[c] / f64::from(mean_loss[c])).clamp(0.0, 1.0) as f32
-                    } else {
-                        0.0
-                    }
-                }))
-            } else {
-                Rgb::ZERO
-            };
+            }
+            let ms_factor = Rgb::from_array(std::array::from_fn(|c| {
+                if mean_loss[c] > 0.0 {
+                    (integral[c] / f64::from(mean_loss[c])).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                }
+            })) * scale;
             let offset = i * columns;
             for j in 0..columns {
-                let single = fuzz_single[offset + j];
                 let multiple = self.nodes[offset + j].loss * ms_factor;
-                fuzz_deficit.push((single + multiple).clamped_non_negative());
+                self.fuzz_deficit[offset + j] =
+                    (self.fuzz_deficit[offset + j] + multiple).clamped_non_negative();
             }
         }
-        let mut mean_fuzz_deficit = Rgb::ZERO;
-        for (i, pair) in self.cosines.windows(2).enumerate() {
-            let [a, b] = [pair[0], pair[1]];
-            for j in 0..columns {
-                let azimuth_weight = if columns == 1 {
-                    1.0
-                } else {
-                    (self.azimuths[(j + 1).min(columns - 1)] - self.azimuths[j.saturating_sub(1)])
-                        / (2.0 * quadrant)
-                };
-                mean_fuzz_deficit += (fuzz_deficit[i * columns + j] * (2.0 * a + b)
-                    + fuzz_deficit[(i + 1) * columns + j] * (a + 2.0 * b))
-                    * ((b - a) * azimuth_weight / 3.0);
-            }
-        }
-        self.fuzz_deficit = fuzz_deficit;
-        self.mean_fuzz_deficit = mean_fuzz_deficit;
+        self.recompute_mean_fuzz_deficit();
     }
 
     pub fn fuzz_deficit_at(&self, w: Vec3) -> Rgb {
@@ -917,7 +930,7 @@ impl DirectionalTable {
                 a + (b - a) * t
             };
 
-            const FRESNEL_INTERVALS: usize = 512;
+            const FRESNEL_INTERVALS: usize = 1536;
             let lookup = CosineLookup::build(critical, FRESNEL_INTERVALS, optics_eval);
 
             let aspect = ggx.narrow_alpha() / ggx.wide_alpha();
