@@ -1386,7 +1386,7 @@ impl OpenPbrBsdf {
                 let substrate = if optics.thin_walled {
                     self.metal * (1.0 - params.subsurface_weight)
                         + Rgb::from_array(params.subsurface_color)
-                            * (params.subsurface_weight * (1.0 - optics.forward))
+                            * (params.subsurface_weight * optics.subsurface_reflect)
                 } else {
                     self.metal
                 } * (1.0 - params.transmission_weight);
@@ -1872,9 +1872,9 @@ impl OpenPbrBsdf {
             }
             if optics.subsurface != Rgb::ZERO {
                 let fraction = if reflected {
-                    1.0 - optics.forward
+                    optics.subsurface_reflect
                 } else {
-                    optics.forward
+                    optics.subsurface_transmit
                 };
                 let virtual_wi = if reflected { wi } else { -wi };
                 let mut sub = scale_color(
@@ -2357,9 +2357,9 @@ impl OpenPbrBsdf {
         let side = Self::thin_side(optics, side);
         let reflected = wi.z > 0.0;
         let subsurface_fraction = if reflected {
-            1.0 - optics.forward
+            optics.subsurface_reflect_prob
         } else {
-            optics.forward
+            1.0 - optics.subsurface_reflect_prob
         };
         let mu_min = self.thin_diffuse_cone(optics, side);
         let reflected_diffuse_pdf = if reflected {
@@ -2518,11 +2518,11 @@ impl OpenPbrBsdf {
             }
             Group::Diffuse => {
                 let u = remap(u - self.diffuse_fraction, 1.0 - self.diffuse_fraction);
-                let reflect = 1.0 - optics.forward;
+                let reflect = optics.subsurface_reflect_prob;
                 let wi = if u < reflect {
                     cosine_sample([remap(u, reflect), v])
                 } else {
-                    flip_z(cosine_sample([remap(u - reflect, optics.forward), v]))
+                    flip_z(cosine_sample([remap(u - reflect, 1.0 - reflect), v]))
                 };
                 (Some(wi), LobeKind::Subsurface)
             }
@@ -4707,6 +4707,12 @@ impl InteriorFuzzLayer {
             let mut row = Vec::with_capacity(columns);
             for &(sin, cos) in &axes {
                 let wo = Vec3::new(radius * cos, radius * sin, mu);
+                let wo_d = DVec3::new(
+                    f64::from(radius) * f64::from(cos),
+                    f64::from(radius) * f64::from(sin),
+                    f64::from(mu),
+                )
+                .normalize();
                 let mut total = Rgb::ZERO;
                 if is_delta_only {
                     let interface = Interface::new(f64::from(mu), eta_int);
@@ -4722,9 +4728,7 @@ impl InteriorFuzzLayer {
                     let masking = bsdf.ggx.outgoing_masking(wo);
                     let mut single = Rgb::ZERO;
                     for disk in disks {
-                        let half = sampler.sample_disk(disk);
-                        let dot = wo.dot(half);
-                        let cos_h = f64::from(dot.clamp(0.0, 1.0));
+                        let (half, cos_h) = sampler.sample_disk_with_cosine(disk, wo_d);
                         let interface = Interface::new(cos_h, eta_int);
                         if interface.transmitted_cosine <= 0.0 {
                             continue;
@@ -4738,7 +4742,7 @@ impl InteriorFuzzLayer {
                             continue;
                         }
                         let t = if let Some(lut) = &trans_lut {
-                            lut.eval(dot.clamp(0.0, 1.0))
+                            lut.eval(cos_h)
                         } else {
                             bsdf.transmitted_value(1.0 - interface.reflectance, 1.0)
                         };
@@ -5373,12 +5377,15 @@ struct ThinMomentSample {
 }
 
 impl ThinDiffuseLayer {
-    fn lambert(mean: Rgb) -> Self {
-        let mean = unit(mean);
+    fn lambert_exact(mean_albedo: [f64; 3], mean_survival: [f64; 3]) -> Self {
+        let blocked_val = Rgb::from_array(mean_albedo.map(|v| v.clamp(0.0, 1.0) as f32));
+        let deficit = Rgb::from_array(std::array::from_fn(|c| {
+            (mean_albedo[c].clamp(0.0, 1.0) * mean_survival[c].clamp(0.0, 1.0)) as f32
+        }));
         Self {
-            blocked: vec![mean; THIN_DIFFUSE_NODES + 1].into_boxed_slice(),
+            blocked: vec![blocked_val; THIN_DIFFUSE_NODES + 1].into_boxed_slice(),
             harmonics: None,
-            average_deficit: mean * (Rgb::ONE - mean),
+            average_deficit: deficit,
         }
     }
 
@@ -5422,12 +5429,23 @@ impl ThinDiffuseLayer {
             };
             let rows = table.reflection_moments::<DIFFUSE_HARMONICS>(cross, bsdf.multiscatter);
             if roughness == 0.0 && fuzz.is_none() {
-                let mut mean = Rgb::ZERO;
+                let mut mean_albedo = [0.0_f64; 3];
+                let mut mean_survival = [0.0_f64; 3];
                 for pair in rows.windows(2) {
                     let [(a, left), (b, right)] = [pair[0], pair[1]];
-                    mean += (left[0] * (2.0 * a + b) + right[0] * (a + 2.0 * b)) * ((b - a) / 3.0);
+                    let scale = (b - a) / 3.0;
+                    let wa = (2.0 * a + b) * scale;
+                    let wb = (a + 2.0 * b) * scale;
+                    let l = left[0].to_array();
+                    let r = right[0].to_array();
+                    for c in 0..3 {
+                        let la = f64::from(l[c]).clamp(0.0, 1.0);
+                        let ra = f64::from(r[c]).clamp(0.0, 1.0);
+                        mean_albedo[c] += la * wa + ra * wb;
+                        mean_survival[c] += (1.0 - la) * wa + (1.0 - ra) * wb;
+                    }
                 }
-                return Self::lambert(mean);
+                return Self::lambert_exact(mean_albedo, mean_survival);
             }
             let quadrature = Self::table_quadrature(table.cosines())
                 .into_iter()
@@ -5437,15 +5455,16 @@ impl ThinDiffuseLayer {
                         .clamp(1, rows.len() - 1);
                     let (a, left) = rows[upper - 1];
                     let (b, right) = rows[upper];
-                    let t = ((mu - a) / (b - a)).clamp(0.0, 1.0);
+                    let t = ((mu - a) / (b - a)).clamp(0.0, 1.0) as f32;
                     let moments: [Rgb; DIFFUSE_HARMONICS] =
                         std::array::from_fn(|n| left[n] + (right[n] - left[n]) * t);
-                    let survival = fuzz.map_or(1.0, |f| 1.0 - f.energy(mu));
+                    let mu32 = mu as f32;
+                    let survival = fuzz.map_or(1.0, |f| 1.0 - f.energy(mu32));
                     ThinMomentSample {
-                        mu,
-                        sine: (1.0 - mu * mu).sqrt(),
+                        mu: mu32,
+                        sine: (1.0 - mu * mu).max(0.0).sqrt() as f32,
                         weight,
-                        eon_loss: eon_loss(mu),
+                        eon_loss: eon_loss(mu32),
                         survival,
                         moments,
                     }
@@ -5473,14 +5492,17 @@ impl ThinDiffuseLayer {
             })
             .collect::<Vec<_>>();
         if roughness == 0.0 && fuzz.is_none() {
-            let mut mean = [0.0_f64; 3];
+            let mut mean_albedo = [0.0_f64; 3];
+            let mut mean_survival = [0.0_f64; 3];
             for &(_, r, weight, _, _) in &quadrature {
                 let channels = r.to_array();
                 for c in 0..3 {
-                    mean[c] += f64::from(channels[c]) * weight;
+                    let a = f64::from(channels[c]).clamp(0.0, 1.0);
+                    mean_albedo[c] += a * weight;
+                    mean_survival[c] += (1.0 - a) * weight;
                 }
             }
-            return Self::lambert(Rgb::from_array(mean.map(|v| v as f32)));
+            return Self::lambert_exact(mean_albedo, mean_survival);
         }
         let (a, b) = eon_coefficients(roughness);
         let blocked: Box<[Rgb]> = (0..=THIN_DIFFUSE_NODES)
@@ -5599,23 +5621,23 @@ impl ThinDiffuseLayer {
         layer
     }
 
-    fn table_quadrature(cosines: &[f32]) -> Vec<(f32, f64)> {
+    fn table_quadrature(cosines: &[f64]) -> Vec<(f64, f64)> {
         let mut knots = Vec::with_capacity(cosines.len() + THIN_DIFFUSE_NODES + 1);
         knots.extend_from_slice(cosines);
-        knots.extend((0..=THIN_DIFFUSE_NODES).map(|i| i as f32 / THIN_DIFFUSE_NODES as f32));
-        knots.sort_unstable_by(f32::total_cmp);
+        knots.extend((0..=THIN_DIFFUSE_NODES).map(|i| i as f64 / THIN_DIFFUSE_NODES as f64));
+        knots.sort_unstable_by(f64::total_cmp);
         knots.dedup();
         let offset = 3.0_f64.sqrt().recip();
         knots
             .windows(2)
             .flat_map(|interval| {
-                let lo = f64::from(interval[0]);
-                let hi = f64::from(interval[1]);
+                let lo = interval[0];
+                let hi = interval[1];
                 let center = (lo + hi) * 0.5;
                 let radius = (hi - lo) * 0.5;
                 [-offset, offset].map(|t| {
                     let mu = center + radius * t;
-                    (mu as f32, 2.0 * mu * radius)
+                    (mu, 2.0 * mu * radius)
                 })
             })
             .collect()
@@ -6162,6 +6184,12 @@ impl ThinSheetFuzzLayer {
 
                 // 1. Single-scatter specular + metal via shared GGX VNDF disks.
                 if refl_lut.is_some() || metal_lut.is_some() {
+                    let wo_d = DVec3::new(
+                        f64::from(radius) * f64::from(cos),
+                        f64::from(radius) * f64::from(sin),
+                        f64::from(mu),
+                    )
+                    .normalize();
                     let sampler = bsdf.ggx.visible_sampler(wo);
                     let masking = bsdf.ggx.outgoing_masking(wo);
                     let mut s_spec = Rgb::ZERO;
@@ -6169,7 +6197,7 @@ impl ThinSheetFuzzLayer {
                     let mut s_fz = Rgb::ZERO;
                     let mut s_ot = Rgb::ZERO;
                     for disk in disks {
-                        let half = sampler.sample_disk(disk);
+                        let (half, cos_h) = sampler.sample_disk_with_cosine(disk, wo_d);
                         let dot = wo.dot(half);
                         let wi = 2.0 * dot * half - wo;
                         if wi.z <= 0.0 {
@@ -6179,7 +6207,6 @@ impl ThinSheetFuzzLayer {
                         if g <= 0.0 {
                             continue;
                         }
-                        let cos_h = dot.clamp(0.0, 1.0);
                         let att = coat_att(wi, true);
                         let s_i = survival_at(wi.z);
                         if let Some(lut) = &refl_lut {
@@ -6212,6 +6239,12 @@ impl ThinSheetFuzzLayer {
 
                 // 2. Single-scatter sheet transmission via transmission_ggx VNDF disks.
                 if let Some(lut) = &trans_lut {
+                    let wo_d = DVec3::new(
+                        f64::from(radius) * f64::from(cos),
+                        f64::from(radius) * f64::from(sin),
+                        f64::from(mu),
+                    )
+                    .normalize();
                     let t_ggx = optics.transmission_ggx;
                     let sampler = t_ggx.visible_sampler(wo);
                     let masking = t_ggx.outgoing_masking(wo);
@@ -6219,7 +6252,7 @@ impl ThinSheetFuzzLayer {
                     let mut s_dt = Rgb::ZERO;
                     let mut s_fz = Rgb::ZERO;
                     for disk in disks {
-                        let half = sampler.sample_disk(disk);
+                        let (half, cos_h) = sampler.sample_disk_with_cosine(disk, wo_d);
                         let dot = wo.dot(half);
                         let v_wi = 2.0 * dot * half - wo;
                         if v_wi.z <= 0.0 {
@@ -6235,9 +6268,7 @@ impl ThinSheetFuzzLayer {
                         );
                         let att = coat_att(v_wi, false);
                         let w = multiply_color(
-                            lut.eval(dot.clamp(0.0, 1.0))
-                                * (g * optics.transmission_continuous)
-                                * guard,
+                            lut.eval(cos_h) * (g * optics.transmission_continuous) * guard,
                             att,
                         );
                         let s_i = survival_at(v_wi.z);
@@ -6454,8 +6485,14 @@ impl ThinSheetFuzzLayer {
                             } else {
                                 Rgb::ONE
                             };
-                            let w_r = multiply_color(sub_base * (1.0 - optics.forward), att_r);
-                            let w_t = multiply_color(sub_base * optics.forward, att_t);
+                            let w_r = multiply_color(
+                                scale_color(sub_base, optics.subsurface_reflect),
+                                att_r,
+                            );
+                            let w_t = multiply_color(
+                                scale_color(sub_base, optics.subsurface_transmit),
+                                att_t,
+                            );
                             if bsdf.defer_sheet_fuzz {
                                 sum_fz += (w_r + w_t) * s_o.min(s_i);
                                 if s_i < s_o {
@@ -6724,7 +6761,7 @@ impl ThinSheetFuzzLayer {
         }
         let mu = w.z.abs().max(1e-7);
         let cap = if let Some(lut) = &self.delta_cap_lut {
-            lut.eval(mu)
+            lut.eval(f64::from(mu))
         } else {
             let Some(optics) = bsdf.thin.as_deref() else {
                 return (raw, [1.0; 3]);
@@ -7154,8 +7191,8 @@ impl CoatSheetLayer {
                             sub += multiply_color(optics.subsurface_color, layer_ret);
                             let sub_base =
                                 multiply_color(multiply_color(optics.subsurface, sub), surv);
-                            let w_r = sub_base * (1.0 - optics.forward);
-                            let w_t = sub_base * optics.forward;
+                            let w_r = scale_color(sub_base, optics.subsurface_reflect);
+                            let w_t = scale_color(sub_base, optics.subsurface_transmit);
                             let arr = multiply_color(w_r, ad_r) + multiply_color(w_t, a_leg);
                             d_trp += arr * r_c;
                             d_esc += arr * (1.0 - r_c);
@@ -7172,6 +7209,12 @@ impl CoatSheetLayer {
 
                 // 2. Single-scatter specular + metal via shared GGX VNDF disks.
                 if refl_lut.is_some() || metal_lut.is_some() {
+                    let wo_d = DVec3::new(
+                        f64::from(radius) * f64::from(cos),
+                        f64::from(radius) * f64::from(sin),
+                        f64::from(mu),
+                    )
+                    .normalize();
                     let sampler = bsdf.ggx.visible_sampler(wo);
                     let masking = bsdf.ggx.outgoing_masking(wo);
                     let mut s_trp = Rgb::ZERO;
@@ -7179,7 +7222,7 @@ impl CoatSheetLayer {
                     let mut s_spec = Rgb::ZERO;
                     let mut s_metal = Rgb::ZERO;
                     for disk in disks {
-                        let half = sampler.sample_disk(disk);
+                        let (half, cos_h) = sampler.sample_disk_with_cosine(disk, wo_d);
                         let dot = wo.dot(half);
                         let wi = 2.0 * dot * half - wo;
                         if wi.z <= 0.0 {
@@ -7189,7 +7232,6 @@ impl CoatSheetLayer {
                         if g <= 0.0 {
                             continue;
                         }
-                        let cos_h = dot.clamp(0.0, 1.0);
                         let w_spec = refl_lut.as_ref().map_or(Rgb::ZERO, |lut| {
                             lut.eval(cos_h) * (optics.reflection_continuous * g)
                         });
@@ -7215,6 +7257,12 @@ impl CoatSheetLayer {
 
                 // 3. Single-scatter sheet transmission via transmission_ggx VNDF disks.
                 if let Some(lut) = &trans_lut {
+                    let wo_d = DVec3::new(
+                        f64::from(radius) * f64::from(cos),
+                        f64::from(radius) * f64::from(sin),
+                        f64::from(mu),
+                    )
+                    .normalize();
                     let t_ggx = optics.transmission_ggx;
                     let sampler = t_ggx.visible_sampler(wo);
                     let masking = t_ggx.outgoing_masking(wo);
@@ -7223,7 +7271,7 @@ impl CoatSheetLayer {
                     let mut s_esc = Rgb::ZERO;
                     let mut s_trans = Rgb::ZERO;
                     for disk in disks {
-                        let half = sampler.sample_disk(disk);
+                        let (half, cos_h) = sampler.sample_disk_with_cosine(disk, wo_d);
                         let dot = wo.dot(half);
                         let v_wi = 2.0 * dot * half - wo;
                         if v_wi.z <= 0.0 {
@@ -7237,9 +7285,7 @@ impl CoatSheetLayer {
                             scale_wo,
                             bsdf.transmission_guard_scale(optics, Side(false), v_wi),
                         );
-                        let w = lut.eval(dot.clamp(0.0, 1.0))
-                            * (g * optics.transmission_continuous)
-                            * guard;
+                        let w = lut.eval(cos_h) * (g * optics.transmission_continuous) * guard;
                         let arr = multiply_color(w, coat.leg_absorption(v_wi));
                         let r_c = coat.reflectance(v_wi);
                         s_trp += arr * r_c;
@@ -7747,7 +7793,7 @@ impl CoatSheetLayer {
         }
         let mu = w.z.abs().max(1e-7);
         if let Some(lut) = &self.delta_cap_lut {
-            return minimum(q, lut.eval(mu));
+            return minimum(q, lut.eval(f64::from(mu)));
         }
         let Some(optics) = bsdf.thin.as_deref() else {
             return q;

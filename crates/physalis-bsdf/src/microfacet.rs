@@ -1,6 +1,6 @@
 use std::f32::consts::{PI, TAU};
 
-use physalis_math::Vec3;
+use physalis_math::{DVec3, Vec3};
 
 pub(crate) fn cosine_sample([u, v]: [f32; 2]) -> Vec3 {
     let (sin, cos) = (TAU * v).sin_cos();
@@ -251,6 +251,20 @@ impl VisibleSampler {
             normal.z.max(0.0),
         )
         .normalize()
+    }
+
+    pub fn sample_disk_with_cosine(&self, disk: &VisibleDisk, wo: DVec3) -> (Vec3, f64) {
+        let blend = 0.5 * (1.0 + self.view.z);
+        let y = (1.0 - blend) * disk.edge + blend * disk.y;
+        let z = (1.0 - disk.x * disk.x - y * y).max(0.0).sqrt();
+        let normal = disk.x * self.tangent + y * self.bitangent + z * self.view;
+        let half = DVec3::new(
+            f64::from(self.alpha_x) * f64::from(normal.x),
+            f64::from(self.alpha_y) * f64::from(normal.y),
+            f64::from(normal.z.max(0.0)),
+        )
+        .normalize();
+        (half.as_vec3(), wo.dot(half).clamp(0.0, 1.0))
     }
 }
 
