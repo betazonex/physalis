@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -593,11 +594,7 @@ impl<R: PathRecorder> PathTracer<R> {
             if !touching.is_empty() {
                 touching.push((hit, tangent));
                 touching.sort_unstable_by_key(|(crossing, _)| {
-                    (
-                        crossing.front_face,
-                        crossing.material_index,
-                        BoundaryId::from(*crossing),
-                    )
+                    (crossing.front_face, entry_priority(scene, *crossing))
                 });
                 let mut next = media.clone();
                 for &(crossing, tangent) in &touching {
@@ -869,14 +866,14 @@ fn initial_media(
     let mut candidates: Vec<_> = scene
         .medium_bounds
         .iter()
-        .filter_map(|&(id, material, bounds)| {
+        .filter_map(|(&(id, material), &bounds)| {
             (scene.media[material].solid && contains(bounds)).then_some(id)
         })
         .collect();
 
     // Walk towards the space behind the origin. The first crossing of
-    // each enclosing boundary is an exit. Reverse that order to replay
-    // entry from the exterior, independently of any visible endpoint.
+    // each enclosing boundary is an exit. Replay planes from far to near
+    // as entries from the exterior, independently of any visible endpoint.
     let reverse = Ray::new(ray.origin, -ray.direction);
     let mut enclosing = Vec::new();
     let mut after = None;
@@ -892,13 +889,31 @@ fn initial_media(
             }
         }
     }
-    for hit in enclosing.into_iter().rev() {
-        if sampler.bernoulli(scene.materials[hit.material_index].opacity()) {
-            let exterior = stack.current().map_or(1.0, |medium| medium.ior);
-            stack.push(select_medium(scene, config, hit, exterior, sampler));
+    for group in enclosing.chunk_by_mut(|a, b| a.is_coplanar_with(*b)).rev() {
+        group.sort_unstable_by_key(|&hit| entry_priority(scene, hit));
+        for &hit in group.iter() {
+            if sampler.bernoulli(scene.materials[hit.material_index].opacity()) {
+                let exterior = stack.current().map_or(1.0, |medium| medium.ior);
+                stack.push(select_medium(scene, config, hit, exterior, sampler));
+            }
         }
     }
     stack
+}
+
+fn entry_priority(scene: &CompiledScene, hit: SurfaceHit) -> (Reverse<u64>, usize, BoundaryId) {
+    let id = BoundaryId::from(hit);
+    let material = hit.material_index;
+    let volume = scene
+        .medium_bounds
+        .get(&(id, material))
+        .map_or(0.0, |bounds| {
+            let extent = bounds.max.as_dvec3() - bounds.min.as_dvec3();
+            extent.x * extent.y * extent.z
+        });
+    // Larger bounds enter first so the nested medium is on top. Nonnegative
+    // finite volumes have the same ordering as their bit representations.
+    (Reverse(volume.to_bits()), material, id)
 }
 
 fn select_medium(

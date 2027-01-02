@@ -281,6 +281,47 @@ fn initial_containment_applies_before_an_internal_emitter() {
 }
 
 #[test]
+fn initial_containment_orders_nested_boxes_with_a_shared_face() {
+    let mut scene = axial_scene(0.0);
+    scene.materials = vec![absorbing_box(0.25, 1.0), absorbing_box(0.5, 1.0)];
+    scene.meshes = vec![cube(-Vec3::Z, 4.0, 1), cube(Vec3::ZERO, 2.0, 0)];
+    scene.lights.push(Light::TriangleArea(TriangleAreaLight {
+        vertices: [
+            Vec3::new(-0.5, -0.5, -0.5),
+            Vec3::new(0.5, -0.5, -0.5),
+            Vec3::new(0.0, 0.5, -0.5),
+        ],
+        radiance: Rgb::ONE,
+        two_sided: false,
+    }));
+    let settings = config(32);
+    let outer_first = trace(scene.clone(), &settings);
+    scene.meshes.reverse();
+    let inner_first = trace(scene.clone(), &settings);
+    println!(
+        "Shared-face nested boxes, outer and inner mesh first: {:.9}, {:.9}",
+        outer_first.radiance.luminance(),
+        inner_first.radiance.luminance()
+    );
+    for (outer, inner) in outer_first.samples.iter().zip(&inner_first.samples) {
+        assert_eq!(outer.radiance, inner.radiance);
+        assert!((inner.radiance.luminance() - 0.25_f32.sqrt()).abs() < 2e-6);
+        assert!(outer.hits.is_empty() && inner.hits.is_empty());
+    }
+
+    scene.camera.position.z = 2.0;
+    let from_outside = trace(scene, &settings);
+    for sample in &from_outside.samples {
+        assert_eq!(sample.hits.len(), 1);
+        assert!((sample.radiance.luminance() - 0.25_f32.powf(1.5)).abs() < 2e-6);
+    }
+    println!(
+        "Shared-face nested boxes from outside: {:.9}",
+        from_outside.radiance.luminance()
+    );
+}
+
+#[test]
 fn fractional_solid_coverage_is_independent_of_camera_distance() {
     let mut scene = axial_scene(4.0);
     scene.materials = vec![absorbing_box(0.25, 0.5)];

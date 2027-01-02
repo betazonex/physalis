@@ -28,7 +28,7 @@ pub struct CompiledScene {
     pub(crate) materials: Vec<Arc<OpenPbrBsdf>>,
     pub(crate) media: Vec<MaterialMedia>,
     boundaries: Arc<Mutex<BoundaryCache>>,
-    pub(crate) medium_bounds: Arc<Vec<(BoundaryId, usize, Aabb)>>,
+    pub(crate) medium_bounds: Arc<HashMap<(BoundaryId, usize), Aabb>>,
     pub(crate) solid_bounds: Aabb,
     pub(crate) has_anisotropic_materials: bool,
     pub(crate) has_opacity_materials: bool,
@@ -120,13 +120,7 @@ impl CompiledScene {
                 bounds.expand_point(position);
             }
         }
-        let medium_bounds = Arc::new(
-            mesh_bounds
-                .into_iter()
-                .filter(|(_, bounds)| bounds.min.cmplt(bounds.max).all())
-                .map(|((id, material), bounds)| (id, material, bounds))
-                .collect(),
-        );
+        mesh_bounds.retain(|_, bounds| bounds.min.cmplt(bounds.max).all());
         let mut compiled = Self {
             geometry: Arc::new(geometry),
             emitters: Arc::new(emitters),
@@ -136,7 +130,7 @@ impl CompiledScene {
                 .map(|bsdf| MaterialMedia::new(bsdf))
                 .collect(),
             boundaries: Arc::default(),
-            medium_bounds,
+            medium_bounds: Arc::new(mesh_bounds),
             solid_bounds: Aabb::EMPTY,
             materials,
             has_anisotropic_materials: false,
@@ -256,8 +250,8 @@ impl CompiledScene {
         self.solid_bounds = self
             .medium_bounds
             .iter()
-            .filter(|&&(_, material, _)| self.media[material].solid)
-            .fold(Aabb::EMPTY, |union, &(_, _, bounds)| union.union(bounds));
+            .filter(|&(&(_, material), _)| self.media[material].solid)
+            .fold(Aabb::EMPTY, |union, (_, &bounds)| union.union(bounds));
         self.has_anisotropic_materials = self.materials.iter().any(|bsdf| bsdf.is_anisotropic());
         self.has_opacity_materials = self.materials.iter().any(|bsdf| bsdf.opacity() < 1.0);
         self.has_straight_transmission = self
