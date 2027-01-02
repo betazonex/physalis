@@ -1284,16 +1284,13 @@ impl OpenPbrBsdf {
         // Coated thin sheets restore trapped coat/sheet interreflections via
         // coat_sheet_layer; solid materials preserve M3-2 single-bounce coat
         // screening on both reflection legs.
-        let mut coat_sheet_subsurface = Rgb::ZERO;
         if let (Some(coat), Some(layer)) = (&self.coat, &self.coat_sheet_layer) {
-            let returned = layer.return_value(self, coat, wo, wi);
-            if wi.z > 0.0 {
-                lobes.coat += returned;
-            } else if self.transmits() {
-                lobes.transmission += returned;
-            } else {
-                coat_sheet_subsurface = returned;
-            }
+            let returned = layer.return_lobes(self, coat, wo, wi);
+            lobes.specular += returned.specular;
+            lobes.metallic += returned.metallic;
+            lobes.diffuse += returned.diffuse;
+            lobes.subsurface += returned.subsurface;
+            lobes.transmission += returned.transmission;
         }
         if let Some(fuzz) = &self.fuzz {
             let attenuation = self.fuzz_attenuation(side, wo, wi);
@@ -1308,9 +1305,6 @@ impl OpenPbrBsdf {
             }
             lobes.transmission = scale_color(lobes.transmission, attenuation);
             lobes.coat = scale_color(lobes.coat, attenuation);
-            if coat_sheet_subsurface != Rgb::ZERO {
-                lobes.subsurface += scale_color(coat_sheet_subsurface, attenuation);
-            }
             if let Some(layer) = &self.thin_sheet_fuzz {
                 let returned = layer.return_lobes(self, fuzz, wo, wi);
                 lobes.coat += returned.coat;
@@ -1329,8 +1323,6 @@ impl OpenPbrBsdf {
             if self.has_exterior_layers(side) && wi.z > 0.0 {
                 lobes.fuzz = scale_color(fuzz.color, positive_float(fuzz.eval_white(wo, wi)));
             }
-        } else if coat_sheet_subsurface != Rgb::ZERO {
-            lobes.subsurface += coat_sheet_subsurface;
         }
         lobes
     }
@@ -3017,16 +3009,9 @@ impl OpenPbrBsdf {
             }
             Group::Fuzz(u) => (self.fuzz.as_ref()?.sample(wo, u, u_dir), LobeKind::Fuzz),
             Group::CoatSheet(u) => {
+                let coat = self.coat.as_deref()?;
                 let layer = self.coat_sheet_layer.as_ref()?;
-                let wi = layer.sample(u, u_dir);
-                let lobe = if wi.z > 0.0 {
-                    LobeKind::Coat
-                } else if self.transmits() {
-                    LobeKind::DielectricTransmission
-                } else {
-                    LobeKind::Subsurface
-                };
-                (wi, lobe)
+                layer.sample_with_lobe(self, coat, wo, u, u_dir)
             }
             Group::SheetFuzz(u) => {
                 let layer = self.thin_sheet_fuzz.as_ref()?;
@@ -6343,13 +6328,9 @@ impl ThinSheetFuzzLayer {
                         cs.scale,
                         multiply_color(tc_wo, cs.effective_q(bsdf, coat, wo)),
                     );
-                    let r_share = Rgb::ONE - cs.trans_share;
-                    d[0] += multiply_color(multiply_color(base, r_share), id);
-                    let t_def = multiply_color(multiply_color(base, cs.trans_share), id);
-                    if bsdf.transmits() {
-                        d[5] += t_def;
-                    } else {
-                        d[6] += t_def;
+                    let def = multiply_color(base, id);
+                    for k in 0..6 {
+                        d[k + 1] += multiply_color(def, cs.shares[k]);
                     }
                     fuzzed_all += multiply_color(base, im);
                 }
@@ -6789,42 +6770,74 @@ impl ThinSheetFuzzLayer {
             remap(u - self.sample_trans_prob, 1.0 - self.sample_trans_prob)
         };
         let reflected = !transmitted;
-        let (raw, scale) = self.effective_terms(bsdf, fuzz, wo);
+        let lobes = self.return_lobes(bsdf, fuzz, wo, wi);
+        let candidates: [(LobeKind, Rgb); 5] = if reflected {
+            [
+                (LobeKind::Coat, lobes.coat),
+                (LobeKind::SpecularReflection, lobes.specular),
+                (LobeKind::Metallic, lobes.metallic),
+                (LobeKind::Diffuse, lobes.diffuse),
+                (LobeKind::Subsurface, lobes.subsurface),
+            ]
+        } else {
+            [
+                (LobeKind::DielectricTransmission, lobes.transmission),
+                (LobeKind::Subsurface, lobes.subsurface),
+                (LobeKind::Coat, Rgb::ZERO),
+                (LobeKind::Coat, Rgb::ZERO),
+                (LobeKind::Coat, Rgb::ZERO),
+            ]
+        };
+        let count = if reflected { 5 } else { 2 };
         let mut total = 0.0_f32;
-        let mut weights = [0.0_f32; 7];
-        let mut fallback = LobeKind::Subsurface;
-        for (k, contrib) in self.contributors.iter().enumerate() {
-            if contrib.reflected != reflected {
-                continue;
-            }
-            fallback = contrib.lobe;
-            let a = raw[k].to_array();
-            let w = (0..3).map(|c| a[c] * scale[c]).fold(0.0_f32, f32::max);
-            weights[k] = w;
+        let mut weights = [0.0_f32; 5];
+        for i in 0..count {
+            let w = candidates[i]
+                .1
+                .to_array()
+                .into_iter()
+                .fold(0.0_f32, f32::max);
+            weights[i] = w;
             total += w;
         }
-        if total <= 0.0 {
+        let mut lobe = LobeKind::Subsurface;
+        if total > 0.0 {
+            let target = u_hemi * total;
+            let mut accum = 0.0_f32;
+            for i in 0..count {
+                if weights[i] <= 0.0 {
+                    continue;
+                }
+                accum += weights[i];
+                lobe = candidates[i].0;
+                if target < accum {
+                    break;
+                }
+            }
+        } else {
+            let mut fb_total = 0.0_f32;
+            let mut fb_weights = [0.0_f32; 7];
             for (k, contrib) in self.contributors.iter().enumerate() {
                 if contrib.reflected != reflected {
                     continue;
                 }
-                let w = contrib.mean.to_array().into_iter().fold(0.0_f32, f32::max);
-                weights[k] = w;
-                total += w;
-            }
-        }
-        let mut lobe = fallback;
-        if total > 0.0 {
-            let target = u_hemi * total;
-            let mut accum = 0.0_f32;
-            for (k, contrib) in self.contributors.iter().enumerate() {
-                if contrib.reflected != reflected || weights[k] <= 0.0 {
-                    continue;
-                }
-                accum += weights[k];
                 lobe = contrib.lobe;
-                if target < accum {
-                    break;
+                let w = contrib.mean.to_array().into_iter().fold(0.0_f32, f32::max);
+                fb_weights[k] = w;
+                fb_total += w;
+            }
+            if fb_total > 0.0 {
+                let target = u_hemi * fb_total;
+                let mut accum = 0.0_f32;
+                for (k, contrib) in self.contributors.iter().enumerate() {
+                    if contrib.reflected != reflected || fb_weights[k] <= 0.0 {
+                        continue;
+                    }
+                    accum += fb_weights[k];
+                    lobe = contrib.lobe;
+                    if target < accum {
+                        break;
+                    }
                 }
             }
         }
@@ -6878,7 +6891,9 @@ struct CoatSheetLayer {
     trapped: Box<[Rgb]>,
     mean_delta: Rgb,
     scale: Rgb,
-    trans_share: Rgb,
+    // Per-lobe cavity return shares in slot order:
+    // [SpecularReflection, Metallic, Diffuse, Subsurface(r), DielectricTransmission, Subsurface(t)].
+    shares: [Rgb; 6],
     sample_trans_prob: f32,
     mu_min: f32,
     critical_mu: f32,
@@ -7045,15 +7060,17 @@ impl CoatSheetLayer {
         let disks = &visible_disks()[..256];
         let inv_disks = (disks.len() as f32).recip();
 
-        let eval_row = |mu: f32| -> Vec<(Rgb, Rgb, Rgb, Rgb)> {
+        let eval_row = |mu: f32| -> Vec<(Rgb, [Rgb; 6], Rgb)> {
             let radius = (1.0 - mu * mu).sqrt();
             let mut row = Vec::with_capacity(columns);
             for &(sin, cos) in &axes {
                 let wo = Vec3::new(radius * cos, radius * sin, mu);
                 let mut trapped = Rgb::ZERO;
                 let mut escaped = Rgb::ZERO;
-                let mut ar = Rgb::ZERO;
-                let mut at = Rgb::ZERO;
+                // Per-lobe substrate albedos:
+                // 0: SpecularReflection, 1: Metallic, 2: Diffuse, 3: Subsurface (r),
+                // 4: DielectricTransmission, 5: Subsurface (t).
+                let mut a_slots = [Rgb::ZERO; 6];
 
                 // 1. Diffuse + subsurface via precomputed Sobol cosine directions.
                 if !diff_samples.is_empty() {
@@ -7063,8 +7080,9 @@ impl CoatSheetLayer {
                     let inv_d = (diff_samples.len() as f32).recip();
                     let mut d_trp = Rgb::ZERO;
                     let mut d_esc = Rgb::ZERO;
-                    let mut d_ar = Rgb::ZERO;
-                    let mut d_at = Rgb::ZERO;
+                    let mut d_diff = Rgb::ZERO;
+                    let mut d_sub_r = Rgb::ZERO;
+                    let mut d_sub_t = Rgb::ZERO;
                     for &(wi, s_op_wi, a_leg, r_c, b_wi) in &diff_samples {
                         let surv = multiply_color(s_op_wo, s_op_wi);
                         let layer_ret = if bsdf.multiscatter && avg_def != Rgb::ZERO {
@@ -7095,7 +7113,7 @@ impl CoatSheetLayer {
                             let arr = multiply_color(w, ad_r);
                             d_trp += arr * r_c;
                             d_esc += arr * (1.0 - r_c);
-                            d_ar += w;
+                            d_diff += w;
                         }
                         if optics.subsurface != Rgb::ZERO {
                             let mut sub =
@@ -7109,14 +7127,15 @@ impl CoatSheetLayer {
                             let arr = multiply_color(w_r, ad_r) + multiply_color(w_t, a_leg);
                             d_trp += arr * r_c;
                             d_esc += arr * (1.0 - r_c);
-                            d_ar += w_r;
-                            d_at += w_t;
+                            d_sub_r += w_r;
+                            d_sub_t += w_t;
                         }
                     }
                     trapped += d_trp * inv_d;
                     escaped += d_esc * inv_d;
-                    ar += d_ar * inv_d;
-                    at += d_at * inv_d;
+                    a_slots[2] += d_diff * inv_d;
+                    a_slots[3] += d_sub_r * inv_d;
+                    a_slots[5] += d_sub_t * inv_d;
                 }
 
                 // 2. Single-scatter specular + metal via shared GGX VNDF disks.
@@ -7125,7 +7144,8 @@ impl CoatSheetLayer {
                     let masking = bsdf.ggx.outgoing_masking(wo);
                     let mut s_trp = Rgb::ZERO;
                     let mut s_esc = Rgb::ZERO;
-                    let mut s_ar = Rgb::ZERO;
+                    let mut s_spec = Rgb::ZERO;
+                    let mut s_metal = Rgb::ZERO;
                     for disk in disks {
                         let half = sampler.sample_disk(disk);
                         let dot = wo.dot(half);
@@ -7138,14 +7158,13 @@ impl CoatSheetLayer {
                             continue;
                         }
                         let cos_h = dot.clamp(0.0, 1.0);
-                        let mut w = Rgb::ZERO;
-                        if let Some(lut) = &refl_lut {
-                            w += lut.eval(cos_h) * optics.reflection_continuous;
-                        }
-                        if let Some(lut) = &metal_lut {
-                            w += lut.eval(cos_h);
-                        }
-                        w *= g;
+                        let w_spec = refl_lut.as_ref().map_or(Rgb::ZERO, |lut| {
+                            lut.eval(cos_h) * (optics.reflection_continuous * g)
+                        });
+                        let w_metal = metal_lut
+                            .as_ref()
+                            .map_or(Rgb::ZERO, |lut| lut.eval(cos_h) * g);
+                        let w = w_spec + w_metal;
                         let arr = multiply_color(
                             w,
                             multiply_color(coat.leg_absorption(wi), coat.darkening[0]),
@@ -7153,11 +7172,13 @@ impl CoatSheetLayer {
                         let r_c = coat.reflectance(wi);
                         s_trp += arr * r_c;
                         s_esc += arr * (1.0 - r_c);
-                        s_ar += w;
+                        s_spec += w_spec;
+                        s_metal += w_metal;
                     }
                     trapped += s_trp * inv_disks;
                     escaped += s_esc * inv_disks;
-                    ar += s_ar * inv_disks;
+                    a_slots[0] += s_spec * inv_disks;
+                    a_slots[1] += s_metal * inv_disks;
                 }
 
                 // 3. Single-scatter sheet transmission via transmission_ggx VNDF disks.
@@ -7168,7 +7189,7 @@ impl CoatSheetLayer {
                     let scale_wo = bsdf.transmission_guard_scale(optics, Side(false), wo);
                     let mut s_trp = Rgb::ZERO;
                     let mut s_esc = Rgb::ZERO;
-                    let mut s_at = Rgb::ZERO;
+                    let mut s_trans = Rgb::ZERO;
                     for disk in disks {
                         let half = sampler.sample_disk(disk);
                         let dot = wo.dot(half);
@@ -7191,11 +7212,11 @@ impl CoatSheetLayer {
                         let r_c = coat.reflectance(v_wi);
                         s_trp += arr * r_c;
                         s_esc += arr * (1.0 - r_c);
-                        s_at += w;
+                        s_trans += w;
                     }
                     trapped += s_trp * inv_disks;
                     escaped += s_esc * inv_disks;
-                    at += s_at * inv_disks;
+                    a_slots[4] += s_trans * inv_disks;
                 }
 
                 // 4. Exact separable multi-scatter returns.
@@ -7211,7 +7232,7 @@ impl CoatSheetLayer {
                     let l = multiply_color(table.at(wo).loss, spec_ms_scale * share);
                     trapped += multiply_color(l, tf);
                     escaped += multiply_color(l, ef);
-                    ar += l;
+                    a_slots[0] += l;
                 }
                 if let Some((tf, ef)) = op_ms_r
                     && let Some(table) = optics.opaque_dielectric.as_ref()
@@ -7220,7 +7241,7 @@ impl CoatSheetLayer {
                     let l = multiply_color(table.at(wo).loss, spec_ms_scale * share);
                     trapped += multiply_color(l, tf);
                     escaped += multiply_color(l, ef);
-                    ar += l;
+                    a_slots[0] += l;
                 }
                 if let Some((tf, ef)) = metal_ms_r
                     && let Some(table) = optics.metal.as_ref()
@@ -7228,7 +7249,7 @@ impl CoatSheetLayer {
                     let l = table.at(wo).loss * bsdf.metal_weight;
                     trapped += multiply_color(l, tf);
                     escaped += multiply_color(l, ef);
-                    ar += l;
+                    a_slots[1] += l;
                 }
                 if let Some((tf, ef)) = sheet_ms_t
                     && let Some(table) = optics.sheet_transmission.as_ref()
@@ -7237,17 +7258,16 @@ impl CoatSheetLayer {
                         table.at(wo).loss * (optics.dielectric_weight * optics.transmission_weight);
                     trapped += multiply_color(l, tf);
                     escaped += multiply_color(l, ef);
-                    at += l;
+                    a_slots[4] += l;
                 }
 
                 // 5. Analytic delta masses (exact pointwise).
-                let (smooth_rs, smooth_ts) = if has_sheet_delta {
-                    let (r_spec_d, r_metal_d, t_sheet_d) =
-                        bsdf.smooth_sheet_deltas(optics, Side(false), wo);
-                    (unit(r_spec_d + r_metal_d), unit(t_sheet_d))
+                let (r_spec_d, r_metal_d, t_sheet_d) = if has_sheet_delta {
+                    bsdf.smooth_sheet_deltas(optics, Side(false), wo)
                 } else {
-                    (Rgb::ZERO, Rgb::ZERO)
+                    (Rgb::ZERO, Rgb::ZERO, Rgb::ZERO)
                 };
+                let (smooth_rs, smooth_ts) = (unit(r_spec_d + r_metal_d), unit(t_sheet_d));
                 if !smooth_deltas && (smooth_rs != Rgb::ZERO || smooth_ts != Rgb::ZERO) {
                     let r_c = coat.reflectance(wo);
                     let a_leg = coat.leg_absorption(wo);
@@ -7255,14 +7275,53 @@ impl CoatSheetLayer {
                     let arr_t = multiply_color(smooth_ts, a_leg);
                     trapped += (arr_r + arr_t) * r_c;
                     escaped += (arr_r + arr_t) * (1.0 - r_c);
-                    ar += smooth_rs;
-                    at += smooth_ts;
+                    let rs_raw = (r_spec_d + r_metal_d).to_array();
+                    let rs_clamped = smooth_rs.to_array();
+                    let rs_scale: [f32; 3] = std::array::from_fn(|c| {
+                        if rs_raw[c] > 0.0 {
+                            rs_clamped[c] / rs_raw[c]
+                        } else {
+                            0.0
+                        }
+                    });
+                    let sp_d = r_spec_d.to_array();
+                    let mt_d = r_metal_d.to_array();
+                    a_slots[0] += Rgb::from_array(std::array::from_fn(|c| sp_d[c] * rs_scale[c]));
+                    a_slots[1] += Rgb::from_array(std::array::from_fn(|c| mt_d[c] * rs_scale[c]));
+                    a_slots[4] += smooth_ts;
                 }
 
                 let escaped_avg = escaped.clamped_non_negative();
                 let trapped_avg = trapped.clamped_non_negative();
-                let ar_avg = unit(ar);
-                let at_avg = unit(at);
+                for slot in &mut a_slots {
+                    *slot = slot.clamped_non_negative();
+                }
+                let ar_raw = (a_slots[0] + a_slots[1] + a_slots[2] + a_slots[3]).to_array();
+                let at_raw = (a_slots[4] + a_slots[5]).to_array();
+                let ar_scale: [f32; 3] = std::array::from_fn(|c| {
+                    if ar_raw[c] > 1.0 {
+                        ar_raw[c].recip()
+                    } else {
+                        1.0
+                    }
+                });
+                let at_scale: [f32; 3] = std::array::from_fn(|c| {
+                    if at_raw[c] > 1.0 {
+                        at_raw[c].recip()
+                    } else {
+                        1.0
+                    }
+                });
+                for slot in &mut a_slots[..4] {
+                    let a = slot.to_array();
+                    *slot = Rgb::from_array(std::array::from_fn(|c| a[c] * ar_scale[c]));
+                }
+                for slot in &mut a_slots[4..] {
+                    let a = slot.to_array();
+                    *slot = Rgb::from_array(std::array::from_fn(|c| a[c] * at_scale[c]));
+                }
+                let ar_avg = unit(a_slots[0] + a_slots[1] + a_slots[2] + a_slots[3]);
+                let at_avg = unit(a_slots[4] + a_slots[5]);
                 let (q, rho_node) = if smooth_deltas {
                     // All-delta cavity paths are summed analytically in delta_values.
                     // Restore only the continuous and delta-to-continuous remainder.
@@ -7293,12 +7352,12 @@ impl CoatSheetLayer {
                         unit(ar_avg + at_avg),
                     )
                 };
-                row.push((q, ar_avg, at_avg, rho_node));
+                row.push((q, a_slots, rho_node));
             }
             row
         };
 
-        let eval_many = |mus: &[f32]| -> Vec<Vec<(Rgb, Rgb, Rgb, Rgb)>> {
+        let eval_many = |mus: &[f32]| -> Vec<Vec<(Rgb, [Rgb; 6], Rgb)>> {
             if lanes > 1 && mus.len() >= 4 {
                 let chunk = mus.len().div_ceil(lanes);
                 let eval_ref = &eval_row;
@@ -7404,20 +7463,17 @@ impl CoatSheetLayer {
         let cosines = cosines.into_boxed_slice();
 
         let mut trapped_grid = Vec::with_capacity(cosines.len() * columns);
-        let mut ar_grid = Vec::with_capacity(cosines.len() * columns);
-        let mut at_grid = Vec::with_capacity(cosines.len() * columns);
+        let mut slot_grid = Vec::with_capacity(cosines.len() * columns);
         let mut rho_grid = Vec::with_capacity(cosines.len() * columns);
         for row in rows {
-            for (q, ar, at, rho) in row {
+            for (q, a_slots, rho) in row {
                 trapped_grid.push(q);
-                ar_grid.push(ar);
-                at_grid.push(at);
+                slot_grid.push(a_slots);
                 rho_grid.push(rho);
             }
         }
 
-        let mut a_r_avg = Rgb::ZERO;
-        let mut a_t_avg = Rgb::ZERO;
+        let mut a_avg = [Rgb::ZERO; 6];
         let mut rho_avg = Rgb::ZERO;
         for (i, pair) in cosines.windows(2).enumerate() {
             let [a, b] = [pair[0], pair[1]];
@@ -7433,8 +7489,9 @@ impl CoatSheetLayer {
                 let hi = (i + 1) * columns + j;
                 let w_lo = 2.0 * a + b;
                 let w_hi = a + 2.0 * b;
-                a_r_avg += (ar_grid[lo] * w_lo + ar_grid[hi] * w_hi) * scale;
-                a_t_avg += (at_grid[lo] * w_lo + at_grid[hi] * w_hi) * scale;
+                for k in 0..6 {
+                    a_avg[k] += (slot_grid[lo][k] * w_lo + slot_grid[hi][k] * w_hi) * scale;
+                }
                 rho_avg += (rho_grid[lo] * w_lo + rho_grid[hi] * w_hi) * scale;
             }
         }
@@ -7473,7 +7530,7 @@ impl CoatSheetLayer {
             trapped: trapped_grid.into_boxed_slice(),
             mean_delta: Rgb::ZERO,
             scale: Rgb::ZERO,
-            trans_share: Rgb::ZERO,
+            shares: [Rgb::ZERO; 6],
             sample_trans_prob: 0.0,
             mu_min,
             critical_mu,
@@ -7517,20 +7574,21 @@ impl CoatSheetLayer {
         if scale == Rgb::ZERO {
             return None;
         }
-        let trans_share = Rgb::from_array(std::array::from_fn(|c| {
-            let r = a_r_avg.to_array()[c];
-            let t = a_t_avg.to_array()[c];
-            if t > 0.0 && r + t > 0.0 {
-                (t / (r + t)).clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
-        }));
+        let total_a = (a_avg[0] + a_avg[1] + a_avg[2] + a_avg[3] + a_avg[4] + a_avg[5]).to_array();
+        let shares: [Rgb; 6] = std::array::from_fn(|k| {
+            let ak = a_avg[k].to_array();
+            Rgb::from_array(std::array::from_fn(|c| {
+                if ak[c] > 0.0 && total_a[c] > 0.0 {
+                    (ak[c] / total_a[c]).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }))
+        });
+        let trans_share = shares[4] + shares[5];
+        let refl_share = shares[0] + shares[1] + shares[2] + shares[3];
         let max_t = trans_share.to_array().into_iter().fold(0.0_f32, f32::max);
-        let max_r = (Rgb::ONE - trans_share)
-            .to_array()
-            .into_iter()
-            .fold(0.0_f32, f32::max);
+        let max_r = refl_share.to_array().into_iter().fold(0.0_f32, f32::max);
         let sample_trans_prob = match (max_r > 0.0, max_t > 0.0) {
             (true, true) => max_t.clamp(0.02, 0.98),
             (false, true) => 1.0,
@@ -7602,7 +7660,7 @@ impl CoatSheetLayer {
 
         layer.mean_delta = mean_delta;
         layer.scale = scale;
-        layer.trans_share = trans_share;
+        layer.shares = shares;
         layer.sample_trans_prob = sample_trans_prob;
         layer.bin_edges = bin_edges.into_boxed_slice();
         layer.bin_cdf = bin_cdf.into_boxed_slice();
@@ -7719,7 +7777,14 @@ impl CoatSheetLayer {
         hemi * mu / norm
     }
 
-    fn sample(&self, u: f32, u_dir: [f32; 2]) -> Vec3 {
+    fn sample_with_lobe(
+        &self,
+        bsdf: &OpenPbrBsdf,
+        coat: &Coat,
+        wo: Vec3,
+        u: f32,
+        u_dir: [f32; 2],
+    ) -> (Vec3, LobeKind) {
         let wi = if !self.bin_pdf_scale.is_empty() {
             let target = f64::from(u_dir[0].clamp(0.0, 1.0 - f32::EPSILON));
             let upper = self
@@ -7741,31 +7806,120 @@ impl CoatSheetLayer {
         } else {
             cosine_sample(u_dir)
         };
-        if self.sample_trans_prob > 0.0 && u < self.sample_trans_prob {
-            flip_z(wi)
+        let transmitted = self.sample_trans_prob > 0.0 && u < self.sample_trans_prob;
+        let wi = if transmitted { flip_z(wi) } else { wi };
+        let u_hemi = if transmitted {
+            remap(u, self.sample_trans_prob)
         } else {
-            wi
+            remap(u - self.sample_trans_prob, 1.0 - self.sample_trans_prob)
+        };
+        let lobes = self.return_lobes(bsdf, coat, wo, wi);
+        let candidates: [(LobeKind, Rgb); 4] = if !transmitted {
+            [
+                (LobeKind::SpecularReflection, lobes.specular),
+                (LobeKind::Metallic, lobes.metallic),
+                (LobeKind::Diffuse, lobes.diffuse),
+                (LobeKind::Subsurface, lobes.subsurface),
+            ]
+        } else {
+            [
+                (LobeKind::DielectricTransmission, lobes.transmission),
+                (LobeKind::Subsurface, lobes.subsurface),
+                (LobeKind::Subsurface, Rgb::ZERO),
+                (LobeKind::Subsurface, Rgb::ZERO),
+            ]
+        };
+        let count = if !transmitted { 4 } else { 2 };
+        let mut total = 0.0_f32;
+        let mut weights = [0.0_f32; 4];
+        for i in 0..count {
+            let w = candidates[i]
+                .1
+                .to_array()
+                .into_iter()
+                .fold(0.0_f32, f32::max);
+            weights[i] = w;
+            total += w;
         }
+        let mut lobe = LobeKind::Subsurface;
+        if total > 0.0 {
+            let target = u_hemi * total;
+            let mut accum = 0.0_f32;
+            for i in 0..count {
+                if weights[i] <= 0.0 {
+                    continue;
+                }
+                accum += weights[i];
+                lobe = candidates[i].0;
+                if target < accum {
+                    break;
+                }
+            }
+        } else {
+            let share_indices = if !transmitted { 0..4 } else { 4..6 };
+            let share_kinds = [
+                LobeKind::SpecularReflection,
+                LobeKind::Metallic,
+                LobeKind::Diffuse,
+                LobeKind::Subsurface,
+                LobeKind::DielectricTransmission,
+                LobeKind::Subsurface,
+            ];
+            let mut fb_total = 0.0_f32;
+            let mut fb_weights = [0.0_f32; 6];
+            for k in share_indices.clone() {
+                let w = self.shares[k]
+                    .to_array()
+                    .into_iter()
+                    .fold(0.0_f32, f32::max);
+                if w > 0.0 {
+                    lobe = share_kinds[k];
+                    fb_weights[k] = w;
+                    fb_total += w;
+                }
+            }
+            if fb_total > 0.0 {
+                let target = u_hemi * fb_total;
+                let mut accum = 0.0_f32;
+                for k in share_indices {
+                    if fb_weights[k] <= 0.0 {
+                        continue;
+                    }
+                    accum += fb_weights[k];
+                    lobe = share_kinds[k];
+                    if target < accum {
+                        break;
+                    }
+                }
+            }
+        }
+        (wi, lobe)
     }
 
-    fn return_value(&self, bsdf: &OpenPbrBsdf, coat: &Coat, wo: Vec3, wi: Vec3) -> Rgb {
+    fn return_lobes(&self, bsdf: &OpenPbrBsdf, coat: &Coat, wo: Vec3, wi: Vec3) -> LobeValues {
         let left =
             multiply_color(coat.leg_transmission(wo), self.effective_q(bsdf, coat, wo)).to_array();
         let right =
             multiply_color(coat.leg_transmission(wi), self.effective_q(bsdf, coat, wi)).to_array();
         let mean = self.mean_delta.to_array();
         let scale = self.scale.to_array();
-        let share = if wi.z > 0.0 {
-            (Rgb::ONE - self.trans_share).to_array()
-        } else {
-            self.trans_share.to_array()
-        };
-        Rgb::from_array(std::array::from_fn(|c| {
-            if mean[c] > 0.0 && scale[c] > 0.0 && share[c] > 0.0 {
-                scale[c] * share[c] * left[c] * right[c] / (PI * mean[c])
+        let base = Rgb::from_array(std::array::from_fn(|c| {
+            if mean[c] > 0.0 && scale[c] > 0.0 {
+                scale[c] * left[c] * right[c] / (PI * mean[c])
             } else {
                 0.0
             }
-        }))
+        }));
+        let mut lobes = LobeValues::default();
+        if wi.z > 0.0 {
+            lobes.specular = multiply_color(base, self.shares[0]);
+            lobes.metallic = multiply_color(base, self.shares[1]);
+            lobes.diffuse = multiply_color(base, self.shares[2]);
+            lobes.subsurface = multiply_color(base, self.shares[3]);
+        } else {
+            lobes.transmission = multiply_color(base, self.shares[4]);
+            lobes.subsurface = multiply_color(base, self.shares[5]);
+        }
+        lobes
     }
 }

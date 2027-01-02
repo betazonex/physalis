@@ -6103,4 +6103,240 @@ fn thin_sheet_subsurface_fuzz_return_preserves_neutral_glass_lobes() {
             "trans_w={transmission_weight} pdf_err={max_pdf_err}"
         );
     }
+
+    // Reflective smooth coat over smooth glass + red subsurface across bare and fuzzed sheets.
+    let coated_spp = 131_072_u32;
+    let coated_seed = 0_u64;
+    for (transmission_weight, fuzz_weight) in [
+        (1e-6_f32, 0.0_f32),
+        (1e-6_f32, 1.0_f32),
+        (0.45_f32, 0.0_f32),
+        (0.45_f32, 1.0_f32),
+    ] {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: true,
+            specular_roughness: 0.0,
+            transmission_weight,
+            subsurface_weight: 1.0,
+            subsurface_color: [1.0, 0.0, 0.0],
+            coat_weight: 1.0,
+            coat_roughness: 0.0,
+            coat_ior: 1.5,
+            coat_darkening: 0.0,
+            fuzz_weight,
+            ..OpenPbrParams::default()
+        });
+        let report = white_furnace(&bsdf, &[0.0], coated_spp, coated_seed).unwrap();
+        let lobes = report.samples[0].directional_albedo_lobes;
+        let total = report.samples[0].directional_albedo.to_array();
+        let coat = lobes.coat.to_array();
+        let spec = lobes.specular.to_array();
+        let trans = lobes.transmission.to_array();
+        let sub = lobes.subsurface.to_array();
+        let fuzz = lobes.fuzz.to_array();
+
+        let mut sampled_coat = 0_u32;
+        let mut sampled_specular = 0_u32;
+        let mut sampled_transmission = 0_u32;
+        let mut sampled_subsurface = 0_u32;
+        let mut sampled_fuzz = 0_u32;
+        let mut continuous_delta_lobe_samples = 0_u32;
+        let mut sample_eval_lobe_mismatches = 0_u32;
+        let mut max_neutral_chroma_err = 0.0_f32;
+        let mut max_continuous_glass_or_coat = 0.0_f32;
+        let mut max_subsurface_gb = 0.0_f32;
+        let mut max_recip = 0.0_f32;
+        let mut max_pdf_err = 0.0_f32;
+
+        for i in 0..4096_u32 {
+            let mut rng = SobolSampler::new([51, 52], i, 0);
+            if let Some(sample) = bsdf.sample(Vec3::Z, rng.next_1d(), rng.next_2d()) {
+                let v = sample.value.to_array();
+                match sample.lobe {
+                    LobeKind::Coat => {
+                        sampled_coat += 1;
+                        if !sample.is_delta {
+                            continuous_delta_lobe_samples += 1;
+                        }
+                        max_neutral_chroma_err = max_neutral_chroma_err
+                            .max((v[0] - v[1]).abs())
+                            .max((v[0] - v[2]).abs());
+                    }
+                    LobeKind::SpecularReflection => {
+                        sampled_specular += 1;
+                        if !sample.is_delta {
+                            continuous_delta_lobe_samples += 1;
+                        }
+                        max_neutral_chroma_err = max_neutral_chroma_err
+                            .max((v[0] - v[1]).abs())
+                            .max((v[0] - v[2]).abs());
+                    }
+                    LobeKind::DielectricTransmission => {
+                        sampled_transmission += 1;
+                        if !sample.is_delta {
+                            continuous_delta_lobe_samples += 1;
+                        }
+                        max_neutral_chroma_err = max_neutral_chroma_err
+                            .max((v[0] - v[1]).abs())
+                            .max((v[0] - v[2]).abs());
+                    }
+                    LobeKind::Subsurface => {
+                        sampled_subsurface += 1;
+                    }
+                    LobeKind::Fuzz => {
+                        sampled_fuzz += 1;
+                    }
+                    other => panic!(
+                        "unexpected lobe {other:?} for coated tw={transmission_weight}, fuzz={fuzz_weight}"
+                    ),
+                }
+                if !sample.is_delta {
+                    let pdf = bsdf.pdf(Vec3::Z, sample.wi);
+                    max_pdf_err =
+                        max_pdf_err.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf).max(1.0));
+                    let el = bsdf.eval_lobes(Vec3::Z, sample.wi).lobes.unwrap();
+                    let sampled_val = match sample.lobe {
+                        LobeKind::Subsurface => el.subsurface,
+                        LobeKind::Fuzz => el.fuzz,
+                        _ => Rgb::ZERO,
+                    };
+                    if sampled_val == Rgb::ZERO {
+                        sample_eval_lobe_mismatches += 1;
+                    }
+                    for ch in el
+                        .coat
+                        .to_array()
+                        .into_iter()
+                        .chain(el.specular.to_array())
+                        .chain(el.transmission.to_array())
+                    {
+                        max_continuous_glass_or_coat = max_continuous_glass_or_coat.max(ch.abs());
+                    }
+                    let es = el.subsurface.to_array();
+                    max_subsurface_gb = max_subsurface_gb.max(es[1].abs()).max(es[2].abs());
+                }
+            }
+        }
+
+        for i in 0..2048_u32 {
+            let mut rng = SobolSampler::new([53, 54], i, 0);
+            let wo = sphere(rng.next_2d());
+            let wi = sphere(rng.next_2d());
+            let fwd = bsdf.eval_lobes(wo, wi);
+            let rev = bsdf.eval_lobes(wi, wo);
+            let fa = fwd.total.to_array();
+            let ra = rev.total.to_array();
+            for c in 0..3 {
+                max_recip = max_recip.max((fa[c] - ra[c]).abs() / fa[c].max(ra[c]).max(1.0));
+            }
+            let fl = fwd.lobes.unwrap();
+            let rl = rev.lobes.unwrap();
+            for (a, b) in [
+                (fl.coat, rl.coat),
+                (fl.specular, rl.specular),
+                (fl.transmission, rl.transmission),
+                (fl.subsurface, rl.subsurface),
+                (fl.fuzz, rl.fuzz),
+            ] {
+                let aa = a.to_array();
+                let ba = b.to_array();
+                for c in 0..3 {
+                    max_recip = max_recip.max((aa[c] - ba[c]).abs() / aa[c].max(ba[c]).max(1.0));
+                }
+            }
+            for ch in fl
+                .coat
+                .to_array()
+                .into_iter()
+                .chain(fl.specular.to_array())
+                .chain(fl.transmission.to_array())
+            {
+                max_continuous_glass_or_coat = max_continuous_glass_or_coat.max(ch.abs());
+            }
+            let es = fl.subsurface.to_array();
+            max_subsurface_gb = max_subsurface_gb.max(es[1].abs()).max(es[2].abs());
+        }
+
+        println!(
+            "Coated thin sheet neutral glass+coat + red subsurface (tw={transmission_weight}, fuzz_w={fuzz_weight}, spp={coated_spp}, seed={coated_seed}): total={total:?}, coat={coat:?}, spec={spec:?}, trans={trans:?}, sub={sub:?}, fuzz={fuzz:?}, sampled(coat={sampled_coat}, spec={sampled_specular}, trans={sampled_transmission}, sub={sampled_subsurface}, fuzz={sampled_fuzz}), cont_delta={continuous_delta_lobe_samples}, lobe_mismatch={sample_eval_lobe_mismatches}, neutral_err={max_neutral_chroma_err:.8}, cont_glass_coat={max_continuous_glass_or_coat:.8}, sub_gb={max_subsurface_gb:.8}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}"
+        );
+
+        assert!(
+            report.conserves_energy(0.01),
+            "coated tw={transmission_weight}, fuzz={fuzz_weight}: {report:?}"
+        );
+        assert!(
+            coat[0] > 0.02 && (coat[0] - coat[1]).abs() < 1e-6 && (coat[0] - coat[2]).abs() < 1e-6,
+            "coated tw={transmission_weight}, fuzz={fuzz_weight} coat not neutral: {coat:?}"
+        );
+        assert!(
+            (spec[0] - spec[1]).abs() < 1e-6 && (spec[0] - spec[2]).abs() < 1e-6,
+            "coated tw={transmission_weight}, fuzz={fuzz_weight} specular not neutral: {spec:?}"
+        );
+        assert!(
+            (trans[0] - trans[1]).abs() < 1e-6 && (trans[0] - trans[2]).abs() < 1e-6,
+            "coated tw={transmission_weight}, fuzz={fuzz_weight} transmission not neutral: {trans:?}"
+        );
+        if transmission_weight < 0.01 {
+            assert!(
+                spec[0] > 0.0 && spec[0] < 1e-4,
+                "coated tw={transmission_weight}, fuzz={fuzz_weight} specular leaked subsurface: {spec:?}"
+            );
+            assert!(
+                trans[0] > 0.0 && trans[0] < 1e-4,
+                "coated tw={transmission_weight}, fuzz={fuzz_weight} transmission leaked subsurface: {trans:?}"
+            );
+        } else {
+            assert!(
+                spec[0] > 0.02,
+                "coated tw={transmission_weight}, fuzz={fuzz_weight} specular too small: {spec:?}"
+            );
+            assert!(
+                trans[0] > 0.25,
+                "coated tw={transmission_weight}, fuzz={fuzz_weight} transmission too small: {trans:?}"
+            );
+            assert!(sampled_transmission > 0);
+        }
+        assert!(
+            sub[0] > 0.05 && sub[1].abs() < 1e-6 && sub[2].abs() < 1e-6,
+            "coated tw={transmission_weight}, fuzz={fuzz_weight} subsurface should hold red return: {sub:?}"
+        );
+        assert!(sampled_coat > 0);
+        assert!(sampled_specular > 0);
+        assert!(sampled_subsurface > 0);
+        if fuzz_weight > 0.0 {
+            assert!(sampled_fuzz > 0);
+        } else {
+            assert_eq!(sampled_fuzz, 0);
+            assert_eq!(lobes.fuzz, Rgb::ZERO);
+        }
+        assert_eq!(
+            continuous_delta_lobe_samples, 0,
+            "coated tw={transmission_weight}, fuzz={fuzz_weight} sampled continuous coat/glass on delta-only layers"
+        );
+        assert_eq!(
+            sample_eval_lobe_mismatches, 0,
+            "coated tw={transmission_weight}, fuzz={fuzz_weight} sample.lobe disagreed with eval_lobes"
+        );
+        assert!(
+            max_neutral_chroma_err < 1e-6,
+            "coated tw={transmission_weight}, fuzz={fuzz_weight} neutral_err={max_neutral_chroma_err}"
+        );
+        assert_eq!(
+            max_continuous_glass_or_coat, 0.0,
+            "coated tw={transmission_weight}, fuzz={fuzz_weight} delta coat/glass leaked continuous value"
+        );
+        assert_eq!(
+            max_subsurface_gb, 0.0,
+            "coated tw={transmission_weight}, fuzz={fuzz_weight} subsurface leaked green/blue"
+        );
+        assert!(
+            max_recip < 1e-5,
+            "coated tw={transmission_weight}, fuzz={fuzz_weight} recip={max_recip}"
+        );
+        assert!(
+            max_pdf_err < 1e-5,
+            "coated tw={transmission_weight}, fuzz={fuzz_weight} pdf_err={max_pdf_err}"
+        );
+    }
 }
