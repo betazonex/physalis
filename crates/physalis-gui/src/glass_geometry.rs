@@ -189,11 +189,19 @@ fn sample_lines(
     } else {
         1.0
     };
+    let mut volume = sample.volume.iter().peekable();
+    let mut origin = primary.origin;
+    let mut color = PRIMARY;
+    while let Some(vertex) = volume.next_if(|vertex| vertex.surface_hits == 0) {
+        line(lines, origin, vertex.scatter.position, color, alpha);
+        origin = vertex.scatter.position;
+        color = volume_color(vertex.scatter.subsurface);
+    }
     if let Some(first) = sample.hits.first() {
-        line(lines, primary.origin, first.hit.position, PRIMARY, alpha);
+        line(lines, origin, first.hit.position, color, alpha);
     } else if let Some(end) = end {
-        let joint = primary.origin.lerp(end, 0.75);
-        line(lines, primary.origin, joint, PRIMARY, alpha);
+        let joint = origin.lerp(end, 0.75);
+        line(lines, origin, joint, color, alpha);
         line(
             lines,
             joint,
@@ -239,11 +247,13 @@ fn sample_lines(
         }
         if let Some(scatter) = event.scatter {
             let mut start = hit.position;
-            let color = lobe_color(scatter.lobe);
-            for subsurface in &event.subsurface {
-                line(lines, start, subsurface.entry, color, alpha);
-                line(lines, subsurface.entry, subsurface.exit, color, alpha);
-                start = subsurface.exit;
+            let mut color = lobe_color(scatter.lobe);
+            let mut direction = scatter.direction;
+            while let Some(vertex) = volume.next_if(|vertex| vertex.surface_hits == index + 1) {
+                line(lines, start, vertex.scatter.position, color, alpha);
+                start = vertex.scatter.position;
+                color = volume_color(vertex.scatter.subsurface);
+                direction = vertex.scatter.direction;
             }
             if let Some(next) = sample.hits.get(index + 1) {
                 line(lines, start, next.hit.position, color, alpha);
@@ -258,16 +268,18 @@ fn sample_lines(
                     alpha,
                 );
             } else {
-                line(
-                    lines,
-                    start,
-                    start + scatter.direction * scale * 0.09,
-                    color,
-                    alpha,
-                );
+                line(lines, start, start + direction * scale * 0.09, color, alpha);
             }
         }
     }
+}
+
+fn volume_color(subsurface: bool) -> [f32; 3] {
+    lobe_color(if subsurface {
+        LobeKind::Subsurface
+    } else {
+        LobeKind::DielectricTransmission
+    })
 }
 
 #[cfg(test)]
@@ -345,6 +357,8 @@ mod tests {
 
     fn sample(index: usize, visible: bool) -> SampleTrace {
         SampleTrace {
+            volume: Vec::new(),
+            subsurface_exits: Vec::new(),
             sample_index: index,
             primary_ray: PrimaryRay {
                 ray: Ray::new(Vec3::Z, Vec3::NEG_Z),

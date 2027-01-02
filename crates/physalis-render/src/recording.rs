@@ -128,6 +128,49 @@ pub struct Subsurface {
     pub exit: Vec3,
 }
 
+/// A collision and continuation inside a homogeneous medium.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct VolumeScatter {
+    /// World-space collision position.
+    pub position: Vec3,
+    /// World-space continuation direction.
+    pub direction: Vec3,
+    /// Material index of the active medium.
+    pub material_index: usize,
+    /// Whether the active medium is the solid subsurface slab.
+    pub subsurface: bool,
+    /// Phase proposal density per steradian.
+    pub pdf: f32,
+    /// Updated path throughput before Russian roulette.
+    pub throughput: Rgb,
+}
+
+/// A transmission event leaving a solid subsurface slab.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct SubsurfaceExit {
+    /// World-space exit position.
+    pub position: Vec3,
+    /// Material index of the exited medium.
+    pub material_index: usize,
+    /// Mesh containing the boundary.
+    pub mesh_index: usize,
+    /// Placement of the mesh when explicitly instanced.
+    pub instance_index: Option<usize>,
+}
+
+/// A recorded volume vertex and its direct-light estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct VolumeTrace {
+    /// Number of material hits preceding the vertex.
+    pub surface_hits: usize,
+    /// The volume collision and its continuation.
+    pub scatter: VolumeScatter,
+    /// The direct-light sample, if one was generated.
+    pub nee: Option<Nee>,
+    /// MIS weight applied when this continuation reaches an emitter.
+    pub mis_weight: f32,
+}
+
 /// A ray that left the scene without an intersection.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Miss {
@@ -190,6 +233,8 @@ pub enum TerminateReason {
     Emitter,
     /// The configured bounce limit was reached.
     DepthLimit,
+    /// The next volume collision would exceed the configured collision limit.
+    VolumeDepthLimit,
     /// The path was stopped by Russian roulette.
     RussianRoulette,
     /// The path can no longer contribute radiance.
@@ -223,6 +268,12 @@ pub trait PathRecorder {
     fn on_scatter(&mut self, event: Scatter);
     /// Records a subsurface scattering event.
     fn on_subsurface(&mut self, event: Subsurface);
+    /// Records a scattering event inside a volume, including subsurface slabs.
+    fn on_volume_scatter(&mut self, _event: VolumeScatter) {}
+    /// Records the light sampled at the latest volume vertex.
+    fn on_volume_nee(&mut self, _event: Nee) {}
+    /// Records transmission out of a solid subsurface slab.
+    fn on_subsurface_exit(&mut self, _event: SubsurfaceExit) {}
     /// Records a ray that misses the scene.
     fn on_miss(&mut self, event: Miss);
     /// Records an intersection with an emitter.
@@ -274,6 +325,12 @@ pub struct SampleTrace {
     pub primary_ray: PrimaryRay,
     /// Surface bounces in order from the camera.
     pub hits: Vec<BounceTrace>,
+    /// Volume collisions in path order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub volume: Vec<VolumeTrace>,
+    /// Solid subsurface exits in path order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subsurface_exits: Vec<SubsurfaceExit>,
     /// A terminal environment event, if the ray escaped.
     pub miss: Option<Miss>,
     /// A terminal area-emitter event, if the ray hit one.
@@ -341,7 +398,22 @@ impl TraceRecorder {
     }
 
     fn set_emitter_weight(&mut self, weight: f32) {
-        if let Some(scatter) = self.last_hit().and_then(|hit| hit.scatter.as_mut()) {
+        if let Some(path) = self.active.as_mut() {
+            Self::set_previous_weight(path, path.hits.len(), weight);
+        }
+    }
+
+    fn set_previous_weight(path: &mut SampleTrace, surface_hits: usize, weight: f32) {
+        if let Some(volume) = path
+            .volume
+            .last_mut()
+            .filter(|volume| volume.surface_hits == surface_hits)
+        {
+            volume.mis_weight = weight;
+        } else if let Some(scatter) = path.hits[..surface_hits]
+            .last_mut()
+            .and_then(|hit| hit.scatter.as_mut())
+        {
             scatter.mis_weight = weight;
         }
     }
@@ -353,6 +425,8 @@ impl PathRecorder for TraceRecorder {
             sample_index: self.samples.len(),
             primary_ray: event,
             hits: Vec::new(),
+            volume: Vec::new(),
+            subsurface_exits: Vec::new(),
             miss: None,
             emission: None,
             opacity_pass_through: Vec::new(),
@@ -391,6 +465,44 @@ impl PathRecorder for TraceRecorder {
         }
     }
 
+    fn on_volume_scatter(&mut self, event: VolumeScatter) {
+        if let Some(path) = self.active.as_mut() {
+            path.volume.push(VolumeTrace {
+                surface_hits: path.hits.len(),
+                scatter: event,
+                nee: None,
+                mis_weight: 1.0,
+            });
+        }
+    }
+
+    fn on_volume_nee(&mut self, event: Nee) {
+        if let Some(volume) = self.active.as_mut().and_then(|path| path.volume.last_mut()) {
+            volume.nee = Some(event);
+        }
+    }
+
+    fn on_subsurface_exit(&mut self, event: SubsurfaceExit) {
+        if let Some(path) = self.active.as_mut() {
+            path.subsurface_exits.push(event);
+            if let Some(entry) = path.hits.iter().rev().find(|bounce| {
+                let hit = bounce.hit;
+                hit.front_face
+                    && hit.mesh_index == event.mesh_index
+                    && hit.instance_index == event.instance_index
+                    && bounce
+                        .scatter
+                        .is_some_and(|scatter| scatter.lobe == LobeKind::DielectricTransmission)
+            }) {
+                let entry = entry.hit.position;
+                self.on_subsurface(Subsurface {
+                    entry,
+                    exit: event.position,
+                });
+            }
+        }
+    }
+
     fn on_miss(&mut self, event: Miss) {
         self.set_emitter_weight(event.mis_weight);
         if let Some(path) = self.active.as_mut() {
@@ -411,10 +523,8 @@ impl PathRecorder for TraceRecorder {
                     && let Some((hit, previous)) = path.hits.split_last_mut()
                 {
                     hit.emission = Some(event);
-                    if let Some(scatter) = previous.last_mut().and_then(|hit| hit.scatter.as_mut())
-                    {
-                        scatter.mis_weight = event.mis_weight;
-                    }
+                    let surface_hits = previous.len();
+                    Self::set_previous_weight(path, surface_hits, event.mis_weight);
                 }
             }
         }

@@ -228,6 +228,7 @@ struct BareMix {
 /// The conditional sampling density integrates to one.
 #[derive(Debug, Clone)]
 pub struct OpenPbrBsdf {
+    source: Option<Box<(OpenPbrParams, BsdfOptions)>>,
     emission: Rgb,
     opacity: f32,
     base_color: Rgb,
@@ -285,7 +286,80 @@ impl OpenPbrBsdf {
         options: BsdfOptions,
     ) -> Result<Self, InvalidMaterial> {
         params.validate()?;
-        let ior = effective_base_ior(params);
+        let mut boundary = params.clone();
+        if !params.geometry_thin_walled && params.transmission_depth > 0.0 {
+            boundary.transmission_color = [1.0; 3];
+        }
+        let mut result = Self::build(&boundary, options);
+        result.source = Some(Box::new((params.clone(), options)));
+        Ok(result)
+    }
+
+    /// Returns the original inputs and options used to compile this material.
+    #[must_use]
+    pub fn source(&self) -> (&OpenPbrParams, BsdfOptions) {
+        let (params, options) = self
+            .source
+            .as_deref()
+            .expect("public BSDF has source inputs");
+        (params, *options)
+    }
+
+    /// Returns the effective substrate index in the BSDF's exterior frame.
+    #[must_use]
+    pub fn substrate_ior(&self) -> f64 {
+        self.ior[0]
+    }
+
+    /// Builds a slab-conditioned boundary with the exterior medium as its IOR reference.
+    ///
+    /// Supply the effective interior index when exiting a previously selected boundary.
+    #[must_use]
+    pub fn volume_boundary(
+        &self,
+        exterior_ior: f64,
+        interior_ior: Option<f64>,
+        subsurface: bool,
+    ) -> Self {
+        let (source, options) = self.source();
+        let mut params = source.clone();
+        let valid_index = |index: &f64| index.is_finite() && *index > 0.0;
+        let exterior_ior = Some(exterior_ior).filter(valid_index).unwrap_or(1.0);
+        let q = f64::from(params.subsurface_weight) * (1.0 - f64::from(params.transmission_weight));
+        if !params.geometry_thin_walled && params.base_metalness < 1.0 {
+            params.transmission_weight = if subsurface {
+                1.0
+            } else if q > 0.0 && q < 1.0 {
+                (f64::from(source.transmission_weight) / (1.0 - q)).min(1.0) as f32
+            } else {
+                source.transmission_weight
+            };
+            if subsurface || params.transmission_depth > 0.0 {
+                params.transmission_color = [1.0; 3];
+            }
+        }
+        let relative_index = |index: f32| (f64::from(index) / exterior_ior).clamp(5e-9, 2e8) as f32;
+        params.specular_ior = relative_index(params.specular_ior);
+        params.coat_ior = relative_index(params.coat_ior);
+        params.thin_film_ior = relative_index(params.thin_film_ior);
+        // Optical phase depends on absolute film optical thickness even
+        // though interface equations use IORs normalized to the exterior.
+        params.thin_film_thickness =
+            (f64::from(params.thin_film_thickness) * exterior_ior).min(f64::from(f32::MAX)) as f32;
+        let resolved = interior_ior
+            .filter(valid_index)
+            .map(|index| (index / exterior_ior).clamp(5e-9, 2e8));
+        let mut result = Self::build_resolved(&params, options, resolved);
+        result.source = Some(Box::new((source.clone(), options)));
+        result
+    }
+
+    fn build(params: &OpenPbrParams, options: BsdfOptions) -> Self {
+        Self::build_resolved(params, options, None)
+    }
+
+    fn build_resolved(params: &OpenPbrParams, options: BsdfOptions, resolved: Option<f64>) -> Self {
+        let ior = resolved.map_or_else(|| effective_base_ior(params), |ior| [ior; 2]);
         let build_coat = |lanes| Box::new(Coat::new(params, options.multiscatter, lanes));
         let lanes = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
@@ -439,7 +513,7 @@ impl OpenPbrBsdf {
             bsdf.thin_sheet_fuzz = bsdf.build_thin_sheet_fuzz_layer(lanes);
             bsdf.interior_fuzz = bsdf.build_interior_fuzz_layer(lanes);
         }
-        Ok(bsdf)
+        bsdf
     }
 
     fn build_base(
@@ -466,7 +540,7 @@ impl OpenPbrBsdf {
         let dielectric = 1.0 - base_metalness;
         let roughness = coated_roughness(params);
         let opaque_ior = coated_opaque_ior(params);
-        let substrate_ior = absolute_substrate_ior(params);
+        let substrate_ior = ior[0];
         let mut thin = ThinOptics::new(params, roughness, opaque_ior, substrate_ior);
         // Active thin films and thin sheets keep transport IOR on the absolute
         // substrate index, while blending opaque and transmissive reflections
@@ -896,6 +970,7 @@ impl OpenPbrBsdf {
             None
         };
         let mut bsdf = Self {
+            source: None,
             emission: Rgb::from_array(params.emission_color.map(|channel| {
                 let radiance = f64::from(channel) * (f64::from(params.emission_luminance) / 683.0);
                 radiance.min(f64::from(f32::MAX)) as f32
@@ -1525,7 +1600,9 @@ impl OpenPbrBsdf {
         })
     }
 
-    fn is_thin_walled(&self) -> bool {
+    /// Returns whether this material represents a thin sheet.
+    #[must_use]
+    pub fn is_thin_walled(&self) -> bool {
         self.thin.as_ref().is_some_and(|optics| optics.thin_walled)
     }
 

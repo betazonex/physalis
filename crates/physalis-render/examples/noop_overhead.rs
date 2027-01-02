@@ -21,6 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         width: 24,
         height: 24,
         spp: 64,
+        enable_sss_guiding: true,
         ..RenderConfig::default()
     };
     let params = OpenPbrParams {
@@ -28,15 +29,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         specular_weight: 0.0,
         ..OpenPbrParams::default()
     };
+    let subsurface = OpenPbrParams {
+        subsurface_weight: 1.0,
+        subsurface_color: [0.25, 0.5, 0.75],
+        subsurface_radius: 0.25,
+        specular_roughness: 0.0,
+        ..OpenPbrParams::default()
+    };
     let scene = Scene {
-        materials: vec![params],
+        materials: vec![subsurface, params],
         meshes: vec![
             TriangleMesh::uv_sphere(Vec3::ZERO, 0.8, 32, 16, 0)?,
             TriangleMesh::quad(
                 Vec3::new(-3.0, -0.8, 3.0),
                 Vec3::X * 6.0,
                 Vec3::NEG_Z * 6.0,
-                0,
+                1,
             ),
         ],
         environment: EnvironmentMap::Uniform(Rgb::ONE),

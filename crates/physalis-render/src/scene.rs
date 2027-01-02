@@ -1,12 +1,20 @@
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use physalis_bsdf::{BsdfOptions, OpenPbrBsdf, OpenPbrParams};
-use physalis_math::Rgb;
+use physalis_math::{Aabb, Rgb};
 use physalis_scene::{
     Bvh, Camera, EnvironmentMap, Hit, Light, Scene, TriangleAreaLight, TriangleMesh,
 };
 
-use crate::RenderError;
+use crate::{
+    RenderError,
+    medium::{BoundaryId, MaterialMedia},
+};
+
+type BoundaryCache = HashMap<(usize, u64, Option<u64>, bool), Arc<OpenPbrBsdf>>;
 
 /// A scene with world-space acceleration structures and precomputed BSDFs.
 ///
@@ -18,9 +26,14 @@ pub struct CompiledScene {
     pub(crate) emitters: Arc<Bvh>,
     pub(crate) area_light_triangles: Arc<Vec<Option<usize>>>,
     pub(crate) materials: Vec<Arc<OpenPbrBsdf>>,
+    pub(crate) media: Vec<MaterialMedia>,
+    boundaries: Arc<Mutex<BoundaryCache>>,
+    pub(crate) medium_bounds: Arc<HashMap<(BoundaryId, usize), Aabb>>,
+    pub(crate) solid_bounds: Aabb,
     pub(crate) has_anisotropic_materials: bool,
     pub(crate) has_opacity_materials: bool,
     pub(crate) has_straight_transmission: bool,
+    pub(crate) has_thin_walled: bool,
     pub(crate) mesh_lights: Arc<MeshLights>,
     pub(crate) camera: Camera,
     pub(crate) environment: Arc<EnvironmentMap>,
@@ -94,14 +107,36 @@ impl CompiledScene {
             .map(|params| OpenPbrBsdf::new_with_options(params, options).map(Arc::new))
             .collect::<Result<Vec<_>, _>>()?;
         let mesh_lights = Arc::new(MeshLights::build(&geometry, &materials));
+        let mut mesh_bounds = HashMap::new();
+        for triangle in geometry.triangles() {
+            let id = BoundaryId {
+                mesh: triangle.mesh_index,
+                instance: triangle.instance_index,
+            };
+            let bounds = mesh_bounds
+                .entry((id, triangle.material_index))
+                .or_insert(Aabb::EMPTY);
+            for position in triangle.positions {
+                bounds.expand_point(position);
+            }
+        }
+        mesh_bounds.retain(|_, bounds| bounds.min.cmplt(bounds.max).all());
         let mut compiled = Self {
             geometry: Arc::new(geometry),
             emitters: Arc::new(emitters),
             area_light_triangles: Arc::new(area_light_triangles),
+            media: materials
+                .iter()
+                .map(|bsdf| MaterialMedia::new(bsdf))
+                .collect(),
+            boundaries: Arc::default(),
+            medium_bounds: Arc::new(mesh_bounds),
+            solid_bounds: Aabb::EMPTY,
             materials,
             has_anisotropic_materials: false,
             has_opacity_materials: false,
             has_straight_transmission: false,
+            has_thin_walled: false,
             mesh_lights,
             camera,
             environment: Arc::new(scene.environment),
@@ -170,7 +205,10 @@ impl CompiledScene {
         let bsdf = bsdf.into();
         let rebuild = previous.emission() != bsdf.emission()
             || (bsdf.emission() != Rgb::ZERO && previous.opacity() != bsdf.opacity());
+        let medium = MaterialMedia::new(&bsdf);
         *previous = bsdf;
+        self.media[index] = medium;
+        self.boundaries = Arc::default();
         self.refresh_material_flags();
         if rebuild {
             self.mesh_lights = Arc::new(MeshLights::build(&self.geometry, &self.materials));
@@ -178,13 +216,49 @@ impl CompiledScene {
         Ok(())
     }
 
+    pub(crate) fn boundary_bsdf(
+        &self,
+        material: usize,
+        exterior_ior: f64,
+        interior_ior: Option<f64>,
+        subsurface: bool,
+    ) -> Option<Arc<OpenPbrBsdf>> {
+        if exterior_ior == 1.0
+            && interior_ior.is_none()
+            && !subsurface
+            && self.media[material].probability == 0.0
+        {
+            return None;
+        }
+        let key = (
+            material,
+            exterior_ior.to_bits(),
+            interior_ior.map(f64::to_bits),
+            subsurface,
+        );
+        let mut cache = self.boundaries.lock().unwrap();
+        Some(Arc::clone(cache.entry(key).or_insert_with(|| {
+            Arc::new(self.materials[material].volume_boundary(
+                exterior_ior,
+                interior_ior,
+                subsurface,
+            ))
+        })))
+    }
+
     fn refresh_material_flags(&mut self) {
+        self.solid_bounds = self
+            .medium_bounds
+            .iter()
+            .filter(|&(&(_, material), _)| self.media[material].solid)
+            .fold(Aabb::EMPTY, |union, (_, &bounds)| union.union(bounds));
         self.has_anisotropic_materials = self.materials.iter().any(|bsdf| bsdf.is_anisotropic());
         self.has_opacity_materials = self.materials.iter().any(|bsdf| bsdf.opacity() < 1.0);
         self.has_straight_transmission = self
             .materials
             .iter()
             .any(|bsdf| bsdf.has_straight_transmission());
+        self.has_thin_walled = self.materials.iter().any(|bsdf| bsdf.is_thin_walled());
     }
 
     fn material_slot(&mut self, index: usize) -> Result<&mut Arc<OpenPbrBsdf>, RenderError> {
