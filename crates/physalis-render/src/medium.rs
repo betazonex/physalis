@@ -4,7 +4,7 @@ use physalis_bsdf::{OpenPbrBsdf, OpticalCoefficients};
 use physalis_math::{Onb, Ray, Rgb, Sampler, Vec3};
 use physalis_scene::Hit;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct BoundaryId {
     pub mesh: usize,
     pub instance: Option<usize>,
@@ -58,7 +58,7 @@ pub(crate) struct Medium {
     pub strength: f64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct MediumStack {
     inline: [Option<Medium>; 8],
     inline_len: usize,
@@ -132,6 +132,72 @@ impl MediumStack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FlightDraw(std::array::IntoIter<u32, 2>);
+
+    impl Sampler for FlightDraw {
+        fn next_1d(&mut self) -> f32 {
+            (self.next_u32() >> 8) as f32 / 16_777_216.0
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            self.0.next().unwrap()
+        }
+    }
+
+    #[test]
+    fn rare_transparent_channel_uses_actual_stratum_mass() {
+        const STRATA: f64 = 4_294_967_296.0;
+        const RED_COUNT: u32 = 2147;
+        const GREEN_END: u32 = 2_147_484_722;
+        const GREEN_GUIDED: u32 = 644_244_773;
+        let coefficients = OpticalCoefficients {
+            absorption: Rgb::ZERO,
+            scattering: Rgb::new(0.0, 100.0, 100.0),
+            anisotropy: 0.0,
+        };
+        let proposal = FlightProposal {
+            guided_probability: 0.3,
+            scale: 0.5,
+        };
+        let flight = |draw| {
+            sample_flight(
+                coefficients,
+                1.0,
+                Rgb::new(1e-6, 1.0, 1.0),
+                proposal,
+                &mut FlightDraw([draw, 1 << 31].into_iter()),
+            )
+        };
+
+        let red = flight(RED_COUNT - 1);
+        assert!(!red.scattered);
+        let survival = f64::from(red.weight.to_array()[0]) * f64::from(RED_COUNT) / STRATA;
+        assert!((survival - 1.0).abs() < 1e-7);
+
+        let stretched = flight(RED_COUNT);
+        let ordinary = flight(RED_COUNT + GREEN_GUIDED);
+        assert!(stretched.scattered && ordinary.scattered);
+        assert!((stretched.distance - 2.0 * ordinary.distance).abs() < 1e-15);
+
+        let blue_guided = (f64::from(u32::MAX - GREEN_END + 1) * 0.3).round();
+        let stretched_mass = (f64::from(GREEN_GUIDED) + blue_guided) / STRATA;
+        let ordinary_mass = 1.0 - f64::from(RED_COUNT) / STRATA - stretched_mass;
+        let recovered_collision_density = |flight: &Flight| {
+            let target = 100.0 * (-100.0 * flight.distance).exp();
+            let mixture =
+                ordinary_mass * target + stretched_mass * 50.0 * (-50.0 * flight.distance).exp();
+            assert_eq!(flight.weight.to_array()[0], 0.0);
+            f64::from(flight.weight.to_array()[1]) * mixture / target
+        };
+        let stretched_collision = recovered_collision_density(&stretched);
+        let ordinary_collision = recovered_collision_density(&ordinary);
+        assert!((stretched_collision - 1.0).abs() < 1e-7);
+        assert!((ordinary_collision - 1.0).abs() < 1e-7);
+        println!(
+            "Rare red channel: {RED_COUNT}/2^32 strata, survival {survival:.9}; collision density ratios {stretched_collision:.9} stretched and {ordinary_collision:.9} ordinary"
+        );
+    }
 
     #[test]
     fn overlapping_boundaries_preserve_stack_order_through_overflow() {
@@ -218,7 +284,7 @@ pub(crate) fn sample_flight(
     let rates = extinction(coefficients);
     let channels = throughput.to_array().map(f64::from);
     let floor = channels.into_iter().fold(0.0, f64::max) * 1e-6;
-    let mut masses = channels.map(|value| value.max(floor));
+    let masses = channels.map(|value| value.max(floor));
     let sum: f64 = masses.iter().sum();
     if sum == 0.0 {
         return Flight {
@@ -227,23 +293,28 @@ pub(crate) fn sample_flight(
             scattered: false,
         };
     }
-    for mass in &mut masses {
-        *mass /= sum;
-    }
-    let mut u = f64::from(sampler.next_1d());
-    let mut channel = 0;
-    while channel < 2 && u >= masses[channel] {
-        u -= masses[channel];
-        channel += 1;
-    }
+    // Use integer cuts for both sampling and the PDF. In particular, a
+    // channel near the probability floor can occupy very few strata.
+    const STRATA: f64 = 4_294_967_296.0;
+    let cuts = [
+        0,
+        (masses[0] / sum * STRATA).round() as u64,
+        ((masses[0] + masses[1]) / sum * STRATA).round() as u64,
+        STRATA as u64,
+    ];
+    let guided = std::array::from_fn::<_, 3, _>(|i| {
+        ((cuts[i + 1] - cuts[i]) as f64 * proposal.guided_probability).round() as u64
+    });
+    let draw = u64::from(sampler.next_u32());
+    let channel = usize::from(draw >= cuts[1]) + usize::from(draw >= cuts[2]);
     let rate = rates[channel]
-        * if u < masses[channel] * proposal.guided_probability {
+        * if draw - cuts[channel] < guided[channel] {
             proposal.scale
         } else {
             1.0
         };
     // Center each 32-bit distance stratum so neither endpoint can be sampled.
-    let u = (f64::from(sampler.next_u32()) + 0.5) / 4_294_967_296.0;
+    let u = (f64::from(sampler.next_u32()) + 0.5) / STRATA;
     let candidate = if rate > 0.0 {
         -(-u).ln_1p() / rate
     } else {
@@ -252,17 +323,17 @@ pub(crate) fn sample_flight(
     let scattered = candidate < limit;
     let distance = candidate.min(limit);
     let physical = rates.map(|rate| beer(rate, distance));
-    let p = proposal.guided_probability;
     let density = (0..3)
         .map(|i| {
             let ordinary = physical[i] * if scattered { rates[i] } else { 1.0 };
-            let stretched = if p == 0.0 {
+            let stretched = if guided[i] == 0 {
                 0.0
             } else {
                 let rate = rates[i] * proposal.scale;
                 beer(rate, distance) * if scattered { rate } else { 1.0 }
             };
-            masses[i] * ((1.0 - p) * ordinary + p * stretched)
+            let ordinary_count = cuts[i + 1] - cuts[i] - guided[i];
+            (ordinary_count as f64 * ordinary + guided[i] as f64 * stretched) / STRATA
         })
         .sum::<f64>();
     let weight = if density > 0.0 {
@@ -323,7 +394,9 @@ pub(crate) fn diffusion_root(coefficients: OpticalCoefficients) -> f64 {
         return 0.0;
     }
     let mut low = 0.0_f64;
-    // Keep the proposal well conditioned even when the root approaches one.
+    // The root approaches one at low albedo. Cap k so the exit-facing
+    // rate stays at least 5% of the nominal rate and the angular density
+    // remains bounded. The estimator evaluates the resulting proposal.
     let mut high = 0.95;
     for _ in 0..24 {
         let k = (low + high) * 0.5;

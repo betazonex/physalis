@@ -4,12 +4,15 @@ use std::{
 };
 
 use physalis_bsdf::{BsdfOptions, OpenPbrBsdf, OpenPbrParams};
-use physalis_math::Rgb;
+use physalis_math::{Aabb, Rgb};
 use physalis_scene::{
     Bvh, Camera, EnvironmentMap, Hit, Light, Scene, TriangleAreaLight, TriangleMesh,
 };
 
-use crate::{RenderError, medium::MaterialMedia};
+use crate::{
+    RenderError,
+    medium::{BoundaryId, MaterialMedia},
+};
 
 type BoundaryCache = HashMap<(usize, u64, Option<u64>, bool), Arc<OpenPbrBsdf>>;
 
@@ -25,6 +28,8 @@ pub struct CompiledScene {
     pub(crate) materials: Vec<Arc<OpenPbrBsdf>>,
     pub(crate) media: Vec<MaterialMedia>,
     boundaries: Arc<Mutex<BoundaryCache>>,
+    pub(crate) medium_bounds: Arc<Vec<(BoundaryId, usize, Aabb)>>,
+    pub(crate) solid_bounds: Aabb,
     pub(crate) has_anisotropic_materials: bool,
     pub(crate) has_opacity_materials: bool,
     pub(crate) has_straight_transmission: bool,
@@ -102,6 +107,26 @@ impl CompiledScene {
             .map(|params| OpenPbrBsdf::new_with_options(params, options).map(Arc::new))
             .collect::<Result<Vec<_>, _>>()?;
         let mesh_lights = Arc::new(MeshLights::build(&geometry, &materials));
+        let mut mesh_bounds = HashMap::new();
+        for triangle in geometry.triangles() {
+            let id = BoundaryId {
+                mesh: triangle.mesh_index,
+                instance: triangle.instance_index,
+            };
+            let bounds = mesh_bounds
+                .entry((id, triangle.material_index))
+                .or_insert(Aabb::EMPTY);
+            for position in triangle.positions {
+                bounds.expand_point(position);
+            }
+        }
+        let medium_bounds = Arc::new(
+            mesh_bounds
+                .into_iter()
+                .filter(|(_, bounds)| bounds.min.cmplt(bounds.max).all())
+                .map(|((id, material), bounds)| (id, material, bounds))
+                .collect(),
+        );
         let mut compiled = Self {
             geometry: Arc::new(geometry),
             emitters: Arc::new(emitters),
@@ -111,6 +136,8 @@ impl CompiledScene {
                 .map(|bsdf| MaterialMedia::new(bsdf))
                 .collect(),
             boundaries: Arc::default(),
+            medium_bounds,
+            solid_bounds: Aabb::EMPTY,
             materials,
             has_anisotropic_materials: false,
             has_opacity_materials: false,
@@ -226,6 +253,11 @@ impl CompiledScene {
     }
 
     fn refresh_material_flags(&mut self) {
+        self.solid_bounds = self
+            .medium_bounds
+            .iter()
+            .filter(|&&(_, material, _)| self.media[material].solid)
+            .fold(Aabb::EMPTY, |union, &(_, _, bounds)| union.union(bounds));
         self.has_anisotropic_materials = self.materials.iter().any(|bsdf| bsdf.is_anisotropic());
         self.has_opacity_materials = self.materials.iter().any(|bsdf| bsdf.opacity() < 1.0);
         self.has_straight_transmission = self
