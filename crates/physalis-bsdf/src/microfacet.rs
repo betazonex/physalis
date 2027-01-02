@@ -50,8 +50,8 @@ impl Interface {
     }
 
     pub fn refract(&self, wo: Vec3, h: Vec3, eta: f64) -> Vec3 {
-        let wo = wo.as_dvec3();
-        let h = h.as_dvec3();
+        let wo = wo.as_dvec3().normalize();
+        let h = h.as_dvec3().normalize();
         (-wo / eta + (wo.dot(h) / eta - self.transmitted_cosine) * h).as_vec3()
     }
 }
@@ -174,6 +174,13 @@ impl Ggx {
         self.visible_sampler(wo).sample(cosine_sample(u))
     }
 
+    pub fn sample_visible_with_cosine(self, wo: Vec3, u: [f32; 2]) -> (Vec3, f64) {
+        self.visible_sampler(wo).sample_disk_with_cosine(
+            &VisibleDisk::new(cosine_sample(u)),
+            wo.as_dvec3().normalize(),
+        )
+    }
+
     pub fn visible_sampler(self, wo: Vec3) -> VisibleSampler {
         let view = Vec3::new(self.alpha_x * wo.x, self.alpha_y * wo.y, wo.z).normalize();
         let tangent = if self.anisotropic {
@@ -282,7 +289,7 @@ pub(crate) fn reflection_half(wo: Vec3, wi: Vec3) -> Option<(Vec3, f64)> {
 
 pub(crate) struct Refraction {
     pub half: Vec3,
-    pub cos_out: f32,
+    pub cos_out: f64,
     pub jacobian: f32,
     pub fresnel: f32,
 }
@@ -291,8 +298,8 @@ impl Refraction {
     pub fn new(wo: Vec3, wi: Vec3, [incident, transmitted]: [f64; 2]) -> Option<Self> {
         // In either direction the same index-weighted vectors cancel near
         // index matching. Use that common sum for the normal and Jacobian.
-        let wo = wo.as_dvec3();
-        let wi = wi.as_dvec3();
+        let wo = wo.as_dvec3().normalize();
+        let wi = wi.as_dvec3().normalize();
         let sum = incident * wo + transmitted * wi;
         let half = sum.try_normalize()? * sum.z.signum();
         let cos_out = wo.dot(half);
@@ -302,7 +309,7 @@ impl Refraction {
         }
         Some(Self {
             half: half.as_vec3(),
-            cos_out: cos_out as f32,
+            cos_out,
             jacobian: (transmitted * transmitted * cos_in / sum.length_squared()) as f32,
             fresnel: dielectric_fresnel(cos_out, cos_in, incident, transmitted),
         })

@@ -278,7 +278,7 @@ fn scalar_loss(loss: Rgb) -> f32 {
 }
 
 #[inline]
-fn precise_abs_z(w: Vec3) -> f64 {
+pub(crate) fn precise_abs_z(w: Vec3) -> f64 {
     let z = w.z.abs();
     if z > 0.9999 {
         let d = w.as_dvec3();
@@ -1323,7 +1323,6 @@ pub(crate) struct ThinOptics {
     pub subsurface_color: Rgb,
     pub subsurface_reflect: f32,
     pub subsurface_transmit: f32,
-    pub subsurface_reflect_prob: f32,
     pub transmission_ggx: Ggx,
     pub reflection_continuous: f32,
     pub transmission_continuous: f32,
@@ -1398,17 +1397,11 @@ impl ThinOptics {
             Rgb::ZERO
         };
         let smooth = roughness <= crate::layers::DELTA_ROUGHNESS;
-        const MIN_BRANCH_PROB: f32 = 1.0 / (1_u32 << 24) as f32;
         let g = f64::from(params.subsurface_scatter_anisotropy);
         let reflect_f64 = ((1.0 - g) * 0.5).clamp(0.0, 1.0);
         let transmit_f64 = ((1.0 + g) * 0.5).clamp(0.0, 1.0);
         let subsurface_reflect = positive_float(reflect_f64);
         let subsurface_transmit = positive_float(transmit_f64);
-        let subsurface_reflect_prob = match (reflect_f64 > 0.0, transmit_f64 > 0.0) {
-            (true, true) => (reflect_f64 as f32).clamp(MIN_BRANCH_PROB, 1.0 - MIN_BRANCH_PROB),
-            (true, false) => 1.0,
-            _ => 0.0,
-        };
         Some(Self {
             film,
             ambient,
@@ -1423,7 +1416,6 @@ impl ThinOptics {
             subsurface_color: Rgb::from_array(params.subsurface_color),
             subsurface_reflect,
             subsurface_transmit,
-            subsurface_reflect_prob,
             transmission_ggx: Ggx::new(roughness * scale.sqrt(), anisotropy),
             reflection_continuous: if sheet {
                 continuous(1.0)

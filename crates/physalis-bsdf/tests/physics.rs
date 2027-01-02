@@ -2645,10 +2645,17 @@ fn thin_sheet_impulses_and_subsurface_split() {
             let pdf_t = subsurface.pdf(wo, -wo);
             assert!(pdf_r.is_finite() && pdf_r > 0.0, "g={g}: pdf_r={pdf_r}");
             assert!(pdf_t.is_finite() && pdf_t > 0.0, "g={g}: pdf_t={pdf_t}");
-            for u0 in [0.0_f32, 0.5, 1.0 - f32::EPSILON] {
+            let mut drew_reflected = false;
+            let mut drew_transmitted = false;
+            for u0 in [0.0_f32, 0.5, 1.0 - f32::EPSILON, 1.0_f32.next_down()] {
                 let sample = subsurface.sample(wo, 0.5, [u0, 0.5]).unwrap();
                 assert_eq!(sample.lobe, LobeKind::Subsurface);
                 assert!(sample.pdf.is_finite() && sample.pdf > 0.0);
+                if sample.wi.z * wo.z > 0.0 {
+                    drew_reflected = true;
+                } else if sample.wi.z * wo.z < 0.0 {
+                    drew_transmitted = true;
+                }
                 let queried = subsurface.pdf(wo, sample.wi);
                 assert!(
                     (sample.pdf - queried).abs() / sample.pdf.max(queried).max(1.0) < 1e-6,
@@ -2656,9 +2663,47 @@ fn thin_sheet_impulses_and_subsurface_split() {
                     sample.pdf
                 );
             }
+            assert!(
+                drew_reflected && drew_transmitted,
+                "g={g}, wo={wo:?}: drew_reflected={drew_reflected}, drew_transmitted={drew_transmitted}"
+            );
         }
+        // Also verify joint diffuse + subsurface reachability on both hemispheres.
+        let mixed = material(OpenPbrParams {
+            geometry_thin_walled: true,
+            base_weight: 1.0,
+            base_color: [1.0; 3],
+            subsurface_weight: 0.5,
+            subsurface_scatter_anisotropy: g,
+            subsurface_color: [1.0; 3],
+            specular_weight: 0.0,
+            ..OpenPbrParams::default()
+        });
+        let mut mixed_diff = false;
+        let mut mixed_sub_r = false;
+        let mut mixed_sub_t = false;
+        for u0 in [0.0_f32, 0.5, 0.75, 1.0 - f32::EPSILON, 1.0_f32.next_down()] {
+            let sample = mixed.sample(normal, 0.5, [u0, 0.5]).unwrap();
+            assert!(sample.pdf.is_finite() && sample.pdf > 0.0);
+            let queried = mixed.pdf(normal, sample.wi);
+            assert!(
+                (sample.pdf - queried).abs() / sample.pdf.max(queried).max(1.0) < 1e-6,
+                "mixed g={g}, u0={u0}: sample.pdf={} queried={queried}",
+                sample.pdf
+            );
+            match sample.lobe {
+                LobeKind::Diffuse => mixed_diff = true,
+                LobeKind::Subsurface if sample.wi.z > 0.0 => mixed_sub_r = true,
+                LobeKind::Subsurface if sample.wi.z < 0.0 => mixed_sub_t = true,
+                other => panic!("unexpected lobe {other:?}"),
+            }
+        }
+        assert!(
+            mixed_diff && mixed_sub_r && mixed_sub_t,
+            "mixed g={g}: diff={mixed_diff}, sub_r={mixed_sub_r}, sub_t={mixed_sub_t}"
+        );
         println!(
-            "Thin sheet near-unit subsurface anisotropy (g={g}): eval_r={expected_r:.6e}, eval_t={expected_t:.6e}, pdf_r={:.6e}, pdf_t={:.6e}",
+            "Thin sheet near-unit subsurface anisotropy (g={g}): eval_r={expected_r:.6e}, eval_t={expected_t:.6e}, pdf_r={:.6e}, pdf_t={:.6e}, both_hemis_reachable=true",
             subsurface.pdf(normal, normal),
             subsurface.pdf(normal, -normal)
         );
@@ -6584,5 +6629,130 @@ fn thin_film_narrow_near_normal_critical_cone_conserves_energy() {
                 "sheet={thin_walled}, film_ior={film_ior} pdf_err={max_pdf_err}"
             );
         }
+    }
+
+    // Smooth (r=0.0) and mixed smooth/rough (r=0.005) opaque solid & thin-walled at thin_film_ior=0.0003.
+    for thin_walled in [false, true] {
+        for roughness in [0.0_f32, 0.005_f32] {
+            let bsdf = material(OpenPbrParams {
+                geometry_thin_walled: thin_walled,
+                base_color: [1.0; 3],
+                specular_roughness: roughness,
+                thin_film_weight: 1.0,
+                thin_film_ior: 0.0003,
+                thin_film_thickness: 0.01,
+                ..OpenPbrParams::default()
+            });
+            let report = white_furnace(&bsdf, &angles, spp, seed).unwrap();
+            let a0 = report.samples[0].directional_albedo.to_array();
+            let se0 = report.samples[0].standard_error.to_array();
+            let lobes = report.samples[0].directional_albedo_lobes;
+            let mut max_recip = 0.0_f32;
+            let mut max_pdf_err = 0.0_f32;
+            for i in 0..2048_u32 {
+                let mut rng = SobolSampler::new([57, 58], i, 0);
+                let wo = {
+                    let w = sphere(rng.next_2d());
+                    Vec3::new(w.x, w.y, w.z.abs().max(1e-4)).normalize()
+                };
+                let wi = {
+                    let w = sphere(rng.next_2d());
+                    Vec3::new(w.x, w.y, w.z.abs().max(1e-4)).normalize()
+                };
+                let fwd = bsdf.eval(wo, wi).to_array();
+                let rev = bsdf.eval(wi, wo).to_array();
+                for c in 0..3 {
+                    max_recip =
+                        max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+                }
+                if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                    && !sample.is_delta
+                {
+                    let pdf = bsdf.pdf(wo, sample.wi);
+                    max_pdf_err =
+                        max_pdf_err.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf).max(1.0));
+                }
+            }
+            println!(
+                "Near-normal smooth/mixed opaque thin-film (sheet={thin_walled}, r={roughness}, film_ior=0.0003, spp={spp}, seed={seed}): 0deg={a0:?} (SE {se0:?}), diff={:?}, spec={:?}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+                lobes.diffuse.to_array(),
+                lobes.specular.to_array()
+            );
+            assert!(
+                report.conserves_energy(0.01),
+                "sheet={thin_walled}, r={roughness}: {report:?}"
+            );
+            for ch in a0 {
+                assert!(
+                    (0.99..=1.01).contains(&ch),
+                    "sheet={thin_walled}, r={roughness} out of [0.99, 1.01]: a0={a0:?}"
+                );
+            }
+            assert!(
+                max_recip < 1e-5,
+                "sheet={thin_walled}, r={roughness} recip={max_recip}"
+            );
+            assert!(
+                max_pdf_err < 1e-5,
+                "sheet={thin_walled}, r={roughness} pdf_err={max_pdf_err}"
+            );
+        }
+    }
+
+    // Solid transmissive rough glass at thin_film_ior=0.0003, r=0.02 (consistent f64 refraction/proposal cosines).
+    {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: false,
+            transmission_weight: 1.0,
+            specular_roughness: 0.02,
+            thin_film_weight: 1.0,
+            thin_film_ior: 0.0003,
+            thin_film_thickness: 0.01,
+            ..OpenPbrParams::default()
+        });
+        let report = white_furnace(&bsdf, &angles, spp, seed).unwrap();
+        let a0 = report.samples[0].directional_albedo.to_array();
+        let se0 = report.samples[0].standard_error.to_array();
+        let lobes = report.samples[0].directional_albedo_lobes;
+        let mut max_recip = 0.0_f32;
+        let mut max_pdf_err = 0.0_f32;
+        for i in 0..2048_u32 {
+            let mut rng = SobolSampler::new([59, 60], i, 0);
+            let wo = sphere(rng.next_2d());
+            let wi = sphere(rng.next_2d());
+            let (fwd, rev) = if wo.z.signum() == wi.z.signum() {
+                (bsdf.eval(wo, wi).to_array(), bsdf.eval(wi, wo).to_array())
+            } else {
+                (
+                    bsdf.eval_with_mode(wo, wi, TransportMode::Importance)
+                        .to_array(),
+                    bsdf.eval(wi, wo).to_array(),
+                )
+            };
+            for c in 0..3 {
+                max_recip = max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+            }
+            if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                && !sample.is_delta
+            {
+                let pdf = bsdf.pdf(wo, sample.wi);
+                max_pdf_err =
+                    max_pdf_err.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf).max(1.0));
+            }
+        }
+        println!(
+            "Near-normal solid transmissive thin-film (r=0.02, film_ior=0.0003, spp={spp}, seed={seed}): 0deg={a0:?} (SE {se0:?}), spec={:?}, trans={:?}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+            lobes.specular.to_array(),
+            lobes.transmission.to_array()
+        );
+        assert!(report.conserves_energy(0.01), "solid trans: {report:?}");
+        for ch in a0 {
+            assert!(
+                (0.99..=1.01).contains(&ch),
+                "solid trans out of [0.99, 1.01]: a0={a0:?}"
+            );
+        }
+        assert!(max_recip < 1e-5, "solid trans recip={max_recip}");
+        assert!(max_pdf_err < 1e-5, "solid trans pdf_err={max_pdf_err}");
     }
 }
