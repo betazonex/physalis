@@ -598,3 +598,87 @@ fn canonical_scenes_agree_with_physical_and_sampling_references() {
     assert!(mean(&with_mis) > mean(&no_emitter) + 0.02);
     compare(&actual, &reference, "0.045", "0.025");
 }
+
+#[test]
+fn inspect_pixel_reports_mesh_and_explicit_emission_and_opacity() {
+    use physalis_bsdf::OpenPbrParams;
+    use physalis_math::Vec3;
+    use physalis_scene::{Camera, Light, Scene, TriangleAreaLight, TriangleMesh};
+
+    let vertices = [
+        Vec3::new(-2.0, -2.0, 0.0),
+        Vec3::new(2.0, -2.0, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+    ];
+    let mut scene = Scene {
+        materials: vec![
+            OpenPbrParams {
+                geometry_opacity: 0.0,
+                ..OpenPbrParams::default()
+            },
+            OpenPbrParams {
+                emission_luminance: 683.0,
+                ..OpenPbrParams::default()
+            },
+        ],
+        camera: Camera {
+            vertical_fov: 2.0,
+            ..Camera::default()
+        },
+        meshes: vec![
+            TriangleMesh {
+                positions: vertices.map(|v| v + 0.5 * Vec3::Z).to_vec(),
+                indices: vec![[0, 1, 2]],
+                ..TriangleMesh::default()
+            },
+            TriangleMesh {
+                positions: vertices.to_vec(),
+                indices: vec![[0, 1, 2]],
+                material_index: 1,
+                ..TriangleMesh::default()
+            },
+        ],
+        ..Scene::default()
+    };
+    let scratch = Scratch::new();
+    let path = scratch.path("emission.json");
+    let inspect = |scene: &Scene| {
+        fs::write(&path, scene.to_json().unwrap()).unwrap();
+        serde_json::from_slice::<Value>(&success(&[
+            "inspect-pixel",
+            &path,
+            "--width",
+            "1",
+            "--height",
+            "1",
+            "--spp",
+            "1",
+            "--max-bounces",
+            "0",
+            "--x",
+            "0",
+            "--y",
+            "0",
+        ]))
+        .unwrap()
+    };
+    let mesh = inspect(&scene);
+    let sample = &mesh["samples"][0];
+    assert_eq!(sample["opacity_pass_through"][0]["opacity"], 0.0);
+    assert_eq!(sample["opacity_pass_through"][0]["bounce"], 0);
+    assert_eq!(
+        sample["hits"][0]["emission"]["source"]["mesh"]["mesh_index"],
+        1
+    );
+    assert_eq!(sample["hits"][0]["emission"]["mis_weight"], 1.0);
+
+    scene.lights.push(Light::TriangleArea(TriangleAreaLight {
+        vertices,
+        radiance: Rgb::ONE,
+        two_sided: false,
+    }));
+    let light = inspect(&scene);
+    assert_eq!(light["samples"][0]["emission"]["source"]["light"], 0);
+    assert_eq!(light["samples"][0]["hits"].as_array().unwrap().len(), 0);
+    assert_eq!(light["radiance"], mesh["radiance"]);
+}

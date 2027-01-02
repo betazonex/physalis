@@ -47,6 +47,21 @@ pub struct Bvh {
     tangents: Vec<[DVec3; 3]>,
 }
 
+/// World-space geometry and source indices of one nondegenerate BVH triangle.
+#[derive(Debug, Clone, Copy)]
+pub struct BvhTriangle {
+    /// World-space positions in winding order.
+    pub positions: [Point3; 3],
+    /// Index of the assigned material.
+    pub material_index: usize,
+    /// Index of the source mesh.
+    pub mesh_index: usize,
+    /// Index of the triangle within the source mesh.
+    pub primitive_index: usize,
+    /// Index of the instance, if explicitly placed.
+    pub instance_index: Option<usize>,
+}
+
 #[derive(Debug)]
 struct Node {
     bounds: Aabb,
@@ -79,6 +94,36 @@ struct BuildPrimitive {
 }
 
 impl Bvh {
+    /// Iterates over triangles in the hierarchy's internal order.
+    pub fn triangles(&self) -> impl ExactSizeIterator<Item = BvhTriangle> + '_ {
+        self.triangles.iter().map(|triangle| BvhTriangle {
+            positions: triangle.positions,
+            material_index: triangle.material_index,
+            mesh_index: triangle.mesh_index,
+            primitive_index: triangle.primitive_index,
+            instance_index: triangle.instance_index,
+        })
+    }
+
+    /// Resolves a ray on the triangle at the given index in [Self::triangles].
+    /// This ignores other triangles and can resolve the tangent for shading a sampled emitter.
+    #[must_use]
+    pub fn hit_triangle(
+        &self,
+        index: usize,
+        ray: &Ray,
+        tangent: bool,
+    ) -> Option<(Hit, Option<Vec3>)> {
+        let triangle = self.triangles.get(index)?;
+        if !ray.is_valid() {
+            return None;
+        }
+        let intersection =
+            TriangleRay::new(ray).intersect(triangle.positions, f64::from(ray.tmax))?;
+        let tangent = tangent.then(|| self.tangent(index, intersection));
+        Some((triangle.hit(ray, intersection), tangent))
+    }
+
     /// Builds the hierarchy from meshes already positioned in world space.
     ///
     /// # Errors
@@ -185,17 +230,22 @@ impl Bvh {
             // tangent buffer. Compute the index only when that buffer is needed.
             let index = (std::ptr::from_ref(triangle).addr() - self.triangles.as_ptr().addr())
                 / size_of::<Triangle>();
-            let [a, b, c] = intersection.barycentric;
-            let [p, q, r] = self.tangents[index];
-            let tangent = a * p + b * q + c * r;
-            let scale = tangent.abs().max_element();
-            if scale > 0.0 {
-                (tangent / scale).as_vec3()
-            } else {
-                Vec3::ZERO
-            }
+            self.tangent(index, intersection)
         });
         Some((triangle.hit(ray, intersection), tangent))
+    }
+
+    #[inline]
+    fn tangent(&self, index: usize, intersection: Intersection) -> Vec3 {
+        let [a, b, c] = intersection.barycentric;
+        let [p, q, r] = self.tangents[index];
+        let tangent = a * p + b * q + c * r;
+        let scale = tangent.abs().max_element();
+        if scale > 0.0 {
+            (tangent / scale).as_vec3()
+        } else {
+            Vec3::ZERO
+        }
     }
 
     /// Checks visibility up to the smaller of `max_t` and the ray's upper bound.
@@ -593,6 +643,32 @@ mod tests {
         let frame =
             physalis_math::Onb::from_normal_and_tangent(hit.shading_normal, tangent.unwrap());
         (hit, frame)
+    }
+
+    #[test]
+    fn sampled_triangle_hit_uses_the_same_shading_frame_and_instance_as_traversal() {
+        let mesh = TriangleMesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            indices: vec![[0, 1, 2]],
+            normals: Some(vec![Vec3::Z, Vec3::new(0.25, 0.0, 1.0), Vec3::Z]),
+            tangents: Some(vec![Vec3::X, Vec3::Y, Vec3::X]),
+            ..TriangleMesh::default()
+        };
+        let transform = Transform::from_scale(Vec3::new(-2.0, 3.0, 1.0)).unwrap();
+        let bvh = Bvh::build_placed([(4, &mesh, Some(7), transform)]).unwrap();
+        let info = bvh.triangles().next().unwrap();
+        assert_eq!(info.positions, [Vec3::ZERO, -2.0 * Vec3::X, 3.0 * Vec3::Y]);
+        assert_eq!(info.mesh_index, 4);
+        assert_eq!(info.instance_index, Some(7));
+        for side in [-1.0, 1.0] {
+            let ray = Ray::new(Vec3::new(-0.8, 0.4, side), -side * Vec3::Z);
+            assert_eq!(
+                bvh.hit_triangle(0, &ray, true),
+                bvh.closest_hit_with_tangent(&ray, |_| true)
+            );
+            assert!(bvh.hit_triangle(0, &ray, true).unwrap().1.is_some());
+            assert!(bvh.hit_triangle(1, &ray, true).is_none());
+        }
     }
 
     #[test]

@@ -450,6 +450,12 @@ fn path_inspector(state: &AppState) -> Element<'_, Message> {
         .push(text("Samples").font(fonts::UI_MEDIUM).size(15))
         .push(scrollable(samples).height(150));
     if let Some(sample) = trace.samples.get(inspector.sample) {
+        if !sample.opacity_pass_through.is_empty() {
+            panel = panel.push(detail(
+                "Opacity pass-throughs",
+                sample.opacity_pass_through.len(),
+            ));
+        }
         if sample.hits.is_empty() {
             panel = panel.push(
                 text("No surface hits for this sample.")
@@ -528,6 +534,12 @@ fn bounce_details(state: &AppState, bounce: &BounceTrace) -> Element<'static, Me
         detail("Triangle", hit.primitive_index),
     ]
     .spacing(6);
+    if let Some(emission) = bounce.emission {
+        details = details.push(detail(
+            "Mesh emission",
+            components(emission.radiance.to_array()),
+        ));
+    }
     if let Some(scatter) = bounce.scatter {
         let [r, g, b] = lobe_color(scatter.lobe);
         details = details
@@ -563,6 +575,10 @@ fn bounce_details(state: &AppState, bounce: &BounceTrace) -> Element<'static, Me
         let source = match nee.source {
             LightSource::Environment => "Environment".into(),
             LightSource::Light(index) => format!("{} {index}", state.light_label(index)),
+            LightSource::Mesh(mesh) => format!(
+                "Mesh {} · Triangle {}",
+                mesh.mesh_index, mesh.primitive_index
+            ),
         };
         let visibility = if nee.visible { "Visible" } else { "Occluded" };
         details = details

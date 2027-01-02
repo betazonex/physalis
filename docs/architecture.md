@@ -39,6 +39,26 @@ hooks. Static dispatch lets the optimizer remove the hooks and any event values
 used solely by them. Tiled frame rendering uses this specialization and shares
 the pixel sampling loop with recorded re-traces.
 
+## Mesh emission and visibility
+
+OpenPBR emission converts luminance to radiance at 683 lumens per watt. A
+present surface emits on both sides through one coat and fuzz transmission leg.
+The compiled scene samples placed emissive triangles by world-space area times
+their uncoated luminance and opacity. The distribution occupies one light
+selection slot alongside explicit emitters and the environment. Direct
+emitter hits and next-event estimation use the same shading frame and
+solid-angle density for MIS.
+
+Camera and scattering rays sample geometry opacity before shading. An absent
+surface leaves throughput and scatter depth unchanged. Direct light sampling
+integrates emitter opacity and shadow transmittance deterministically.
+All-hole shadow paths use ordinary emitter MIS. Paths with at least one
+straight-through thin-sheet delta use unit weight for direct light sampling
+from the preceding continuous vertex, within the remaining scatter budget.
+The corresponding BSDF paths defer endpoint emission to that estimator when
+it is enabled and can sample the emitter. Rough transmission and bulk
+refraction remain path-scattering events.
+
 ## Progressive rendering
 
 `ProgressiveFramebuffer` keeps linear sums and sample counts for each pixel.

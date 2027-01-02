@@ -37,8 +37,31 @@ pub struct Hit {
 pub enum LightSource {
     /// An explicit light at the given scene index.
     Light(usize),
+    /// A triangle of an emissive material surface.
+    Mesh(MeshEmitter),
     /// The scene environment.
     Environment,
+}
+
+/// Identifies a placed triangle with an emissive material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MeshEmitter {
+    /// Index of the source mesh.
+    pub mesh_index: usize,
+    /// Index of the triangle within the mesh.
+    pub primitive_index: usize,
+    /// Index of the scene instance, if explicitly placed.
+    pub instance_index: Option<usize>,
+}
+
+impl From<physalis_scene::Hit> for MeshEmitter {
+    fn from(hit: physalis_scene::Hit) -> Self {
+        Self {
+            mesh_index: hit.mesh_index,
+            primitive_index: hit.primitive_index,
+            instance_index: hit.instance_index,
+        }
+    }
 }
 
 /// A next-event estimation sample.
@@ -62,8 +85,12 @@ pub struct Nee {
     pub bsdf_pdf: f32,
     /// Whether the light direction is discrete.
     pub is_delta: bool,
-    /// Weight applied to the light sample.
+    /// MIS weight for connections through only opacity holes.
     pub mis_weight: f32,
+    /// Transmittance along connections containing only opacity holes.
+    pub opacity_transmittance: Rgb,
+    /// Transmittance along connections through present sheets, with unit MIS weight.
+    pub sheet_transmittance: Rgb,
     /// The linear RGB contribution including path throughput and visibility.
     pub contribution: Vec3,
 }
@@ -115,11 +142,21 @@ pub struct Miss {
     pub contribution: Rgb,
 }
 
+/// Emitter reached by a camera or scattering ray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmissionSource {
+    /// An explicit area light at the given scene index.
+    Light(usize),
+    /// A triangle of an emissive material surface.
+    Mesh(MeshEmitter),
+}
+
 /// Intersection with a visible triangle emitter.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Emission {
-    /// Index of the emitter in the scene's explicit light list.
-    pub light_index: usize,
+    /// The intersected emitter.
+    pub source: EmissionSource,
     /// The world-space intersection point.
     pub position: Vec3,
     /// Radiance emitted toward the previous vertex.
@@ -128,6 +165,19 @@ pub struct Emission {
     pub mis_weight: f32,
     /// The resulting linear RGB contribution.
     pub contribution: Rgb,
+}
+
+/// A surface skipped by stochastic geometry opacity.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct OpacityPassThrough {
+    /// World-space position of the skipped intersection.
+    pub position: Vec3,
+    /// Index of the skipped material.
+    pub material_index: usize,
+    /// Probability of surface presence.
+    pub opacity: f32,
+    /// Number of scattering events before this intersection.
+    pub bounce: u32,
 }
 
 /// The reason a path ended.
@@ -175,8 +225,10 @@ pub trait PathRecorder {
     fn on_subsurface(&mut self, event: Subsurface);
     /// Records a ray that misses the scene.
     fn on_miss(&mut self, event: Miss);
-    /// Records an intersection with an explicit area emitter.
+    /// Records an intersection with an emitter.
     fn on_emission(&mut self, _event: Emission) {}
+    /// Records a surface skipped without a scattering event.
+    fn on_opacity_pass_through(&mut self, _event: OpacityPassThrough) {}
     /// Records the end of the path.
     fn on_terminate(&mut self, event: Terminate);
 }
@@ -226,6 +278,8 @@ pub struct SampleTrace {
     pub miss: Option<Miss>,
     /// A terminal area-emitter event, if the ray hit one.
     pub emission: Option<Emission>,
+    /// Skipped intersections in ray order, including on the terminal segment.
+    pub opacity_pass_through: Vec<OpacityPassThrough>,
     /// How the path ended.
     pub terminate_reason: TerminateReason,
     /// Total linear RGB contribution of this sample.
@@ -237,6 +291,8 @@ pub struct SampleTrace {
 pub struct BounceTrace {
     /// The ray's intersection with the surface.
     pub hit: Hit,
+    /// Emission contributed by this material surface, if emissive.
+    pub emission: Option<Emission>,
     /// The direct light sample, if the emitter yielded a direction.
     pub nee: Option<Nee>,
     /// The sampled continuation, if one was generated.
@@ -299,6 +355,7 @@ impl PathRecorder for TraceRecorder {
             hits: Vec::new(),
             miss: None,
             emission: None,
+            opacity_pass_through: Vec::new(),
             terminate_reason: TerminateReason::NoThroughput,
             radiance: Rgb::ZERO,
         });
@@ -308,6 +365,7 @@ impl PathRecorder for TraceRecorder {
         if let Some(path) = self.active.as_mut() {
             path.hits.push(BounceTrace {
                 hit: event,
+                emission: None,
                 nee: None,
                 scatter: None,
                 subsurface: Vec::new(),
@@ -341,9 +399,30 @@ impl PathRecorder for TraceRecorder {
     }
 
     fn on_emission(&mut self, event: Emission) {
-        self.set_emitter_weight(event.mis_weight);
+        match event.source {
+            EmissionSource::Light(_) => {
+                self.set_emitter_weight(event.mis_weight);
+                if let Some(path) = self.active.as_mut() {
+                    path.emission = Some(event);
+                }
+            }
+            EmissionSource::Mesh(_) => {
+                if let Some(path) = self.active.as_mut()
+                    && let Some((hit, previous)) = path.hits.split_last_mut()
+                {
+                    hit.emission = Some(event);
+                    if let Some(scatter) = previous.last_mut().and_then(|hit| hit.scatter.as_mut())
+                    {
+                        scatter.mis_weight = event.mis_weight;
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_opacity_pass_through(&mut self, event: OpacityPassThrough) {
         if let Some(path) = self.active.as_mut() {
-            path.emission = Some(event);
+            path.opacity_pass_through.push(event);
         }
     }
 

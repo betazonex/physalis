@@ -646,6 +646,7 @@ fn analytic_lighting_survives_every_nee_and_mis_setting() {
             let index = match event.source {
                 LightSource::Light(index) => index,
                 LightSource::Environment => 3,
+                LightSource::Mesh(_) => panic!("scene has no emissive meshes"),
             };
             counts[index] += 1;
             assert_eq!(event.is_delta, index == 0 || index == 2);
@@ -760,6 +761,359 @@ fn shadow_rays_stop_at_point_lights_and_extend_to_directional_lights() {
             assert_eq!(nee.mis_weight, 1.0);
             assert_eq!(nee.visible, visible);
             assert_eq!(nee.contribution != Vec3::ZERO, visible);
+        }
+    }
+}
+
+fn emissive() -> OpenPbrParams {
+    OpenPbrParams {
+        emission_luminance: 40.0 * 683.0,
+        emission_color: [1.0; 3],
+        ..diffuse()
+    }
+}
+
+fn mesh_lighting_scene(emitter: OpenPbrParams, sheets: &[OpenPbrParams]) -> Scene {
+    let Light::TriangleArea(area) = area_light() else {
+        unreachable!()
+    };
+    let mut scene = Scene {
+        materials: vec![diffuse(), emitter],
+        camera: Camera {
+            position: Vec3::Z * 0.45,
+            vertical_fov: 2.0,
+            ..Camera::default()
+        },
+        meshes: vec![
+            TriangleMesh::quad(Vec3::new(-1.0, -1.0, 0.0), 2.0 * Vec3::X, 2.0 * Vec3::Y, 0),
+            TriangleMesh {
+                material_index: 1,
+                ..triangle(area.vertices)
+            },
+        ],
+        ..Scene::default()
+    };
+    for (i, sheet) in sheets.iter().enumerate() {
+        scene.meshes.push(TriangleMesh {
+            material_index: scene.materials.len(),
+            ..triangle(horizontal_triangle(0.7 + 0.3 * i as f32))
+        });
+        scene.materials.push(sheet.clone());
+    }
+    scene
+}
+
+#[test]
+fn emissive_mesh_mis_matches_bsdf_only_with_fractional_presence() {
+    use physalis_render::{EmissionSource, NoOpRecorder, PathTracer};
+
+    let scene = CompiledScene::new(mesh_lighting_scene(
+        OpenPbrParams {
+            geometry_opacity: 0.5,
+            ..emissive()
+        },
+        &[],
+    ))
+    .unwrap();
+    let mut config = RenderConfig {
+        width: 1,
+        height: 1,
+        spp: 32_768,
+        max_bounces: 1,
+        seed: 155,
+        sampler_kind: SamplerKind::Independent,
+        ..RenderConfig::default()
+    };
+    let mis = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+    config.enable_nee = false;
+    let bsdf = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+    config.enable_nee = true;
+    config.enable_mis = false;
+    let nee = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+    let (mis_mean, mis_variance) = statistics(&mis);
+    let (bsdf_mean, bsdf_variance) = statistics(&bsdf);
+    let (nee_mean, _) = statistics(&nee);
+    let standard_error = ((mis_variance + bsdf_variance) / f64::from(config.spp)).sqrt();
+    println!(
+        "Mesh MIS mean {mis_mean:.6}, variance {mis_variance:.6}; BSDF mean {bsdf_mean:.6}, variance {bsdf_variance:.6}; NEE-only mean {nee_mean:.6}"
+    );
+    assert!(mis_mean > 0.5);
+    assert!((mis_mean - bsdf_mean).abs() < 4.0 * standard_error);
+    assert!(mis_variance < 0.1 * bsdf_variance);
+    assert!((mis_mean - nee_mean).abs() < 0.01);
+    assert!(mis.samples.iter().any(|path| {
+        path.hits.iter().any(|hit| {
+            hit.emission.is_some_and(|event| {
+                matches!(event.source, EmissionSource::Mesh(_))
+                    && event.radiance == Rgb::ONE * 40.0
+                    && (0.0..1.0).contains(&event.mis_weight)
+                    && event.mis_weight > 0.0
+            })
+        })
+    }));
+    assert!(mis.samples.iter().all(|path| {
+        path.hits[0].nee.is_some_and(|event| {
+            matches!(event.source, LightSource::Mesh(_)) && event.radiance == Rgb::ONE * 20.0
+        })
+    }));
+
+    config.enable_mis = true;
+    config.spp = 128;
+    assert_eq!(
+        bits(
+            PathTracer::new(NoOpRecorder)
+                .render_pixel(&scene, 0, 0, &config)
+                .unwrap()
+        ),
+        bits(
+            PathTracer::new(NoOpRecorder)
+                .render_pixel_uninstrumented(&scene, 0, 0, &config)
+                .unwrap()
+        )
+    );
+}
+
+#[test]
+fn opacity_pass_through_preserves_primary_bounce_and_transmittance() {
+    let config = RenderConfig {
+        width: 1,
+        height: 1,
+        spp: 8192,
+        max_bounces: 0,
+        ..RenderConfig::default()
+    };
+    for (opacity, layers, expected) in [(0.0, 2, 1.0), (0.5, 1, 0.5), (0.5, 2, 0.25), (1.0, 2, 0.0)]
+    {
+        let scene = CompiledScene::new(Scene {
+            materials: vec![
+                emissive(),
+                OpenPbrParams {
+                    geometry_opacity: opacity,
+                    ..diffuse()
+                },
+            ],
+            camera: Camera {
+                vertical_fov: 2.0,
+                ..Camera::default()
+            },
+            meshes: std::iter::once(triangle(horizontal_triangle(0.0)))
+                .chain((1..=layers).map(|layer| TriangleMesh {
+                    material_index: 1,
+                    ..triangle(horizontal_triangle(0.2 * layer as f32))
+                }))
+                .collect(),
+            ..Scene::default()
+        })
+        .unwrap();
+        let trace = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+        let actual = trace.radiance.to_array()[0] / 40.0;
+        println!("Primary opacity {opacity}, layers {layers}: mean transmittance {actual:.6}");
+        assert!((actual - expected).abs() < 0.02);
+        for path in &trace.samples {
+            assert_eq!(path.terminate_reason, TerminateReason::DepthLimit);
+            assert_eq!(path.hits.len(), 1);
+            assert!(path.hits[0].scatter.is_none());
+            assert!(path.opacity_pass_through.iter().all(|event| {
+                event.bounce == 0 && event.opacity == opacity && event.material_index == 1
+            }));
+            if path.hits[0].emission.is_some() {
+                assert_eq!(path.opacity_pass_through.len(), layers);
+            }
+        }
+    }
+}
+
+#[test]
+fn shadow_holes_and_thin_sheet_paths_agree_at_each_depth() {
+    let scene = CompiledScene::new(mesh_lighting_scene(
+        emissive(),
+        &[
+            OpenPbrParams {
+                geometry_opacity: 0.5,
+                geometry_thin_walled: true,
+                ..glass()
+            },
+            OpenPbrParams {
+                geometry_opacity: 0.5,
+                geometry_thin_walled: true,
+                ..glass()
+            },
+        ],
+    ))
+    .unwrap();
+    let mut config = RenderConfig {
+        width: 1,
+        height: 1,
+        spp: 32_768,
+        seed: 181,
+        sampler_kind: SamplerKind::Independent,
+        ..RenderConfig::default()
+    };
+    let mut last = 0.0;
+    for depth in 1..=3 {
+        config.max_bounces = depth;
+        config.enable_nee = true;
+        let mis = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+        for event in mis.samples.iter().filter_map(|path| path.hits[0].nee) {
+            assert_eq!(event.opacity_transmittance, Rgb::ONE * 0.25);
+            if depth == 1 {
+                assert_eq!(event.sheet_transmittance, Rgb::ZERO);
+            } else {
+                assert!(event.sheet_transmittance.to_array()[0] > 0.0);
+            }
+        }
+        config.enable_nee = false;
+        let bsdf = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+        let (mis_mean, mis_variance) = statistics(&mis);
+        let (bsdf_mean, bsdf_variance) = statistics(&bsdf);
+        let standard_error = ((mis_variance + bsdf_variance) / f64::from(config.spp)).sqrt();
+        println!(
+            "Sheet depth {depth}: MIS mean {mis_mean:.6}, BSDF mean {bsdf_mean:.6}, pooled SE {standard_error:.6}"
+        );
+        assert!((mis_mean - bsdf_mean).abs() < 5.0 * standard_error);
+        assert!(mis_mean > last);
+        last = mis_mean;
+    }
+}
+
+#[test]
+fn opaque_fast_path_matches_general_visibility_with_unused_opacity_material() {
+    let scene = mesh_lighting_scene(emissive(), &[]);
+    let opaque = CompiledScene::new(scene.clone()).unwrap();
+    let mut general_scene = scene;
+    general_scene.materials.push(OpenPbrParams {
+        geometry_opacity: 0.5,
+        ..diffuse()
+    });
+    let general = CompiledScene::new(general_scene).unwrap();
+    let config = RenderConfig {
+        width: 1,
+        height: 1,
+        spp: 128,
+        max_bounces: 2,
+        ..RenderConfig::default()
+    };
+    let opaque = render_pixel_trace(&opaque, 0, 0, &config).unwrap();
+    let general = render_pixel_trace(&general, 0, 0, &config).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&opaque).unwrap(),
+        serde_json::to_vec(&general).unwrap()
+    );
+}
+
+#[test]
+fn layered_mesh_emission_matches_nee_at_normal_and_grazing_angles() {
+    let mut measured = Vec::new();
+    for (x, z) in [(0.0, 1.6), (1.8, 1.6), (2.8, 0.1)] {
+        let mut source = mesh_lighting_scene(
+            OpenPbrParams {
+                coat_weight: 0.9,
+                coat_color: [0.3, 0.65, 0.9],
+                coat_roughness: 0.1,
+                coat_roughness_anisotropy: 0.7,
+                fuzz_weight: 0.75,
+                fuzz_color: [0.75, 0.5, 0.25],
+                ..emissive()
+            },
+            &[],
+        );
+        source.camera.position.z = 0.05;
+        for point in &mut source.meshes[1].positions {
+            *point = Vec3::new(point.x * 0.2 + x, point.y * 0.2, z);
+        }
+        let mut scene = CompiledScene::new(source).unwrap();
+        let mut config = RenderConfig {
+            width: 1,
+            height: 1,
+            spp: 1,
+            max_bounces: 1,
+            ..RenderConfig::default()
+        };
+        let path = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+        let hit = &path.samples[0].hits[0];
+        let sample = hit.nee.unwrap();
+        assert!(sample.visible);
+        measured.push(sample.radiance.to_array()[0]);
+        let target = hit.hit.position + sample.direction * sample.distance.unwrap();
+        for direction in [sample.direction, -sample.direction] {
+            scene
+                .set_camera(Camera {
+                    position: target - direction * 0.05,
+                    target,
+                    vertical_fov: 0.00001,
+                    ..Camera::default()
+                })
+                .unwrap();
+            config.max_bounces = 0;
+            let direct = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+            let emission = direct.samples[0].hits[0].emission.unwrap();
+            for (a, b) in sample
+                .radiance
+                .to_array()
+                .into_iter()
+                .zip(emission.radiance.to_array())
+            {
+                assert!((a - b).abs() < 5e-4, "x {x}, z {z}, NEE {a}, hit {b}");
+            }
+        }
+    }
+    println!("Layered red emission at normal, oblique and grazing angles: {measured:?}");
+    assert!(measured[0] > measured[2]);
+}
+
+#[test]
+fn extracted_mesh_and_explicit_light_share_selection_and_resolve_coincident_hits() {
+    use physalis_render::EmissionSource;
+
+    let mut source = mesh_lighting_scene(emissive(), &[]);
+    let mut config = RenderConfig {
+        width: 1,
+        height: 1,
+        spp: 32_768,
+        max_bounces: 1,
+        seed: 253,
+        sampler_kind: SamplerKind::Independent,
+        ..RenderConfig::default()
+    };
+    for coincident in [false, true] {
+        let Light::TriangleArea(mut area) = area_light() else {
+            unreachable!()
+        };
+        if !coincident {
+            area.vertices = area.vertices.map(|point| point + Vec3::X * 0.95);
+        }
+        source.lights = vec![Light::TriangleArea(area)];
+        let scene = CompiledScene::from_scene(&source).unwrap();
+        config.enable_nee = true;
+        let mis = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+        config.enable_nee = false;
+        let bsdf = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+        let (mean, variance) = statistics(&mis);
+        let (reference, reference_variance) = statistics(&bsdf);
+        let error = ((variance + reference_variance) / f64::from(config.spp)).sqrt();
+        println!(
+            "Mixed emitters, coincident {coincident}: MIS mean {mean:.6}, BSDF mean {reference:.6}"
+        );
+        assert!((mean - reference).abs() < 5.0 * error);
+        assert!(mis.samples.iter().any(|s| {
+            s.emission
+                .is_some_and(|e| e.source == EmissionSource::Light(0))
+        }));
+        assert_eq!(
+            mis.samples.iter().any(|s| {
+                s.hits[0]
+                    .nee
+                    .is_some_and(|event| matches!(event.source, LightSource::Mesh(_)))
+            }),
+            !coincident
+        );
+        for hit in mis.samples.iter().map(|s| &s.hits[0]) {
+            let Some(event) = hit.nee else {
+                continue;
+            };
+            if matches!(event.source, LightSource::Light(0)) {
+                assert_eq!(event.pdf, 0.5 * area.pdf(hit.hit.position, event.direction));
+            }
         }
     }
 }

@@ -7694,3 +7694,107 @@ fn smooth_matched_glass_near_unit_film_ior_agrees_between_solid_and_sheet() {
     }
     assert_eq!(results[0], results[1]);
 }
+
+#[test]
+fn emission_uses_nits_and_one_outgoing_layer_leg() {
+    let base = OpenPbrParams {
+        emission_luminance: 2.0 * 683.0,
+        emission_color: [1.0, 0.5, 0.125],
+        geometry_opacity: 0.5,
+        ..diffuse(0.0)
+    };
+    let bare = material(base.clone());
+    assert_eq!(bare.emission(), Rgb::new(2.0, 1.0, 0.25));
+    assert_eq!(bare.opacity(), 0.5);
+    assert_eq!(bare.coated_emission(Vec3::Z), bare.emission());
+    assert_eq!(material(diffuse(0.0)).emission(), Rgb::ZERO);
+    for invalid in [-1.0, f32::INFINITY, f32::NAN] {
+        assert!(
+            OpenPbrBsdf::new(&OpenPbrParams {
+                emission_luminance: invalid,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            OpenPbrBsdf::new(&OpenPbrParams {
+                emission_color: [1.0, invalid, 0.0],
+                ..base.clone()
+            })
+            .is_err()
+        );
+    }
+    let coat = OpenPbrParams {
+        coat_weight: 1.0,
+        coat_color: [0.25, 1.0, 1.0],
+        coat_ior: 1.5,
+        coat_roughness: 0.0,
+        ..base
+    };
+    let coated = material(coat.clone());
+    for (actual, expected) in coated
+        .coated_emission(Vec3::Z)
+        .to_array()
+        .into_iter()
+        .zip([0.96, 0.96, 0.24])
+    {
+        assert!((actual - expected).abs() < 1e-5);
+    }
+    let layered = material(OpenPbrParams {
+        fuzz_weight: 0.75,
+        fuzz_color: [1.0; 3],
+        ..coat
+    });
+    let grazing = Vec3::new(1.0, 0.0, 0.025).normalize();
+    let coated_grazing = coated.coated_emission(grazing);
+    let layered_grazing = layered.coated_emission(grazing);
+    assert_eq!(layered_grazing, layered.coated_emission(-grazing));
+    assert!(layered_grazing.to_array()[0] < coated_grazing.to_array()[0]);
+    assert!(coated_grazing.to_array()[0] < coated.coated_emission(Vec3::Z).to_array()[0]);
+    assert!(layered.coated_emission(Vec3::X).is_finite());
+}
+
+#[test]
+fn straight_sheet_visibility_uses_the_sampled_delta_value() {
+    let params = OpenPbrParams {
+        geometry_thin_walled: true,
+        coat_weight: 0.6,
+        coat_color: [0.4, 0.75, 1.0],
+        coat_roughness: 0.0,
+        fuzz_weight: 0.4,
+        fuzz_color: [1.0; 3],
+        thin_film_weight: 0.5,
+        ..glass(0.0)
+    };
+    let sheet = material(params.clone());
+    for sign in [-1.0, 1.0] {
+        let wo = Vec3::new(0.6, 0.0, sign * 0.8);
+        let sampled = (0..512)
+            .filter_map(|i| sheet.sample(wo, (i as f32 + 0.5) / 512.0, [0.4, 0.6]))
+            .find(|s| s.is_delta && s.wi.dot(-wo) > 0.9999)
+            .expect("straight transmission lobe");
+        for (sample, visibility) in sampled
+            .value
+            .to_array()
+            .into_iter()
+            .zip(sheet.straight_transmission(wo).to_array())
+        {
+            assert!(
+                (sample - visibility).abs() < 1e-6,
+                "{sample} != {visibility}"
+            );
+        }
+    }
+    for params in [
+        OpenPbrParams {
+            specular_roughness: 0.35,
+            ..params.clone()
+        },
+        OpenPbrParams {
+            geometry_thin_walled: false,
+            ..params
+        },
+    ] {
+        assert_eq!(material(params).straight_transmission(Vec3::Z), Rgb::ZERO);
+    }
+}

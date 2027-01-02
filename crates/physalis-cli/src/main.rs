@@ -47,7 +47,7 @@ enum Command {
     },
     /// Estimate directional albedo under a unit environment.
     Furnace(furnace::Furnace),
-    /// Re-trace a pixel and write its sample paths as JSON.
+    /// Re-trace a pixel and write its sample paths as JSON, including emission and opacity.
     InspectPixel {
         #[command(flatten)]
         scene: SceneSource,

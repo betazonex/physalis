@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use physalis_bsdf::{BsdfOptions, OpenPbrBsdf, OpenPbrParams};
 use physalis_math::Rgb;
-use physalis_scene::{Bvh, Camera, EnvironmentMap, Light, Scene, TriangleMesh};
+use physalis_scene::{
+    Bvh, Camera, EnvironmentMap, Hit, Light, Scene, TriangleAreaLight, TriangleMesh,
+};
 
 use crate::RenderError;
 
@@ -16,6 +18,9 @@ pub struct CompiledScene {
     pub(crate) emitters: Arc<Bvh>,
     pub(crate) materials: Vec<Arc<OpenPbrBsdf>>,
     pub(crate) has_anisotropic_materials: bool,
+    pub(crate) has_opacity_materials: bool,
+    pub(crate) has_straight_transmission: bool,
+    pub(crate) mesh_lights: Arc<MeshLights>,
     pub(crate) camera: Camera,
     pub(crate) environment: Arc<EnvironmentMap>,
     pub(crate) lights: Arc<Vec<Light>>,
@@ -83,18 +88,23 @@ impl CompiledScene {
             .iter()
             .map(|params| OpenPbrBsdf::new_with_options(params, options).map(Arc::new))
             .collect::<Result<Vec<_>, _>>()?;
-        let has_anisotropic_materials = materials.iter().any(|bsdf| bsdf.is_anisotropic());
-        Ok(Self {
+        let mesh_lights = Arc::new(MeshLights::build(&geometry, &materials));
+        let mut compiled = Self {
             geometry: Arc::new(geometry),
             emitters: Arc::new(emitters),
             materials,
-            has_anisotropic_materials,
+            has_anisotropic_materials: false,
+            has_opacity_materials: false,
+            has_straight_transmission: false,
+            mesh_lights,
             camera,
             environment: Arc::new(scene.environment),
             lights: Arc::new(scene.lights),
             analytic_lights: Arc::new(analytic_lights),
             sample_environment,
-        })
+        };
+        compiled.refresh_material_flags();
+        Ok(compiled)
     }
 
     /// Compiles a scene while leaving the source available for further edits.
@@ -136,10 +146,8 @@ impl CompiledScene {
         params: &OpenPbrParams,
         options: BsdfOptions,
     ) -> Result<(), RenderError> {
-        let material = self.material_slot(index)?;
-        *material = Arc::new(OpenPbrBsdf::new_with_options(params, options)?);
-        self.refresh_anisotropic_materials();
-        Ok(())
+        self.material_slot(index)?;
+        self.update_material_bsdf(index, OpenPbrBsdf::new_with_options(params, options)?)
     }
 
     /// Replaces one material with an already compiled BSDF.
@@ -152,13 +160,25 @@ impl CompiledScene {
         index: usize,
         bsdf: impl Into<Arc<OpenPbrBsdf>>,
     ) -> Result<(), RenderError> {
-        *self.material_slot(index)? = bsdf.into();
-        self.refresh_anisotropic_materials();
+        let previous = self.material_slot(index)?;
+        let bsdf = bsdf.into();
+        let rebuild = previous.emission() != bsdf.emission()
+            || (bsdf.emission() != Rgb::ZERO && previous.opacity() != bsdf.opacity());
+        *previous = bsdf;
+        self.refresh_material_flags();
+        if rebuild {
+            self.mesh_lights = Arc::new(MeshLights::build(&self.geometry, &self.materials));
+        }
         Ok(())
     }
 
-    fn refresh_anisotropic_materials(&mut self) {
+    fn refresh_material_flags(&mut self) {
         self.has_anisotropic_materials = self.materials.iter().any(|bsdf| bsdf.is_anisotropic());
+        self.has_opacity_materials = self.materials.iter().any(|bsdf| bsdf.opacity() < 1.0);
+        self.has_straight_transmission = self
+            .materials
+            .iter()
+            .any(|bsdf| bsdf.has_straight_transmission());
     }
 
     fn material_slot(&mut self, index: usize) -> Result<&mut Arc<OpenPbrBsdf>, RenderError> {
@@ -192,7 +212,88 @@ impl CompiledScene {
     }
 
     pub(crate) fn emitter_count(&self) -> usize {
-        self.lights.len() + usize::from(self.sample_environment)
+        self.lights.len()
+            + usize::from(self.sample_environment)
+            + usize::from(!self.mesh_lights.entries.is_empty())
+    }
+}
+
+type TriangleKey = (Option<usize>, usize, usize);
+
+#[derive(Default)]
+pub(crate) struct MeshLights {
+    entries: Vec<MeshLight>,
+    lookup: Vec<(TriangleKey, usize)>,
+}
+
+pub(crate) struct MeshLight {
+    pub(crate) area: TriangleAreaLight,
+    pub(crate) triangle: usize,
+    pub(crate) material: usize,
+    cdf: f64,
+    mass: f64,
+}
+
+impl MeshLights {
+    fn build(bvh: &Bvh, materials: &[Arc<OpenPbrBsdf>]) -> Self {
+        let mut result = Self::default();
+        if !materials
+            .iter()
+            .any(|bsdf| bsdf.emission() != Rgb::ZERO && bsdf.opacity() > 0.0)
+        {
+            return result;
+        }
+        let mut cdf = 0.0;
+        for (triangle, info) in bvh.triangles().enumerate() {
+            let bsdf = &materials[info.material_index];
+            let [r, g, b] = bsdf.emission().to_array().map(f64::from);
+            let power = (0.2126 * r + 0.7152 * g + 0.0722 * b) * f64::from(bsdf.opacity());
+            if power == 0.0 {
+                continue;
+            }
+            let [a, b, c] = info.positions.map(|p| p.as_dvec3());
+            let next = cdf + 0.5 * (b - a).cross(c - a).length() * power;
+            if next == cdf {
+                continue;
+            }
+            result.lookup.push((
+                (info.instance_index, info.mesh_index, info.primitive_index),
+                result.entries.len(),
+            ));
+            result.entries.push(MeshLight {
+                area: TriangleAreaLight {
+                    vertices: info.positions,
+                    radiance: Rgb::ZERO,
+                    two_sided: true,
+                },
+                triangle,
+                material: info.material_index,
+                cdf: next,
+                mass: next - cdf,
+            });
+            cdf = next;
+        }
+        result.lookup.sort_unstable();
+        result
+    }
+
+    pub(crate) fn sample(&self, u: f32) -> Option<(&MeshLight, f32)> {
+        let total = self.entries.last()?.cdf;
+        let index = self
+            .entries
+            .partition_point(|entry| entry.cdf <= f64::from(u) * total);
+        let entry = self.entries.get(index)?;
+        Some((entry, (entry.mass / total) as f32))
+    }
+
+    pub(crate) fn at_hit(&self, hit: Hit) -> Option<(&MeshLight, f32)> {
+        let key = (hit.instance_index, hit.mesh_index, hit.primitive_index);
+        let index = self
+            .lookup
+            .binary_search_by_key(&key, |&(key, _)| key)
+            .ok()?;
+        let entry = &self.entries[self.lookup[index].1];
+        Some((entry, (entry.mass / self.entries.last()?.cdf) as f32))
     }
 }
 
@@ -216,6 +317,61 @@ mod tests {
     use crate::{RenderConfig, render};
     use physalis_math::Vec3;
     use physalis_scene::presets::{self, Preset};
+
+    #[test]
+    fn emissive_cdf_uses_world_area_luminance_and_opacity() {
+        use physalis_math::Mat4;
+        use physalis_scene::{MeshInstance, TriangleMesh};
+
+        let mesh = TriangleMesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            indices: vec![[0, 1, 2]],
+            ..TriangleMesh::default()
+        };
+        let mut dim = OpenPbrParams {
+            emission_luminance: 683.0,
+            geometry_opacity: 0.5,
+            ..OpenPbrParams::default()
+        };
+        let bright = OpenPbrParams {
+            emission_luminance: 2.0 * 683.0,
+            ..OpenPbrParams::default()
+        };
+        let source = Scene {
+            meshes: vec![
+                mesh.clone(),
+                TriangleMesh {
+                    material_index: 1,
+                    ..mesh
+                },
+            ],
+            instances: vec![
+                MeshInstance {
+                    mesh_index: 0,
+                    transform: Mat4::IDENTITY,
+                },
+                MeshInstance {
+                    mesh_index: 1,
+                    transform: Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)),
+                },
+            ],
+            materials: vec![dim.clone(), bright],
+            ..Scene::default()
+        };
+        let mut scene = CompiledScene::new(source).unwrap();
+        let (small, small_mass) = scene.mesh_lights.sample(0.0).unwrap();
+        let (large, large_mass) = scene.mesh_lights.sample(0.9).unwrap();
+        assert_eq!(small.material, 0);
+        assert_eq!(large.material, 1);
+        assert!((large_mass / small_mass - 8.0).abs() < 1e-6);
+        assert_eq!(small_mass + large_mass, 1.0);
+        dim.geometry_opacity = 0.0;
+        scene.update_material(0, &dim).unwrap();
+        assert_eq!(scene.mesh_lights.sample(0.0).unwrap().0.material, 1);
+        assert_eq!(scene.mesh_lights.sample(0.0).unwrap().1, 1.0);
+        scene.update_material(1, &OpenPbrParams::default()).unwrap();
+        assert!(scene.mesh_lights.sample(0.0).is_none());
+    }
 
     #[test]
     fn incremental_updates_track_anisotropic_shading() {
