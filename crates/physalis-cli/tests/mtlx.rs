@@ -460,3 +460,109 @@ fn render_and_furnace_load_mtlx_materials_directly() {
     assert!(!oob.status.success());
     assert!(String::from_utf8_lossy(&oob.stderr).contains("out of bounds"));
 }
+
+#[test]
+fn m3_gallery_native_and_materialx_renders_match() {
+    use physalis_scene::presets::{self, Preset};
+
+    let scratch = Scratch::new();
+    let scene_path = scratch.path("m3.physalis.json");
+    let mtlx = scratch.path("coated-emitter.mtlx");
+    let primary = scratch.path("native.exr");
+    let round_trip = scratch.path("materialx.exr");
+    let control = scratch.path("unlit.exr");
+    let mut scene = presets::scene(Preset::M3Verification, 1.5).unwrap();
+    let emitter = scene
+        .materials
+        .iter()
+        .position(|material| material.emission_luminance > 0.0)
+        .unwrap();
+    let slot = emitter.to_string();
+    fs::write(&scene_path, scene.to_json().unwrap()).unwrap();
+
+    success(&[
+        "mtlx",
+        "convert",
+        &scene_path,
+        "--material-index",
+        &slot,
+        "-o",
+        &mtlx,
+    ]);
+
+    let render = |path: &str, output: &str, overrides: &[&str]| {
+        let mut args = vec![
+            "render",
+            path,
+            "--width",
+            "18",
+            "--height",
+            "12",
+            "--spp",
+            "16",
+            "--seed",
+            "19",
+            "--sss-guiding",
+            "-o",
+            output,
+        ];
+        args.extend(overrides);
+        success(&args);
+    };
+    render(&scene_path, &primary, &[]);
+    render(
+        &scene_path,
+        &round_trip,
+        &["--material", &mtlx, "--material-index", &slot],
+    );
+
+    let compare = |other: &str| {
+        cli(&[
+            "diff",
+            &primary,
+            other,
+            "--max-rmse",
+            "0",
+            "--max-mae",
+            "0",
+            "--json",
+        ])
+    };
+    let diff = compare(&round_trip);
+    assert!(diff.status.success());
+    let report: Value = serde_json::from_slice(&diff.stdout).unwrap();
+    assert_eq!(report["rmse"].as_f64(), Some(0.0));
+    assert_eq!(report["mae"].as_f64(), Some(0.0));
+
+    let luminance = scene.materials[emitter].emission_luminance;
+    scene.materials[emitter].emission_luminance = 0.0;
+    fs::write(&scene_path, scene.to_json().unwrap()).unwrap();
+    render(&scene_path, &control, &[]);
+    let diff = compare(&control);
+    assert!(!diff.status.success());
+    let report: Value = serde_json::from_slice(&diff.stdout).unwrap();
+    assert!(report["rmse"].as_f64().unwrap() > 0.0);
+    assert!(report["mae"].as_f64().unwrap() > 0.0);
+
+    scene.materials[emitter].emission_luminance = luminance;
+    fs::write(&scene_path, scene.to_json().unwrap()).unwrap();
+    let furnace = |file, extra: &[&str]| {
+        let mut args = vec![
+            "furnace",
+            "--material",
+            file,
+            "--spp",
+            "128",
+            "--seed",
+            "19",
+            "--json",
+        ];
+        args.extend(extra);
+        let json: Value = serde_json::from_slice(&success(&args)).unwrap();
+        json
+    };
+    assert_eq!(
+        furnace(&scene_path, &["--material-index", &slot]),
+        furnace(&mtlx, &[]),
+    );
+}

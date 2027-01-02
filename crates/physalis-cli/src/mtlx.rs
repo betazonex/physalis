@@ -69,7 +69,7 @@ enum MtlxCommand {
         /// Physical length of one scene unit in meters when converting distance units.
         #[arg(long, default_value_t = 1.0, value_parser = positive_finite)]
         meters_per_scene_unit: f64,
-        /// Override exported <surfacematerial> name when writing .mtlx.
+        /// Override the exported `<surfacematerial>` name when writing .mtlx.
         #[arg(long)]
         material_name: Option<String>,
         /// Override exported <open_pbr_surface> name when writing .mtlx.

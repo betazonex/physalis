@@ -2,10 +2,9 @@
 
 use std::{hint::black_box, mem::size_of, time::Instant};
 
-use physalis_bsdf::OpenPbrParams;
-use physalis_math::{Rgb, Vec3};
+use physalis_math::Rgb;
 use physalis_render::{CompiledScene, NoOpRecorder, PathTracer, RenderConfig};
-use physalis_scene::{EnvironmentMap, Light, Scene, TriangleAreaLight, TriangleMesh};
+use physalis_scene::presets::{self, Preset};
 
 const PAIRS: usize = 32;
 
@@ -18,48 +17,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(size_of::<PathTracer<NoOpRecorder>>(), 0);
 
     let config = RenderConfig {
-        width: 24,
+        width: 36,
         height: 24,
         spp: 64,
         enable_sss_guiding: true,
         ..RenderConfig::default()
     };
-    let params = OpenPbrParams {
-        base_color: [0.25, 0.5, 0.75],
-        specular_weight: 0.0,
-        ..OpenPbrParams::default()
-    };
-    let subsurface = OpenPbrParams {
-        subsurface_weight: 1.0,
-        subsurface_color: [0.25, 0.5, 0.75],
-        subsurface_radius: 0.25,
-        specular_roughness: 0.0,
-        ..OpenPbrParams::default()
-    };
-    let scene = Scene {
-        materials: vec![subsurface, params],
-        meshes: vec![
-            TriangleMesh::uv_sphere(Vec3::ZERO, 0.8, 32, 16, 0)?,
-            TriangleMesh::quad(
-                Vec3::new(-3.0, -0.8, 3.0),
-                Vec3::X * 6.0,
-                Vec3::NEG_Z * 6.0,
-                1,
-            ),
-        ],
-        environment: EnvironmentMap::Uniform(Rgb::ONE),
-        lights: vec![Light::TriangleArea(TriangleAreaLight {
-            vertices: [
-                Vec3::new(-2.0, 2.0, 0.0),
-                Vec3::new(-0.5, 2.0, 1.0),
-                Vec3::new(-0.5, 2.0, -1.0),
-            ],
-            radiance: Rgb::new(5.0, 4.0, 3.0),
-            two_sided: true,
-        })],
-        ..Scene::default()
-    };
-    let compiled = CompiledScene::new(scene)?;
+    let aspect = config.width as f32 / config.height as f32;
+    let compiled = CompiledScene::new(presets::scene(Preset::M3Verification, aspect)?)?;
     let mut tracer = PathTracer::default();
     let mut baseline = PathTracer::default();
     let mut recorded = vec![Rgb::ZERO; (config.width * config.height) as usize];

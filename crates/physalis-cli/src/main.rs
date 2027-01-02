@@ -110,12 +110,14 @@ fn preset_parser() -> impl TypedValueParser<Value = Preset> {
         PossibleValue::new("furnace-conductor").alias("conductor"),
         PossibleValue::new("furnace-glass").alias("glass"),
         PossibleValue::new("material-ball"),
+        PossibleValue::new("m3-verification"),
     ];
     PossibleValuesParser::new(names).map(|name| match name.as_str() {
         "furnace-diffuse" | "diffuse" => Preset::FurnaceDiffuse,
         "furnace-conductor" | "conductor" => Preset::FurnaceConductor,
         "furnace-glass" | "glass" => Preset::FurnaceGlass,
         "material-ball" => Preset::MaterialBall,
+        "m3-verification" => Preset::M3Verification,
         _ => unreachable!("the value parser accepts only known preset names"),
     })
 }

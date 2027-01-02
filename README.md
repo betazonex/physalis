@@ -20,9 +20,16 @@ follow the decisions that turn a camera ray into a pixel.
   control (`-8.0` to `+8.0 EV`), `Fit` / `1:1` pixel-grid display, interactive
   pan/zoom and camera orbit/pan/dolly, and `Render`, `3D Glass-Box`, `Overlay`,
   and `Split` viewport layouts.
-- **OpenPBR Material Lab:** Live editing for 11 core OpenPBR Surface parameters,
-  6 quick material presets, multiscatter energy-compensation toggle, and
-  background BSDF compilation.
+- **OpenPBR Surface 1.1.1:** Uniform base, anisotropic GGX specular, dielectric
+  transmission, coat, fuzz, Airy thin-film iridescence, thin-walled glass and
+  subsurface scattering, and solid random-walk subsurface scattering with
+  optional Dwivedi guiding. Mesh emission converts nit to radiometric units at
+  683 lm/W and accounts for one-way coat and fuzz attenuation. Geometry opacity
+  applies to camera paths and shadow transmittance. Meshes support vertex
+  normals and tangents.
+- **MaterialX 1.39:** Import and export uniform OpenPBR materials in the CLI
+  and desktop Material Lab. The pure-Rust `roxmltree` reader handles units and
+  converts `lin_rec709`, `acescg`, and `srgb_texture` values.
 - **Live diagnostics:** Polar BRDF lobe cross-sections (total and per-lobe
   luminance, cosine-weighted and log-radius toggles, ideal delta event
   indicators) paired with a White Furnace directional albedo sweep and
@@ -37,9 +44,9 @@ follow the decisions that turn a camera ray into a pixel.
   `Snapshot (A)`, `Split Wipe (A | B)` with an interactive draggable divider,
   or `Abs Difference` (`|A - B|` with `1–16x` gain).
 - **Scene and image I/O:** Built-in preview scenes (`Material Ball`, `Furnace
-  Diffuse`, `Furnace Conductor`, `Furnace Glass`), native `.physalis.json` open
-  and save (including sample scenes in `scenes/`), and linear `.exr` or
-  tonemapped `.png` export.
+  Diffuse`, `Furnace Conductor`, `Furnace Glass`, `M3 Verification`), native
+  `.physalis.json` open and save (including sample scenes in `scenes/`), and
+  linear `.exr` or tonemapped `.png` export.
 
 ## Quick start
 
@@ -125,10 +132,10 @@ to run the binary, or build directly from source with Cargo.
 | --- | --- |
 | `physalis-math` | Shared vectors, transforms, samplers, and rays |
 | `physalis-bsdf` | OpenPBR parameters, scattering, and diagnostic evaluation |
-| `physalis-mtlx` | MaterialX interchange for an OpenPBR subset |
+| `physalis-mtlx` | MaterialX interchange for uniform OpenPBR Surface 1.1.1 |
 | `physalis-scene` | Native `.physalis.json` scene documents, BVH, and built-in presets |
 | `physalis-render` | CPU path tracer, recording hooks, EXR/PNG I/O, and denoiser boundary |
-| `physalis-cli` | Command-line entry point (`render`, `furnace`, `inspect-pixel`, `diff`) |
+| `physalis-cli` | Command-line entry point (`render`, `furnace`, `inspect-pixel`, `diff`, `mtlx`) |
 | `physalis-gui` | Desktop Material Lab entry point |
 
 See [the architecture](docs/architecture.md) for the crate dependency graph,
@@ -141,8 +148,11 @@ desktop module layout, shader pipeline, and CI/release workflows.
 | M0 - Bootstrap | Completed | Workspace, API skeletons, native scene stub, and CI |
 | M1 - Rendering core | Completed | CPU path tracing, OpenPBR scattering, path recording, and BSDF diagnostics |
 | M2 - Desktop Material Lab (`v0.1`) | Completed | Iced/wgpu HDR viewport, Material Lab, live diagnostic plots, Pixel Ray Inspector, 3D Glass-Box, A/B comparison, and release packaging |
-| M3 - Scene and material interchange | Planned | Expand the native scene format and implement the OpenPBR MaterialX subset |
-| M4 - Render refinement | Planned | Improve performance and convergence, and evaluate optional denoising |
+| M3 - Scene and material interchange | Completed | Uniform OpenPBR Surface 1.1.1, MaterialX 1.39, and verification presets |
+| M4 - Render refinement | Planned | Improve performance and convergence, and evaluate optional OIDN through the `Denoiser` trait |
+
+2D image textures, image-based normal maps, and MaterialX
+`<nodegraph>`, `<image>`, and `<normalmap>` are deferred.
 
 ## Build, test, and verify
 
@@ -153,19 +163,22 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Run the M1 zero-overhead and energy-conservation verification commands from the
-workspace root:
+Run the M3 verification commands from the workspace root.
 
 ```sh
 cargo run --release -p physalis-render --example noop_overhead
-cargo run --release -p physalis-cli -- furnace --sweep --samples 262144 --seed 29 --tolerance 0.01
+cargo run --release -p physalis-cli -- furnace --sweep --spp 262144 --seed 0 --tolerance 0.01
+cargo test --release -p physalis-render --test volume white_subsurface_sphere_high_spp -- --ignored --nocapture
+cargo run --release -p physalis-cli -- render --builtin m3-verification --width 480 --height 320 --spp 64 --sss-guiding --output m3.exr
 ```
 
 The benchmark checks for bit-identical RGB pixels and reports paired timings
 against the same path loop compiled without recording hooks. The furnace sweep
 reports directional albedo and standard error for each material, angle, and
-roughness. Add `--json` for machine-readable output. The tolerance limits the
-measured energy excess above unit albedo across the entire sweep.
+roughness, with three azimuths for anisotropic materials. Add `--json` for
+machine-readable output. The tolerance limits the measured energy excess
+above unit albedo across the entire sweep. Run the gallery render with and
+without `--sss-guiding` to compare the two solid subsurface estimators.
 
 ## License
 
