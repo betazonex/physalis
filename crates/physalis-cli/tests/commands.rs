@@ -363,20 +363,34 @@ fn furnace_sweep_reports_the_canonical_matrix() {
         ("film_coat_fuzz", &[0.0, 0.25, 0.5, 0.8], 4),
         ("film_glass", &[0.0, 0.25, 0.5, 0.8], 8),
         ("thin_sheet", &[0.0, 0.005, 0.25, 0.5, 0.8], 8),
+        ("anisotropic_conductor", &[0.01, 0.25, 0.5, 0.8], 4),
+        ("anisotropic_dielectric_glass", &[0.01, 0.25, 0.5, 0.8], 8),
+        ("thin_subsurface_only", &[0.0, 0.005, 0.25, 0.5, 0.8], 8),
         ("thin_subsurface", &[0.0, 0.005, 0.25, 0.5, 0.8], 8),
     ];
     let mut cases = cases.iter();
     for &(name, roughnesses, angles) in matrix {
+        let azimuths: &[f64] = match name {
+            "anisotropic_colored_coat"
+            | "coat_fuzz_mixed"
+            | "film_coat_fuzz"
+            | "anisotropic_conductor"
+            | "anisotropic_dielectric_glass" => &[0.0, 45.0, 90.0],
+            _ => &[0.0],
+        };
         for &roughness in roughnesses {
-            let case = cases.next().unwrap();
-            assert_eq!(case["material"], name);
-            assert!((case["roughness"].as_f64().unwrap() - roughness).abs() < 1e-7);
-            let samples = case["report"]["samples"].as_array().unwrap();
-            assert_eq!(samples.len(), angles);
-            assert_eq!(samples[0]["sample_count"], 16);
-            if name == "dielectric_glass" {
-                assert_eq!(samples[4]["angle_degrees"], 100.0);
-                assert!(samples[4]["outgoing"][2].as_f64().unwrap() < 0.0);
+            for &azimuth in azimuths {
+                let case = cases.next().unwrap();
+                assert_eq!(case["azimuth_degrees"], azimuth);
+                assert_eq!(case["material"], name);
+                assert!((case["roughness"].as_f64().unwrap() - roughness).abs() < 1e-7);
+                let samples = case["report"]["samples"].as_array().unwrap();
+                assert_eq!(samples.len(), angles);
+                assert_eq!(samples[0]["sample_count"], 16);
+                if name == "dielectric_glass" {
+                    assert_eq!(samples[4]["angle_degrees"], 100.0);
+                    assert!(samples[4]["outgoing"][2].as_f64().unwrap() < 0.0);
+                }
             }
         }
     }

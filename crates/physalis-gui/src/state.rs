@@ -75,11 +75,12 @@ impl InspectorTab {
 pub(crate) struct ScenePreset(pub(crate) presets::Preset);
 
 impl ScenePreset {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self(presets::Preset::MaterialBall),
         Self(presets::Preset::FurnaceDiffuse),
         Self(presets::Preset::FurnaceConductor),
         Self(presets::Preset::FurnaceGlass),
+        Self(presets::Preset::M3Verification),
     ];
 }
 
@@ -90,6 +91,7 @@ impl fmt::Display for ScenePreset {
             presets::Preset::FurnaceDiffuse => "Furnace Diffuse",
             presets::Preset::FurnaceConductor => "Furnace Conductor",
             presets::Preset::FurnaceGlass => "Furnace Glass",
+            presets::Preset::M3Verification => "M3 Verification",
         })
     }
 }

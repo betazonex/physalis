@@ -5,7 +5,7 @@ use physalis_bsdf::{
     OpenPbrBsdf, OpenPbrParams,
     diagnostics::{
         FURNACE_ANGLES_DEGREES as BOTH_SIDES, FURNACE_SEED, FURNACE_SPP, FurnaceReport,
-        white_furnace,
+        white_furnace_at_azimuth,
     },
 };
 use physalis_scene::presets::Preset;
@@ -66,7 +66,7 @@ impl Furnace {
                     .ok_or("a furnace preset or material file is required")?
                     .material()
             };
-            let report = self.evaluate(&material, &BOTH_SIDES)?;
+            let report = self.evaluate(&OpenPbrBsdf::new(&material)?, &BOTH_SIDES, 0.0)?;
             if self.json {
                 write_json(None, &report_json(&BOTH_SIDES, &report))?;
             } else {
@@ -87,9 +87,14 @@ impl Furnace {
         Ok(())
     }
 
-    fn evaluate(&self, material: &OpenPbrParams, angles: &[f32]) -> CliResult<FurnaceReport> {
+    fn evaluate(
+        &self,
+        bsdf: &OpenPbrBsdf,
+        angles: &[f32],
+        azimuth: f32,
+    ) -> CliResult<FurnaceReport> {
         let radians: Vec<_> = angles.iter().map(|angle| angle.to_radians()).collect();
-        white_furnace(&OpenPbrBsdf::new(material)?, &radians, self.spp, self.seed)
+        white_furnace_at_azimuth(bsdf, &radians, azimuth.to_radians(), self.spp, self.seed)
             .ok_or_else(|| "unable to evaluate the furnace angles".into())
     }
 
@@ -98,30 +103,41 @@ impl Furnace {
         let mut max_excess = 0.0_f32;
         if !self.json {
             println!(
-                "Material                       Roughness  Angle  Side        Albedo R/G/B                     Std. error R/G/B"
+                "Material                       Roughness  Azimuth  Angle  Side        Albedo R/G/B                     Std. error R/G/B"
             );
         }
         for (name, roughnesses, angles, set, base) in sweep_cases() {
             for &roughness in roughnesses {
                 let mut material = base.clone();
                 *set(&mut material) = roughness;
-                let report = self.evaluate(&material, angles)?;
-                max_excess = max_excess.max(report.max_excess);
-                if self.json {
-                    rows.push(json!({
-                        "material": name,
-                        "roughness": roughness,
-                        "parameters": material,
-                        "report": report_json(angles, &report),
-                    }));
+                let bsdf = OpenPbrBsdf::new(&material)?;
+                let azimuths: &[f32] = if material.specular_roughness_anisotropy > 0.0
+                    || material.coat_roughness_anisotropy > 0.0
+                {
+                    &[0.0, 45.0, 90.0]
                 } else {
-                    for (&angle, sample) in angles.iter().zip(&report.samples) {
-                        let side = if angle < 90.0 { "entering" } else { "exiting" };
-                        let [r, g, b] = sample.directional_albedo.to_array();
-                        let [er, eg, eb] = sample.standard_error.to_array();
-                        println!(
-                            "{name:<30} {roughness:>9.3} {angle:>6.0}  {side:<8}  {r:>8.6} {g:>8.6} {b:>8.6}    {er:>8.6} {eg:>8.6} {eb:>8.6}"
-                        );
+                    &[0.0]
+                };
+                for &azimuth in azimuths {
+                    let report = self.evaluate(&bsdf, angles, azimuth)?;
+                    max_excess = max_excess.max(report.max_excess);
+                    if self.json {
+                        rows.push(json!({
+                            "material": name,
+                            "roughness": roughness,
+                            "azimuth_degrees": azimuth,
+                            "parameters": material,
+                            "report": report_json(angles, &report),
+                        }));
+                    } else {
+                        for (&angle, sample) in angles.iter().zip(&report.samples) {
+                            let side = if angle < 90.0 { "entering" } else { "exiting" };
+                            let [r, g, b] = sample.directional_albedo.to_array();
+                            let [er, eg, eb] = sample.standard_error.to_array();
+                            println!(
+                                "{name:<30} {roughness:>9.3} {azimuth:>8.0} {angle:>6.0}  {side:<8}  {r:>8.6} {g:>8.6} {b:>8.6}    {er:>8.6} {eg:>8.6} {eb:>8.6}"
+                            );
+                        }
                     }
                 }
             }
@@ -148,7 +164,7 @@ type SweepCase = (
     OpenPbrParams,
 );
 
-fn sweep_cases() -> [SweepCase; 18] {
+fn sweep_cases() -> [SweepCase; 21] {
     const SPECULAR: &[f32] = &[0.01, 0.25, 0.5, 0.8];
     const SHEET: &[f32] = &[0.0, 0.005, 0.25, 0.5, 0.8];
     const FILM: &[f32] = &[0.0, 0.25, 0.5, 0.8];
@@ -225,7 +241,7 @@ fn sweep_cases() -> [SweepCase; 18] {
             specular,
             OpenPbrParams {
                 base_metalness: 0.5,
-                ..white
+                ..white.clone()
             },
         ),
         ("coat_diffuse", COAT, EXTERIOR, coat_roughness, coat.clone()),
@@ -327,6 +343,40 @@ fn sweep_cases() -> [SweepCase; 18] {
             specular,
             OpenPbrParams {
                 transmission_weight: 1.0,
+                ..sheet.clone()
+            },
+        ),
+        (
+            "anisotropic_conductor",
+            SPECULAR,
+            EXTERIOR,
+            specular,
+            OpenPbrParams {
+                base_metalness: 1.0,
+                specular_roughness_anisotropy: 0.85,
+                ..white.clone()
+            },
+        ),
+        (
+            "anisotropic_dielectric_glass",
+            SPECULAR,
+            &BOTH_SIDES,
+            specular,
+            OpenPbrParams {
+                transmission_weight: 1.0,
+                specular_roughness_anisotropy: 0.85,
+                ..white
+            },
+        ),
+        (
+            "thin_subsurface_only",
+            SHEET,
+            &BOTH_SIDES,
+            specular,
+            OpenPbrParams {
+                subsurface_weight: 1.0,
+                subsurface_color: [1.0; 3],
+                subsurface_scatter_anisotropy: 0.65,
                 ..sheet.clone()
             },
         ),

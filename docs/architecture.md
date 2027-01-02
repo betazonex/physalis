@@ -39,6 +39,20 @@ hooks. Static dispatch lets the optimizer remove the hooks and any event values
 used solely by them. Tiled frame rendering uses this specialization and shares
 the pixel sampling loop with recorded re-traces.
 
+## OpenPBR scattering and volume transport
+
+`physalis-bsdf` implements uniform OpenPBR Surface 1.1.1 scattering with base
+diffuse, anisotropic GGX, dielectric transmission, coat, fuzz, and Airy
+thin-film interference. It also handles thin-walled glass and thin-walled
+diffuse subsurface transmission. `physalis-scene` carries optional vertex
+normals and tangents used to build shading frames and orient anisotropy.
+
+`physalis-render` tracks solid dielectric and subsurface media with a medium
+stack. Its homogeneous random walk uses the material radius, RGB radius
+scale, and phase anisotropy. Optional Dwivedi guiding biases flight distances
+and directions while accounting for the proposal densities in throughput.
+Lossless white media use the unguided limit of that proposal.
+
 ## Mesh emission and visibility
 
 OpenPBR emission converts luminance to radiance at 683 lumens per watt. A
@@ -86,7 +100,11 @@ BSDF and its cosine-weighted lobe contributions in the plane of incidence.
 a unit environment, including delta events, with a deterministic sampler. They
 report outgoing radiance, directional albedo and its standard error, and the
 largest measured albedo excess. Directional albedo removes the transmission IOR
-factor so the energy bound applies from either medium.
+factor so the energy bound applies from either medium. The CLI sweep covers
+base materials, anisotropy in multiple azimuths, coat, fuzz, thin film, and
+thin-walled materials and their combinations. The solid white-volume sphere
+test checks transport through the interior under uniform unit radiance.
+The M3 Verification gallery also drives the paired no-op recorder benchmark.
 
 ## Desktop application (`physalis-gui`)
 
@@ -187,8 +205,8 @@ The renderer's EXR and PNG writers export linear HDR pixels and
 exposure-adjusted Reinhard sRGB pixels, respectively.
 
 `.mtlx` is the interchange format for the MaterialX 1.39 uniform OpenPBR Surface
-1.1.1 subset. `physalis-mtlx` provides a pure-Rust `roxmltree`-backed reader and
-canonical deterministic XML writer that translate between `<surfacematerial>` /
+1.1.1 parameter set. `physalis-mtlx` provides a pure-Rust `roxmltree`-backed reader
+and a deterministic XML writer that translate between `<surfacematerial>` /
 `<open_pbr_surface>` documents and `OpenPbrParams`, handling distance/luminance
 unit conversions, color space conversions (`lin_rec709`, `acescg` / `lin_ap1`,
 `srgb_texture`, and `none` for data inputs), structured line/column diagnostics,
@@ -196,7 +214,10 @@ and strict security limits (16 MiB size cap, DTD/XXE and XInclude rejection).
 `physalis-cli` exposes `mtlx validate`, `mtlx inspect`, and `mtlx convert`, and
 supports direct `.mtlx` material loading in `render`, `inspect-pixel`, and
 `furnace`. Native JSON remains in `physalis-scene` and the material model in
-`physalis-bsdf`.
+`physalis-bsdf`. The desktop app can open and save the selected material as
+MaterialX. The M3 interchange scope covers uniform inputs. 2D image textures,
+image-based normal maps, and MaterialX `<nodegraph>`, `<image>`, and
+`<normalmap>` are deferred.
 
 ## Denoiser boundary
 

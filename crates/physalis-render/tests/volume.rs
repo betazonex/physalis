@@ -49,21 +49,60 @@ fn sss(color: [f32; 3]) -> OpenPbrParams {
 
 #[test]
 fn white_subsurface_sphere_conserves_energy() {
+    verify_white_subsurface_sphere(2, 2048);
+}
+
+#[test]
+#[ignore = "high-sample release verification"]
+fn white_subsurface_sphere_high_spp() {
+    verify_white_subsurface_sphere(32, 8192);
+}
+
+fn verify_white_subsurface_sphere(batches: u64, spp: u32) {
     let params = sss([1.0; 3]);
-    assert_eq!(
-        OpticalCoefficients::subsurface(&params).absorption,
-        Rgb::ZERO
-    );
+    let medium = OpticalCoefficients::subsurface(&params);
+    assert_eq!(medium.absorption, Rgb::ZERO);
     let scene = CompiledScene::new(sphere(params)).unwrap();
-    let trace = render_pixel_trace(&scene, 0, 0, &config(8192)).unwrap();
-    let (mean, variance) = statistics(&trace);
-    let se = (variance / trace.samples.len() as f64).sqrt();
-    println!("White SSS furnace: mean {mean:.9}, variance {variance:.9}, SE {se:.9}");
-    assert!((mean - 1.0).abs() < 5.0 * se + 0.002);
-    assert!(trace.samples.iter().any(|path| {
-        path.volume.iter().any(|vertex| vertex.scatter.subsurface)
-            && !path.subsurface_exits.is_empty()
-    }));
+    let n = batches as f64 * f64::from(spp);
+    for guiding in [false, true] {
+        let mut sum = [0.0; 3];
+        let mut squares = [0.0; 3];
+        let mut scattered_and_exited = false;
+        for seed in 0..batches {
+            let settings = RenderConfig {
+                seed,
+                enable_sss_guiding: guiding,
+                // Use only continuation paths to isolate volume transport.
+                enable_nee: false,
+                ..config(spp)
+            };
+            let trace = render_pixel_trace(&scene, 0, 0, &settings).unwrap();
+            for path in trace.samples {
+                for (i, value) in path
+                    .radiance
+                    .to_array()
+                    .map(f64::from)
+                    .into_iter()
+                    .enumerate()
+                {
+                    sum[i] += value;
+                    squares[i] += value * value;
+                }
+                scattered_and_exited |= path.volume.iter().any(|vertex| vertex.scatter.subsurface)
+                    && !path.subsurface_exits.is_empty();
+            }
+        }
+        assert!(scattered_and_exited);
+        for i in 0..3 {
+            let mean = sum[i] / n;
+            let se = ((squares[i] - sum[i] * mean).max(0.0) / (n * (n - 1.0))).sqrt();
+            println!(
+                "White SSS furnace, guiding {guiding}, channel {i}: n {n}, mean {mean:.9}, SE {se:.9}"
+            );
+            assert!((mean - 1.0).abs() < 5.0 * se + 0.002);
+            assert!((mean - 1.0).abs() < 0.01);
+        }
+    }
 }
 
 fn statistics(trace: &physalis_render::PixelTrace) -> (f64, f64) {
