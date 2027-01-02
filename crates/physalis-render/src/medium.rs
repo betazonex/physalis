@@ -129,111 +129,6 @@ impl MediumStack {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct FlightDraw(std::array::IntoIter<u32, 2>);
-
-    impl Sampler for FlightDraw {
-        fn next_1d(&mut self) -> f32 {
-            (self.next_u32() >> 8) as f32 / 16_777_216.0
-        }
-
-        fn next_u32(&mut self) -> u32 {
-            self.0.next().unwrap()
-        }
-    }
-
-    #[test]
-    fn rare_transparent_channel_uses_actual_stratum_mass() {
-        const STRATA: f64 = 4_294_967_296.0;
-        const RED_COUNT: u32 = 2147;
-        const GREEN_END: u32 = 2_147_484_722;
-        const GREEN_GUIDED: u32 = 644_244_773;
-        let coefficients = OpticalCoefficients {
-            absorption: Rgb::ZERO,
-            scattering: Rgb::new(0.0, 100.0, 100.0),
-            anisotropy: 0.0,
-        };
-        let proposal = FlightProposal {
-            guided_probability: 0.3,
-            scale: 0.5,
-        };
-        let flight = |draw| {
-            sample_flight(
-                coefficients,
-                1.0,
-                Rgb::new(1e-6, 1.0, 1.0),
-                proposal,
-                &mut FlightDraw([draw, 1 << 31].into_iter()),
-            )
-        };
-
-        let red = flight(RED_COUNT - 1);
-        assert!(!red.scattered);
-        let survival = f64::from(red.weight.to_array()[0]) * f64::from(RED_COUNT) / STRATA;
-        assert!((survival - 1.0).abs() < 1e-7);
-
-        let stretched = flight(RED_COUNT);
-        let ordinary = flight(RED_COUNT + GREEN_GUIDED);
-        assert!(stretched.scattered && ordinary.scattered);
-        assert!((stretched.distance - 2.0 * ordinary.distance).abs() < 1e-15);
-
-        let blue_guided = (f64::from(u32::MAX - GREEN_END + 1) * 0.3).round();
-        let stretched_mass = (f64::from(GREEN_GUIDED) + blue_guided) / STRATA;
-        let ordinary_mass = 1.0 - f64::from(RED_COUNT) / STRATA - stretched_mass;
-        let recovered_collision_density = |flight: &Flight| {
-            let target = 100.0 * (-100.0 * flight.distance).exp();
-            let mixture =
-                ordinary_mass * target + stretched_mass * 50.0 * (-50.0 * flight.distance).exp();
-            assert_eq!(flight.weight.to_array()[0], 0.0);
-            f64::from(flight.weight.to_array()[1]) * mixture / target
-        };
-        let stretched_collision = recovered_collision_density(&stretched);
-        let ordinary_collision = recovered_collision_density(&ordinary);
-        assert!((stretched_collision - 1.0).abs() < 1e-7);
-        assert!((ordinary_collision - 1.0).abs() < 1e-7);
-        println!(
-            "Rare red channel: {RED_COUNT}/2^32 strata, survival {survival:.9}; collision density ratios {stretched_collision:.9} stretched and {ordinary_collision:.9} ordinary"
-        );
-    }
-
-    #[test]
-    fn overlapping_boundaries_preserve_stack_order_through_overflow() {
-        let id = |mesh| BoundaryId {
-            mesh,
-            instance: Some(0),
-        };
-        let mut stack = MediumStack::default();
-        for mesh in 0..10 {
-            stack.push(Medium {
-                boundary: id(mesh),
-                material: mesh,
-                ior: 1.5,
-                exterior_ior: 1.0,
-                coefficients: OpticalCoefficients::default(),
-                subsurface: false,
-                entry_normal: Vec3::Y,
-                strength: 0.0,
-            });
-            if mesh < 8 {
-                assert_eq!(stack.overflow.capacity(), 0);
-            }
-        }
-        stack.remove(id(2));
-        assert!(stack.find(id(2)).is_none());
-        assert_eq!(stack.after_exit(id(9)).unwrap().material, 8);
-        stack.remove(id(9));
-        assert_eq!(stack.current().unwrap().material, 8);
-        for mesh in [8, 7, 6, 5, 4, 3, 1, 0] {
-            assert_eq!(stack.current().unwrap().material, mesh);
-            stack.remove(id(mesh));
-        }
-        assert!(stack.current().is_none());
-    }
-}
-
 pub(crate) fn extinction(coefficients: OpticalCoefficients) -> [f64; 3] {
     let absorption = coefficients.absorption.to_array();
     let scattering = coefficients.scattering.to_array();
@@ -466,4 +361,109 @@ impl PhaseProposal {
 
 pub(crate) fn spawn_volume_ray(position: Vec3, direction: Vec3) -> Ray {
     Ray::new(position, direction)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FlightDraw(std::array::IntoIter<u32, 2>);
+
+    impl Sampler for FlightDraw {
+        fn next_1d(&mut self) -> f32 {
+            (self.next_u32() >> 8) as f32 / 16_777_216.0
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            self.0.next().unwrap()
+        }
+    }
+
+    #[test]
+    fn rare_transparent_channel_uses_actual_stratum_mass() {
+        const STRATA: f64 = 4_294_967_296.0;
+        const RED_COUNT: u32 = 2147;
+        const GREEN_END: u32 = 2_147_484_722;
+        const GREEN_GUIDED: u32 = 644_244_773;
+        let coefficients = OpticalCoefficients {
+            absorption: Rgb::ZERO,
+            scattering: Rgb::new(0.0, 100.0, 100.0),
+            anisotropy: 0.0,
+        };
+        let proposal = FlightProposal {
+            guided_probability: 0.3,
+            scale: 0.5,
+        };
+        let flight = |draw| {
+            sample_flight(
+                coefficients,
+                1.0,
+                Rgb::new(1e-6, 1.0, 1.0),
+                proposal,
+                &mut FlightDraw([draw, 1 << 31].into_iter()),
+            )
+        };
+
+        let red = flight(RED_COUNT - 1);
+        assert!(!red.scattered);
+        let survival = f64::from(red.weight.to_array()[0]) * f64::from(RED_COUNT) / STRATA;
+        assert!((survival - 1.0).abs() < 1e-7);
+
+        let stretched = flight(RED_COUNT);
+        let ordinary = flight(RED_COUNT + GREEN_GUIDED);
+        assert!(stretched.scattered && ordinary.scattered);
+        assert!((stretched.distance - 2.0 * ordinary.distance).abs() < 1e-15);
+
+        let blue_guided = (f64::from(u32::MAX - GREEN_END + 1) * 0.3).round();
+        let stretched_mass = (f64::from(GREEN_GUIDED) + blue_guided) / STRATA;
+        let ordinary_mass = 1.0 - f64::from(RED_COUNT) / STRATA - stretched_mass;
+        let recovered_collision_density = |flight: &Flight| {
+            let target = 100.0 * (-100.0 * flight.distance).exp();
+            let mixture =
+                ordinary_mass * target + stretched_mass * 50.0 * (-50.0 * flight.distance).exp();
+            assert_eq!(flight.weight.to_array()[0], 0.0);
+            f64::from(flight.weight.to_array()[1]) * mixture / target
+        };
+        let stretched_collision = recovered_collision_density(&stretched);
+        let ordinary_collision = recovered_collision_density(&ordinary);
+        assert!((stretched_collision - 1.0).abs() < 1e-7);
+        assert!((ordinary_collision - 1.0).abs() < 1e-7);
+        println!(
+            "Rare red channel: {RED_COUNT}/2^32 strata, survival {survival:.9}; collision density ratios {stretched_collision:.9} stretched and {ordinary_collision:.9} ordinary"
+        );
+    }
+
+    #[test]
+    fn overlapping_boundaries_preserve_stack_order_through_overflow() {
+        let id = |mesh| BoundaryId {
+            mesh,
+            instance: Some(0),
+        };
+        let mut stack = MediumStack::default();
+        for mesh in 0..10 {
+            stack.push(Medium {
+                boundary: id(mesh),
+                material: mesh,
+                ior: 1.5,
+                exterior_ior: 1.0,
+                coefficients: OpticalCoefficients::default(),
+                subsurface: false,
+                entry_normal: Vec3::Y,
+                strength: 0.0,
+            });
+            if mesh < 8 {
+                assert_eq!(stack.overflow.capacity(), 0);
+            }
+        }
+        stack.remove(id(2));
+        assert!(stack.find(id(2)).is_none());
+        assert_eq!(stack.after_exit(id(9)).unwrap().material, 8);
+        stack.remove(id(9));
+        assert_eq!(stack.current().unwrap().material, 8);
+        for mesh in [8, 7, 6, 5, 4, 3, 1, 0] {
+            assert_eq!(stack.current().unwrap().material, mesh);
+            stack.remove(id(mesh));
+        }
+        assert!(stack.current().is_none());
+    }
 }
