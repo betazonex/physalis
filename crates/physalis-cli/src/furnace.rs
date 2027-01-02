@@ -106,7 +106,7 @@ impl Furnace {
                         let [r, g, b] = sample.directional_albedo.to_array();
                         let [er, eg, eb] = sample.standard_error.to_array();
                         println!(
-                            "{name:<30} {roughness:>9.2} {angle:>6.0}  {side:<8}  {r:>8.6} {g:>8.6} {b:>8.6}    {er:>8.6} {eg:>8.6} {eb:>8.6}"
+                            "{name:<30} {roughness:>9.3} {angle:>6.0}  {side:<8}  {r:>8.6} {g:>8.6} {b:>8.6}    {er:>8.6} {eg:>8.6} {eb:>8.6}"
                         );
                     }
                 }

@@ -944,8 +944,8 @@ impl OpenPbrBsdf {
                     optics.transmission_ggx,
                     |cos| optics.sheet_coefficients(cos, eta).1,
                     continuous,
-                    |w| unit(Rgb::ONE - bsdf.thin_sheet_albedo(optics, w)),
-                    |w| optics.sheet_survival(precise_abs_z(w), eta),
+                    |mu, phi| unit(Rgb::ONE - bsdf.thin_sheet_albedo_at(optics, mu, phi)),
+                    |mu| optics.sheet_survival(mu, eta),
                     optics.critical_cosines(eta, false),
                     lanes,
                 );
@@ -1200,6 +1200,7 @@ impl OpenPbrBsdf {
             return false;
         };
         let side = Side::new(wo);
+        let wo = side.orient(wo);
         let [diffuse, metal, dielectric] = self.mixture[side.index()];
         let exterior = self.has_exterior_layers(side)
             && (self
@@ -1221,6 +1222,7 @@ impl OpenPbrBsdf {
                     .zip(self.fuzz.as_deref())
                     .is_some_and(|(layer, fuzz)| layer.probability(self, fuzz, wo) > 0.0));
         let interior_fuzz = side.0
+            && !self.is_thin_walled()
             && self
                 .interior_fuzz
                 .as_ref()
@@ -1679,23 +1681,34 @@ impl OpenPbrBsdf {
         unit(result)
     }
 
-    fn thin_sheet_albedo(&self, optics: &ThinOptics, w: Vec3) -> Rgb {
+    fn thin_sheet_albedo_at(&self, optics: &ThinOptics, mu: f64, phi: f32) -> Rgb {
         if self.reflection_weight[0] == 0.0 || (self.ior[0] == 1.0 && optics.film.is_none()) {
             return Rgb::ZERO;
         }
         let continuous = optics.reflection_continuous;
         let mut result = Rgb::ZERO;
         if continuous < 1.0 {
-            result =
-                optics.sheet_coefficients(precise_abs_z(w), self.ior[0]).0 * (1.0 - continuous);
+            result = optics.sheet_coefficients(mu, self.ior[0]).0 * (1.0 - continuous);
         }
         if optics.transmission_weight > 0.0
             && let Some(table) = optics.dielectric[0].as_ref()
         {
-            let a = table.at(w);
+            let a = table.at_polar(mu, phi);
             result += (a.single + if self.multiscatter { a.loss } else { Rgb::ZERO }) * continuous;
         }
         unit(result)
+    }
+
+    fn thin_sheet_albedo(&self, optics: &ThinOptics, w: Vec3) -> Rgb {
+        let phi = if optics.dielectric[0]
+            .as_ref()
+            .is_some_and(DirectionalTable::is_anisotropic)
+        {
+            w.y.abs().atan2(w.x.abs())
+        } else {
+            0.0
+        };
+        self.thin_sheet_albedo_at(optics, precise_abs_z(w), phi)
     }
 
     fn thin_albedo(&self, optics: &ThinOptics, side: Side, w: Vec3) -> Rgb {
@@ -3983,6 +3996,14 @@ impl Side {
 }
 
 fn modulated_ior(nominal: f64, specular_weight: f32) -> f64 {
+    if specular_weight == 1.0 {
+        let clamped = nominal.clamp(5e-9, 2e8);
+        return if (clamped - 1.0).abs() <= 1e-7 {
+            1.0
+        } else {
+            clamped
+        };
+    }
     // The signed square root of F0 preserves the order of the indices.
     let root = ((nominal - 1.0) / (nominal + 1.0) * f64::from(specular_weight).sqrt())
         .clamp(-1.0 + 1e-8, 1.0 - 1e-8);

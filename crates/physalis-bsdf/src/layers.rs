@@ -241,6 +241,12 @@ impl Fuzz {
         let roughness = f64::from(params.fuzz_roughness).clamp(0.01, 1.0);
         let s = roughness * (0.0206607 + 1.58491 * roughness)
             / (0.0379424 + roughness * (1.32227 + roughness));
+        let m = roughness
+            * (-0.193854
+                + roughness * (-1.14885 + roughness * (1.7932 - 0.95943 * roughness * roughness)))
+            / (0.046391 + roughness);
+        let o = roughness * (0.000654023 + (-0.0207818 + 0.119681 * roughness) * roughness)
+            / (1.26264 + roughness * (-1.92021 + roughness));
         const NODES: usize = 32;
         let mut cosines: Vec<f32> = (0..=NODES)
             .map(|i| (i as f32 / NODES as f32).powi(2).max(1e-7))
@@ -252,6 +258,16 @@ impl Fuzz {
                 cosines.push(knot);
             }
             knot *= 1.8;
+        }
+        // Resolve the exact support boundary where the analytic sheen fit hits zero.
+        if o < 0.0 {
+            let arg = -o * s * (2.0 * PI64).sqrt();
+            if arg > 0.0 && arg < 1.0 {
+                let cutoff = m + s * (-2.0 * arg.ln()).sqrt();
+                if cutoff > 1e-7 && cutoff < 1.0 {
+                    cosines.push(cutoff as f32);
+                }
+            }
         }
         cosines.sort_unstable_by(f32::total_cmp);
         cosines.dedup();
@@ -299,17 +315,39 @@ impl Fuzz {
                 (e_o * sum * inv_n).clamp(0.0, e_o) as f32
             })
             .collect();
+        fuzz.deficit = deficit;
+        // Normalize the exact bounded `deficit_at` function evaluated by
+        // `eval_white` using 4-point Gauss-Legendre quadrature per interval.
+        const GL_NODES: [f64; 4] = [
+            -0.861_136_311_594_052_6,
+            -0.339_981_043_584_856_26,
+            0.339_981_043_584_856_26,
+            0.861_136_311_594_052_6,
+        ];
+        const GL_WEIGHTS: [f64; 4] = [
+            0.347_854_845_137_453_85,
+            0.652_145_154_862_546_1,
+            0.652_145_154_862_546_1,
+            0.347_854_845_137_453_85,
+        ];
         let mean_deficit = fuzz
             .cosines
             .windows(2)
-            .enumerate()
-            .map(|(i, pair)| {
+            .map(|pair| {
                 let [a, b] = [f64::from(pair[0]), f64::from(pair[1])];
-                let [left, right] = [f64::from(deficit[i]), f64::from(deficit[i + 1])];
-                (b - a) * ((2.0 * a + b) * left + (a + 2.0 * b) * right) / 3.0
+                let mid = 0.5 * (a + b);
+                let half = 0.5 * (b - a);
+                let integral: f64 = GL_NODES
+                    .iter()
+                    .zip(GL_WEIGHTS)
+                    .map(|(&x, w)| {
+                        let mu = mid + half * x;
+                        w * mu * fuzz.deficit_at(mu as f32)
+                    })
+                    .sum();
+                (b - a) * integral
             })
             .sum::<f64>();
-        fuzz.deficit = deficit;
         fuzz.mean_deficit = mean_deficit;
         fuzz
     }
@@ -332,6 +370,10 @@ impl Fuzz {
     }
 
     fn deficit_at(&self, cosine: f32) -> f64 {
+        let energy = self.unit_energy(cosine);
+        if energy <= 0.0 {
+            return 0.0;
+        }
         let mu = cosine.clamp(0.0, 1.0);
         let upper = self
             .cosines
@@ -341,6 +383,7 @@ impl Fuzz {
         let t = ((mu - self.cosines[lower]) / (self.cosines[upper] - self.cosines[lower]))
             .clamp(0.0, 1.0);
         f64::from(self.deficit[lower] + (self.deficit[upper] - self.deficit[lower]) * t)
+            .clamp(0.0, energy)
     }
 
     fn return_probability(&self, cosine: f32) -> f32 {

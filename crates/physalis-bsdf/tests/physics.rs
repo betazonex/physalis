@@ -7469,3 +7469,228 @@ fn thin_film_bare_glass_flat_events_and_cone_edge_reachability() {
         assert!(max_pdf_err < 1e-6);
     }
 }
+
+#[test]
+fn thin_walled_near_critical_low_roughness_film_conserves_energy() {
+    let bsdf = material(OpenPbrParams {
+        geometry_thin_walled: true,
+        transmission_weight: 1.0,
+        thin_film_weight: 1.0,
+        specular_roughness: 0.001,
+        thin_film_ior: 0.99,
+        thin_film_thickness: 0.01,
+        ..OpenPbrParams::default()
+    });
+    let angle = 0.99_f32.asin();
+    let report = white_furnace(&bsdf, &[angle], 131_072, 1451).unwrap();
+    let albedo = report.samples[0].directional_albedo.to_array();
+    let se = report.samples[0].standard_error.to_array();
+    let bracket_angles = [0.99_f32.next_down().asin(), 0.99_f32.next_up().asin()];
+    let bracket_report = white_furnace(&bsdf, &bracket_angles, 65_536, 1451).unwrap();
+    assert!(bracket_report.conserves_energy(0.01), "{bracket_report:?}");
+    let mut max_recip = 0.0_f32;
+    let mut max_pdf_err = 0.0_f32;
+    let wo = Vec3::new(angle.sin(), 0.0, angle.cos()).normalize();
+    for i in 0..2048_u32 {
+        let mut rng = SobolSampler::new([85, 86], i, 0);
+        let wi = sphere(rng.next_2d());
+        let fwd = bsdf.eval(wo, wi).to_array();
+        let rev = bsdf.eval(wi, wo).to_array();
+        for c in 0..3 {
+            max_recip = max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+        }
+        if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+            && !sample.is_delta
+        {
+            let pdf = bsdf.pdf(wo, sample.wi);
+            max_pdf_err = max_pdf_err.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf).max(1.0));
+        }
+    }
+    println!(
+        "Near-critical low-roughness thin-walled film (ior=0.99, r=0.001, theta=asin(0.99), spp=131072, seed=1451): albedo={albedo:?}, se={se:?}, excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+        report.max_excess
+    );
+    assert!(report.conserves_energy(0.01), "{report:?}");
+    for ch in albedo {
+        assert!((0.99..=1.01).contains(&ch), "albedo={albedo:?}");
+    }
+    assert!(max_recip < 1e-5, "recip={max_recip}");
+    assert!(max_pdf_err < 1e-5, "pdf_err={max_pdf_err}");
+}
+
+#[test]
+fn smooth_film_non_normal_critical_angle_respects_tir() {
+    let wo = Vec3::new(0.600_000_1, 0.0, 0.8);
+    for thin_walled in [false, true] {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: thin_walled,
+            transmission_weight: 1.0,
+            thin_film_weight: 1.0,
+            specular_roughness: 0.0,
+            thin_film_ior: 0.6,
+            thin_film_thickness: 0.01,
+            ..OpenPbrParams::default()
+        });
+        let sample = bsdf.sample(wo, 0.5, [0.5, 0.5]).unwrap();
+        println!(
+            "Non-normal critical angle TIR (thin_walled={thin_walled}, film_ior=0.6, wo={wo:?}): lobe={:?}, is_delta={}, pdf={:.6}, value={:?}",
+            sample.lobe,
+            sample.is_delta,
+            sample.pdf,
+            sample.value.to_array()
+        );
+        assert!(!bsdf.has_continuous_lobe(wo));
+        for u in [0.0_f32, 0.5, 1.0_f32.next_down()] {
+            let s = bsdf.sample(wo, u, [0.5, 0.5]).unwrap();
+            assert_eq!(s.lobe, LobeKind::SpecularReflection);
+            assert!(s.is_delta);
+            assert!((s.pdf - 1.0).abs() < 1e-6);
+            assert_eq!(s.value, Rgb::ONE);
+        }
+    }
+}
+
+#[test]
+fn smooth_metal_with_fuzz_has_consistent_support_and_pdf() {
+    let wo_zero = Vec3::new(0.91_f32.sqrt(), 0.0, 0.3);
+    let wi_probe = Vec3::new(0.99, 0.0, 0.1).normalize();
+    let wo_grazing = Vec3::new(0.99_f32.sqrt(), 0.0, 0.1);
+    for thin_film_weight in [0.0_f32, 1.0] {
+        let bsdf = material(OpenPbrParams {
+            base_metalness: 1.0,
+            specular_roughness: 0.0,
+            fuzz_weight: 1.0,
+            fuzz_roughness: 0.1,
+            thin_film_weight,
+            ..OpenPbrParams::default()
+        });
+        let has_zero = bsdf.has_continuous_lobe(wo_zero);
+        let eval_zero = bsdf.eval(wo_zero, wi_probe);
+        let pdf_zero = bsdf.pdf(wo_zero, wi_probe);
+        let eval_rev = bsdf.eval(wi_probe, wo_zero);
+        assert!(!has_zero, "thin_film_weight={thin_film_weight}");
+        assert_eq!(eval_zero, Rgb::ZERO, "thin_film_weight={thin_film_weight}");
+        assert_eq!(eval_rev, Rgb::ZERO, "thin_film_weight={thin_film_weight}");
+        assert_eq!(pdf_zero, 0.0, "thin_film_weight={thin_film_weight}");
+
+        let has_grazing = bsdf.has_continuous_lobe(wo_grazing);
+        let eval_grazing = bsdf.eval(wo_grazing, wi_probe);
+        let pdf_grazing = bsdf.pdf(wo_grazing, wi_probe);
+        assert!(has_grazing, "thin_film_weight={thin_film_weight}");
+        assert!(
+            eval_grazing.to_array().into_iter().all(|c| c > 0.0),
+            "thin_film_weight={thin_film_weight}: eval={eval_grazing:?}"
+        );
+        assert!(pdf_grazing > 0.0, "thin_film_weight={thin_film_weight}");
+
+        let mut max_pdf_err = 0.0_f32;
+        let mut max_recip = 0.0_f32;
+        for i in 0..1024_u32 {
+            let mut rng = SobolSampler::new([87, 88], i, 0);
+            let wo = sphere(rng.next_2d());
+            let wo = Vec3::new(wo.x, wo.y, wo.z.abs().max(1e-4)).normalize();
+            let wi = sphere(rng.next_2d());
+            let wi = Vec3::new(wi.x, wi.y, wi.z.abs().max(1e-4)).normalize();
+            let fwd = bsdf.eval(wo, wi);
+            let rev = bsdf.eval(wi, wo);
+            for (a, b) in fwd.to_array().into_iter().zip(rev.to_array()) {
+                max_recip = max_recip.max((a - b).abs() / a.max(b).max(1.0));
+            }
+            if fwd != Rgb::ZERO {
+                assert!(
+                    bsdf.has_continuous_lobe(wo),
+                    "eval>0 with has_continuous_lobe==false at wo={wo:?}"
+                );
+                assert!(
+                    bsdf.pdf(wo, wi) > 0.0,
+                    "eval>0 with pdf==0 at wo={wo:?}, wi={wi:?}"
+                );
+            }
+            if !bsdf.has_continuous_lobe(wo) {
+                assert_eq!(fwd, Rgb::ZERO, "has_continuous_lobe==false but eval>0");
+                assert_eq!(
+                    bsdf.pdf(wo, wi),
+                    0.0,
+                    "has_continuous_lobe==false but pdf>0"
+                );
+            }
+            if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                && !sample.is_delta
+            {
+                let queried = bsdf.pdf(wo, sample.wi);
+                max_pdf_err =
+                    max_pdf_err.max((sample.pdf - queried).abs() / sample.pdf.max(queried));
+            }
+        }
+        let angles = [0.0_f32, 0.3_f32.acos(), 0.25_f32.acos(), 0.1_f32.acos()];
+        let report = white_furnace(&bsdf, &angles, 65_536, 0).unwrap();
+        println!(
+            "Smooth metal + fuzz (w_film={thin_film_weight}, r_fuzz=0.1): wo(z=0.3) has={has_zero} eval={:?} pdf={pdf_zero:.6}, wo(z=0.1) has={has_grazing} eval={:?} pdf={pdf_grazing:.6}, excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+            eval_zero.to_array(),
+            eval_grazing.to_array(),
+            report.max_excess
+        );
+        assert!(report.conserves_energy(0.01), "{report:?}");
+        assert!(max_recip < 1e-5, "recip={max_recip}");
+        assert!(max_pdf_err < 1e-5, "pdf_err={max_pdf_err}");
+    }
+
+    // Thin-walled smooth metal + fuzz also matches across front and back faces.
+    let sheet_bsdf = material(OpenPbrParams {
+        geometry_thin_walled: true,
+        base_metalness: 1.0,
+        specular_roughness: 0.0,
+        fuzz_weight: 1.0,
+        fuzz_roughness: 0.1,
+        thin_film_weight: 1.0,
+        ..OpenPbrParams::default()
+    });
+    for sign in [1.0_f32, -1.0] {
+        let wo_z = Vec3::new(wo_zero.x, 0.0, sign * wo_zero.z);
+        let wi_p = Vec3::new(wi_probe.x, 0.0, sign * wi_probe.z);
+        assert!(!sheet_bsdf.has_continuous_lobe(wo_z));
+        assert_eq!(sheet_bsdf.eval(wo_z, wi_p), Rgb::ZERO);
+        assert_eq!(sheet_bsdf.pdf(wo_z, wi_p), 0.0);
+        let wo_g = Vec3::new(wo_grazing.x, 0.0, sign * wo_grazing.z);
+        assert!(sheet_bsdf.has_continuous_lobe(wo_g));
+        assert!(sheet_bsdf.eval(wo_g, wi_p) != Rgb::ZERO);
+        assert!(sheet_bsdf.pdf(wo_g, wi_p) > 0.0);
+    }
+}
+
+#[test]
+fn smooth_matched_glass_near_unit_film_ior_agrees_between_solid_and_sheet() {
+    let wo = Vec3::new(1.0, 0.0, 0.0002).normalize();
+    let mut results = Vec::new();
+    for thin_walled in [false, true] {
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: thin_walled,
+            specular_ior: 1.0,
+            transmission_weight: 1.0,
+            specular_roughness: 0.0,
+            thin_film_weight: 1.0,
+            thin_film_ior: 1.0_f32.next_down(),
+            thin_film_thickness: 0.01,
+            ..OpenPbrParams::default()
+        });
+        let sample = bsdf.sample(wo, 0.5, [0.5, 0.5]).unwrap();
+        println!(
+            "Smooth matched glass near unit film IOR (thin_walled={thin_walled}, film_ior={:.9}): lobe={:?}, is_delta={}, pdf={:.6}, value={:?}",
+            1.0_f32.next_down(),
+            sample.lobe,
+            sample.is_delta,
+            sample.pdf,
+            sample.value.to_array()
+        );
+        assert!(!bsdf.has_continuous_lobe(wo));
+        for u in [0.0_f32, 0.5, 1.0_f32.next_down()] {
+            let s = bsdf.sample(wo, u, [0.5, 0.5]).unwrap();
+            assert_eq!(s.lobe, LobeKind::SpecularReflection);
+            assert!(s.is_delta);
+            assert!((s.pdf - 1.0).abs() < 1e-6);
+            assert_eq!(s.value, Rgb::ONE);
+        }
+        results.push((sample.lobe, sample.value, sample.pdf));
+    }
+    assert_eq!(results[0], results[1]);
+}

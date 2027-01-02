@@ -295,14 +295,14 @@ fn scalar_loss(loss: Rgb) -> f32 {
 
 #[inline]
 pub(crate) fn precise_abs_z(w: Vec3) -> f64 {
-    let z = w.z.abs();
-    if z > 0.9999 {
-        let d = w.as_dvec3();
-        let r2 = d.x * d.x + d.y * d.y;
-        let zd = d.z.abs();
-        (zd / (r2 + zd * zd).sqrt()).min(1.0)
+    let d = w.as_dvec3();
+    let r2 = d.x * d.x + d.y * d.y;
+    let zd = d.z.abs();
+    let norm = (r2 + zd * zd).sqrt();
+    if norm > 0.0 {
+        (zd / norm).min(1.0)
     } else {
-        f64::from(z)
+        0.0
     }
 }
 
@@ -311,13 +311,37 @@ fn integrated_segment(a: f64, left: f32, b: f64, right: f32) -> f64 {
     (b - a) * ((2.0 * a + b) * left + (a + 2.0 * b) * right) / 3.0
 }
 
+// Bracket a critical cosine so that `(1 - lo) * (1 + lo)` and
+// `(1 - hi) * (1 + hi)` strictly straddle the TIR threshold in `f64` even at
+// small cosines where 1 ULP of `mu_c` is finer than 1 ULP of `1 - mu_c`.
+fn critical_bracket_pair(mu_c: f64) -> (f64, f64) {
+    let t = |mu: f64| (1.0 - mu) * (1.0 + mu);
+    let t_c = t(mu_c);
+    let t_lo = t_c.next_down().next_down().next_down().next_down().max(0.0);
+    let t_hi = t_c.next_up().next_up().next_up().next_up().min(1.0);
+    let mut lo = (1.0 - t_hi).max(0.0).sqrt().min(mu_c.next_down());
+    while lo > 1e-7 && t(lo) <= t_hi {
+        lo = lo.next_down();
+    }
+    let lo = lo.max(1e-7);
+    let mut hi = (1.0 - t_lo).max(0.0).sqrt().max(mu_c.next_up());
+    while hi < 1.0 && t(hi) >= t_lo {
+        hi = hi.next_up();
+    }
+    let hi = hi.min(1.0);
+    (lo, hi)
+}
+
 pub(crate) fn critical_brackets_f64(mut critical: Vec<f64>) -> Vec<(f64, f64, f64)> {
     critical.retain(|&mu| mu > 1e-7 && mu < 1.0);
     critical.sort_unstable_by(f64::total_cmp);
     critical.dedup_by(|a, b| (*b - *a).abs() <= 1e-15);
     critical
         .into_iter()
-        .map(|mu_c| (mu_c, mu_c.next_down().max(1e-7), mu_c.next_up().min(1.0)))
+        .map(|mu_c| {
+            let (lo, hi) = critical_bracket_pair(mu_c);
+            (mu_c, lo, hi)
+        })
         .collect()
 }
 
@@ -371,9 +395,14 @@ impl CosineLookup {
         let mut boundaries: Vec<(f64, f64)> = Vec::with_capacity(critical.len() + 2);
         boundaries.push((0.0, 0.0));
         for mu_c in critical {
-            let lo = mu_c.next_down().max(1e-7);
-            let hi = mu_c.next_up().min(1.0);
-            boundaries.push((lo, hi));
+            let (lo, hi) = critical_bracket_pair(mu_c);
+            if let Some(prev) = boundaries.last_mut()
+                && lo <= prev.1
+            {
+                prev.1 = prev.1.max(hi);
+            } else {
+                boundaries.push((lo, hi));
+            }
         }
         boundaries.push((1.0, 1.0));
         let segments = boundaries
@@ -392,7 +421,7 @@ impl CosineLookup {
                         } else if i == intervals && hi_edge != 1.0 {
                             hi_edge
                         } else {
-                            lo_cut + (hi_edge - lo_cut) * u
+                            (lo_cut + (hi_edge - lo_cut) * u).clamp(lo_edge, hi_edge)
                         };
                         eval(x)
                     })
@@ -465,8 +494,7 @@ impl DirectionalTable {
         let growth = if ggx.is_anisotropic() { 2.0_f64 } else { 1.35 };
         let alpha = f64::from(ggx.narrow_alpha());
         for &mu_c in &crit {
-            let lo = mu_c.next_down().max(1e-7);
-            let hi = mu_c.next_up().min(1.0);
+            let (lo, hi) = critical_bracket_pair(mu_c);
             let width = alpha * (1.0 - lo * lo).max(0.0).sqrt();
             let cap = (1.0 - mu_c).max(0.0);
             let min_offset = if cap < 1e-4 {
@@ -981,8 +1009,8 @@ impl DirectionalTable {
         ggx: Ggx,
         optics_eval: impl Fn(f64) -> Rgb,
         continuous: f32,
-        available_fn: impl Fn(Vec3) -> Rgb,
-        survival_fn: impl Fn(Vec3) -> Rgb,
+        available_fn: impl Fn(f64, f32) -> Rgb,
+        survival_fn: impl Fn(f64) -> Rgb,
         critical: Vec<f64>,
         lanes: usize,
     ) {
@@ -993,16 +1021,13 @@ impl DirectionalTable {
         let mut needs_guard_pass = false;
 
         for (i, &mu) in self.cosines.iter().enumerate() {
-            let radius = (1.0 - mu * mu).max(0.0).sqrt();
             let smooth_t = if continuous < 1.0 {
                 optics_eval(mu)
             } else {
                 Rgb::ZERO
             };
             for (j, &phi) in self.azimuths.iter().enumerate() {
-                let (sin, cos) = phi.sin_cos();
-                let w = DVec3::new(radius * f64::from(cos), radius * f64::from(sin), mu).as_vec3();
-                let avail = available_fn(w);
+                let avail = available_fn(mu, phi);
                 let node = self.nodes[i * columns + j];
                 let through = node.single * continuous + smooth_t * (1.0 - continuous);
                 let scale = Rgb::from_array(std::array::from_fn(|c| {
@@ -1123,12 +1148,10 @@ impl DirectionalTable {
         };
 
         for (i, &mu) in self.cosines.iter().enumerate() {
-            let radius = (1.0 - mu * mu).max(0.0).sqrt();
-            for (j, &phi) in self.azimuths.iter().enumerate() {
+            let survival = survival_fn(mu);
+            for j in 0..columns {
                 let idx = i * columns + j;
-                let (sin, cos) = phi.sin_cos();
-                let w = DVec3::new(radius * f64::from(cos), radius * f64::from(sin), mu).as_vec3();
-                let budget = available_grid[idx] * survival_fn(w);
+                let budget = available_grid[idx] * survival;
                 let actual_single = guarded_single[idx] * continuous
                     + smooth_t_grid[idx] * scale_grid[idx] * (1.0 - continuous);
                 self.nodes[idx].loss = (budget - actual_single).clamped_non_negative();
@@ -1304,8 +1327,7 @@ impl DirectionalTable {
         self.azimuths[lower] + t as f32 * (self.azimuths[upper] - self.azimuths[lower])
     }
 
-    pub fn at(&self, w: Vec3) -> Directional {
-        let mu = precise_abs_z(w);
+    pub fn at_polar(&self, mu: f64, phi: f32) -> Directional {
         let upper = self
             .cosines
             .partition_point(|&x| x < mu)
@@ -1317,7 +1339,6 @@ impl DirectionalTable {
         if columns == 1 {
             return self.nodes[lower].lerp(self.nodes[upper], t);
         }
-        let phi = w.y.abs().atan2(w.x.abs());
         let j = self
             .azimuths
             .partition_point(|&x| x < phi)
@@ -1330,6 +1351,15 @@ impl DirectionalTable {
             self.nodes[offset].lerp(self.nodes[offset + 1], fraction)
         };
         row(lower).lerp(row(upper), t)
+    }
+
+    pub fn at(&self, w: Vec3) -> Directional {
+        let phi = if self.azimuths.len() > 1 {
+            w.y.abs().atan2(w.x.abs())
+        } else {
+            0.0
+        };
+        self.at_polar(precise_abs_z(w), phi)
     }
 }
 
@@ -1375,12 +1405,12 @@ impl ThinOptics {
         // thin sheet (whose bare path averages polarizations after the slab
         // geometric series rather than before it).
         let metal_active = params.base_metalness > 0.0 && params.specular_weight > 0.0;
-        let coat_refracts = params.coat_weight > 0.0 && (ambient - 1.0).abs() > 1e-7;
+        let coat_refracts = params.coat_weight > 0.0 && ambient != 1.0;
         let sheet_transmits = params.geometry_thin_walled && params.transmission_weight > 0.0;
         let inactive = !metal_active
             && !coat_refracts
             && !sheet_transmits
-            && ((film_ior - 1.0).abs() <= 1e-7 || (film_ior - substrate_ior).abs() <= 1e-7);
+            && (film_ior == 1.0 || film_ior == substrate_ior);
         let film = (params.thin_film_weight > 0.0 && params.thin_film_thickness > 0.0 && !inactive)
             .then_some(Film {
                 ior: film_ior,
