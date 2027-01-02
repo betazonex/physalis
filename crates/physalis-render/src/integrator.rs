@@ -762,31 +762,43 @@ struct ShadowTransmittance {
     sheets: Rgb,
 }
 
+#[derive(Clone, Copy)]
+enum ShadowEndpoint {
+    Mesh(SurfaceHit),
+    Explicit(SurfaceHit),
+}
+
 fn shadow_transmittance(
     scene: &CompiledScene,
     ray: Ray,
     direction: Vec3,
     sheet_budget: u32,
-    endpoint: Option<SurfaceHit>,
+    endpoint: Option<ShadowEndpoint>,
 ) -> ShadowTransmittance {
     if !ray.is_valid() {
         return ShadowTransmittance::default();
     }
-    let explicit_occluder = if let Some(endpoint) = endpoint {
-        scene
+    let explicit_occluder = match endpoint {
+        Some(ShadowEndpoint::Mesh(mesh)) => scene
             .emitters
             .closest_hit(&ray)
-            .is_some_and(|light| explicit_owns_hit(light, endpoint))
-    } else {
-        scene.emitters.any_hit(&ray, ray.tmax)
+            .is_some_and(|light| explicit_owns_hit(light, mesh)),
+        Some(ShadowEndpoint::Explicit(target)) => scene
+            .emitters
+            .closest_hit(&ray)
+            .is_some_and(|light| light.precedes(target)),
+        None => scene.emitters.any_hit(&ray, ray.tmax),
     };
     if explicit_occluder {
         return ShadowTransmittance::default();
     }
-    if !scene.has_opacity_materials && (!scene.has_straight_transmission || sheet_budget == 0) {
+    if !scene.has_opacity_materials
+        && (!scene.has_straight_transmission || sheet_budget == 0)
+        && !matches!(endpoint, Some(ShadowEndpoint::Explicit(_)))
+    {
         return ShadowTransmittance {
             holes: {
-                let blocked = if let Some(endpoint) = endpoint {
+                let blocked = if let Some(ShadowEndpoint::Mesh(endpoint)) = endpoint {
                     scene
                         .geometry
                         .closest_hit(&ray)
@@ -810,8 +822,20 @@ fn shadow_transmittance(
         let bsdf = &scene.materials[material];
         sheet_budget > 0 && bsdf.has_straight_transmission() && bsdf.is_anisotropic()
     }) {
-        if endpoint.is_some_and(|endpoint| !hit.precedes(endpoint)) {
-            break;
+        match endpoint {
+            Some(ShadowEndpoint::Mesh(target)) if !hit.precedes(target) => break,
+            Some(ShadowEndpoint::Explicit(target)) => {
+                if hit.t_exact >= target.t_exact {
+                    break;
+                }
+                // A differently triangulated coplanar mesh can sort earlier
+                // numerically. Skip it and keep looking for closer blockers.
+                if explicit_owns_hit(target, hit) {
+                    after = Some(hit);
+                    continue;
+                }
+            }
+            _ => {}
         }
         let bsdf = &scene.materials[hit.material_index];
         let opacity = bsdf.opacity();
@@ -890,6 +914,40 @@ impl<'a> Surface<'a> {
         )
     }
 
+    fn explicit_shadow_segment(
+        &self,
+        scene: &CompiledScene,
+        triangle: usize,
+        origin: Vec3,
+        direction: Vec3,
+    ) -> Option<(Ray, Option<ShadowEndpoint>)> {
+        let connection = Ray::new(self.hit.position, direction);
+        let (sample, _) = scene.emitters.hit_triangle(triangle, &connection, false)?;
+        let shifted = Ray::new(origin, sample.position - origin);
+        let (ray, endpoint) =
+            if let Some((endpoint, _)) = scene.emitters.hit_triangle(triangle, &shifted, false) {
+                (shifted, endpoint)
+            } else {
+                // The shifted direction can miss a sample on a triangle edge.
+                // Keep the original hit and start outside the source error bound.
+                let normal = self.hit.geometric_normal.as_dvec3();
+                let start = (origin.as_dvec3() - connection.origin.as_dvec3()).dot(normal)
+                    / direction.as_dvec3().dot(normal);
+                let ray = Ray {
+                    tmin: (start as f32).max(0.0),
+                    ..connection
+                };
+                (ray, sample)
+            };
+        Some((
+            Ray {
+                tmax: next_up(endpoint.t),
+                ..ray
+            },
+            Some(ShadowEndpoint::Explicit(endpoint)),
+        ))
+    }
+
     fn direct<const RECORD: bool, R: PathRecorder>(
         &self,
         scene: &CompiledScene,
@@ -920,20 +978,7 @@ impl<'a> Surface<'a> {
                 let sample = light.sample(position, u)?;
                 let target = match light {
                     Light::Point(point) => Some(point.position),
-                    Light::Directional(_) => None,
-                    Light::TriangleArea(area) => {
-                        let [a, b, c] = area.vertices.map(|point| point.as_dvec3());
-                        let normal = (b - a).cross(c - a).normalize();
-                        let reference = position.as_dvec3();
-                        let direction = sample.direction.as_dvec3();
-                        let t = (a - reference).dot(normal) / direction.dot(normal);
-                        Some(offset_origin(
-                            (reference + t * direction).as_vec3(),
-                            DVec3::ZERO,
-                            normal.as_vec3(),
-                            -sample.direction,
-                        ))
-                    }
+                    Light::Directional(_) | Light::TriangleArea(_) => None,
                 };
                 (sample, target, 1.0, LightSource::Light(index), None)
             } else if scene.sample_environment && index == scene.lights.len() {
@@ -994,7 +1039,7 @@ impl<'a> Surface<'a> {
             1.0
         };
         let origin = self.offset(light.direction);
-        // Mesh visibility ends at the ordered triangle hit, so real blockers
+        // Area-light visibility ends at the ordered triangle hit, so blockers
         // in the same f32 distance bin are still visited before the endpoint.
         let mesh_segment = mesh_target.and_then(|(triangle, position, _)| {
             let query = Ray::new(origin, position - origin);
@@ -1003,7 +1048,7 @@ impl<'a> Surface<'a> {
                 tmax: next_up(endpoint.t),
                 ..query
             };
-            Some((ray, Some(endpoint)))
+            Some((ray, Some(ShadowEndpoint::Mesh(endpoint))))
         });
         if mesh_segment.is_none()
             && let Some((triangle, _, _)) = mesh_target
@@ -1022,13 +1067,21 @@ impl<'a> Surface<'a> {
                 return None;
             }
         }
-        let (shadow, endpoint) = mesh_segment.unwrap_or_else(|| {
+        let explicit_triangle = match source {
+            LightSource::Light(index) => scene.area_light_triangles[index],
+            _ => None,
+        };
+        let (shadow, endpoint) = if let Some(triangle) = explicit_triangle {
+            self.explicit_shadow_segment(scene, triangle, origin, light.direction)?
+        } else if let Some(segment) = mesh_segment {
+            segment
+        } else {
             let ray = match target {
                 Some(target) => Ray::with_interval(origin, target - origin, 0.0, next_down(1.0)),
                 None => Ray::new(origin, light.direction),
             };
             (ray, None)
-        });
+        };
         let visibility =
             shadow_transmittance(scene, shadow, light.direction, sheet_budget, endpoint);
         // Holes preserve the directional PDF and use ordinary emitter MIS.

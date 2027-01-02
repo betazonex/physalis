@@ -1341,6 +1341,57 @@ fn off_axis_coplanar_explicit_light_owns_mesh_endpoint() {
 }
 
 #[test]
+fn explicit_area_nee_orders_nearby_blockers_and_owns_coplanar_meshes() {
+    let mut source = mesh_lighting_scene(diffuse(), &[]);
+    source.meshes[1].positions = horizontal_triangle(0.0).to_vec();
+    for point in &mut source.meshes[0].positions {
+        point.z = -2.0;
+    }
+    source.camera.position.z = -1.5;
+    source.camera.target.z = -2.0;
+    let config = RenderConfig {
+        width: 1,
+        height: 1,
+        spp: 128,
+        max_bounces: 1,
+        seed: 254,
+        enable_mis: false,
+        ..RenderConfig::default()
+    };
+    // The shadow origin is offset from -2 by two f32 ULPs. With this
+    // separation the rounded connection places both planes in the t=1 bin.
+    for (light_z, opacity, expected) in [
+        (1e-8, 1.0, Rgb::ZERO),
+        (1e-8, 0.5, Rgb::ONE * 0.5),
+        (0.0, 1.0, Rgb::ONE),
+        (-1e-8, 1.0, Rgb::ONE),
+    ] {
+        source.materials[1].geometry_opacity = opacity;
+        source.lights = vec![Light::TriangleArea(TriangleAreaLight {
+            vertices: [
+                Vec3::new(-0.45, -0.35, light_z),
+                Vec3::new(0.0, 0.45, light_z),
+                Vec3::new(0.45, -0.35, light_z),
+            ],
+            radiance: Rgb::ONE,
+            two_sided: true,
+        })];
+        let scene = CompiledScene::from_scene(&source).unwrap();
+        let paths = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+        for path in &paths.samples {
+            let nee = path.hits[0].nee.unwrap();
+            assert!(matches!(nee.source, LightSource::Light(0)));
+            assert_eq!(
+                nee.opacity_transmittance, expected,
+                "light z {light_z}, blocker opacity {opacity}"
+            );
+            assert_eq!(nee.contribution.x > 0.0, expected != Rgb::ZERO);
+        }
+        assert_eq!(paths.radiance != Rgb::ZERO, expected != Rgb::ZERO);
+    }
+}
+
+#[test]
 fn bright_mesh_nee_divides_before_narrowing_weighted_radiance() {
     let mut source = mesh_lighting_scene(
         OpenPbrParams {

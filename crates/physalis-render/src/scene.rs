@@ -16,6 +16,7 @@ use crate::RenderError;
 pub struct CompiledScene {
     pub(crate) geometry: Arc<Bvh>,
     pub(crate) emitters: Arc<Bvh>,
+    pub(crate) area_light_triangles: Arc<Vec<Option<usize>>>,
     pub(crate) materials: Vec<Arc<OpenPbrBsdf>>,
     pub(crate) has_anisotropic_materials: bool,
     pub(crate) has_opacity_materials: bool,
@@ -82,6 +83,10 @@ impl CompiledScene {
             }
         }
         let emitters = Bvh::build(&area_meshes)?;
+        let mut area_light_triangles = vec![None; scene.lights.len()];
+        for (index, triangle) in emitters.triangles().enumerate() {
+            area_light_triangles[triangle.material_index] = Some(index);
+        }
         let sample_environment = samples_environment(&scene.environment)?;
         let materials = scene
             .materials
@@ -92,6 +97,7 @@ impl CompiledScene {
         let mut compiled = Self {
             geometry: Arc::new(geometry),
             emitters: Arc::new(emitters),
+            area_light_triangles: Arc::new(area_light_triangles),
             materials,
             has_anisotropic_materials: false,
             has_opacity_materials: false,
