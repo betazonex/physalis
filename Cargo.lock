@@ -2271,6 +2271,7 @@ dependencies = [
  "physalis-bsdf",
  "physalis-gui",
  "physalis-math",
+ "physalis-mtlx",
  "physalis-render",
  "physalis-scene",
  "serde",
@@ -2310,6 +2311,8 @@ name = "physalis-mtlx"
 version = "0.1.0"
 dependencies = [
  "physalis-bsdf",
+ "roxmltree",
+ "serde",
 ]
 
 [[package]]
