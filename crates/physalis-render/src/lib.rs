@@ -3,6 +3,7 @@
 mod error;
 mod framebuffer;
 mod integrator;
+mod medium;
 mod recording;
 mod scene;
 
@@ -19,7 +20,7 @@ pub use integrator::{
 pub use recording::{
     BounceTrace, Emission, EmissionSource, Hit, LightSource, MeshEmitter, Miss, Nee, NoOpRecorder,
     OpacityPassThrough, PathRecorder, PixelTrace, PrimaryRay, SampleTrace, Scatter, Subsurface,
-    Terminate, TerminateReason, TraceRecorder,
+    SubsurfaceExit, Terminate, TerminateReason, TraceRecorder, VolumeScatter, VolumeTrace,
 };
 pub use scene::CompiledScene;
 

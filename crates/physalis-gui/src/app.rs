@@ -431,6 +431,7 @@ fn path_inspector(state: &AppState) -> Element<'_, Message> {
             TerminateReason::Escaped => "Escaped",
             TerminateReason::Emitter => "Emitter",
             TerminateReason::DepthLimit => "Depth limit",
+            TerminateReason::VolumeDepthLimit => "Volume depth limit",
             TerminateReason::RussianRoulette => "Russian roulette",
             TerminateReason::NoThroughput => "No throughput",
         };

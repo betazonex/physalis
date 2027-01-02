@@ -136,6 +136,9 @@ struct RenderSettings {
     /// Maximum number of surface scattering events.
     #[arg(long, default_value_t = RenderConfig::default().max_bounces)]
     max_bounces: u32,
+    /// Enable Dwivedi guiding for solid subsurface random walks.
+    #[arg(long)]
+    sss_guiding: bool,
     /// Sampling seed.
     #[arg(long, default_value_t = RenderConfig::default().seed)]
     seed: u64,
@@ -154,6 +157,7 @@ impl From<RenderSettings> for RenderConfig {
             height: args.height,
             spp: args.spp,
             max_bounces: args.max_bounces,
+            enable_sss_guiding: args.sss_guiding,
             seed: args.seed,
             enable_nee: !args.no_nee,
             enable_mis: !args.no_mis,

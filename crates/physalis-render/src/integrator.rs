@@ -12,10 +12,15 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::framebuffer::{AccumulatedPixel, pixel_count};
+use crate::medium::{
+    BoundaryId, FlightProposal, Medium, MediumStack, PhaseProposal, diffusion_root, phase,
+    sample_flight, spawn_volume_ray, transmittance,
+};
 use crate::{
     CompiledScene, Emission, EmissionSource, Framebuffer, Hit, LightSource, MeshEmitter, Miss, Nee,
     NoOpRecorder, OpacityPassThrough, PathRecorder, PathTracer, PixelTrace, PrimaryRay,
-    ProgressiveFramebuffer, RenderError, Scatter, Terminate, TerminateReason,
+    ProgressiveFramebuffer, RenderError, Scatter, SubsurfaceExit, Terminate, TerminateReason,
+    VolumeScatter,
 };
 
 const TILE_EDGE: u32 = 16;
@@ -45,6 +50,12 @@ pub struct RenderConfig {
     pub max_bounces: u32,
     /// First zero-based surface bounce eligible for Russian roulette.
     pub rr_start_bounce: u32,
+    /// Maximum number of volume collisions per path.
+    pub max_volume_scatters: u32,
+    /// First zero-based volume collision eligible for Russian roulette.
+    pub volume_rr_start: u32,
+    /// Use Dwivedi guiding in solid subsurface media.
+    pub enable_sss_guiding: bool,
     /// Global sampling seed.
     pub seed: u64,
     /// Sample triangle emitters and the environment at surface vertices.
@@ -66,6 +77,9 @@ impl Default for RenderConfig {
             spp: 64,
             max_bounces: 12,
             rr_start_bounce: 3,
+            max_volume_scatters: 1024,
+            volume_rr_start: 16,
+            enable_sss_guiding: false,
             seed: 0,
             enable_nee: true,
             enable_mis: true,
@@ -410,6 +424,10 @@ impl<R: PathRecorder> PathTracer<R> {
         let mut previous = None::<ContinuousVertex>;
         let mut eta_scale = 1.0;
         let mut bounce = 0;
+        let mut volume_scatters = 0;
+        let mut media = MediumStack::default();
+        let mut proposal = FlightProposal::default();
+        let mut opacity_events = Vec::new();
         let reason = loop {
             let (hit, emitter) = intersect_present_surface::<RECORD, R>(
                 scene,
@@ -417,8 +435,124 @@ impl<R: PathRecorder> PathTracer<R> {
                 bounce,
                 config.max_bounces,
                 &mut sampler,
-                &mut self.recorder,
+                &mut opacity_events,
             );
+            // Recover an incident medium when a ray starts within an untracked
+            // closed boundary, using the first outward intersection.
+            if let Some((hit, _)) = hit
+                && !hit.front_face
+                && scene.media[hit.material_index].solid
+                && media.find(hit.into()).is_none()
+            {
+                let exterior = media.current().map_or(1.0, |medium| medium.ior);
+                let subsurface = sampler.bernoulli(scene.media[hit.material_index].probability);
+                let boundary = scene.boundary_bsdf(hit.material_index, exterior, None, subsurface);
+                let bsdf = boundary
+                    .as_deref()
+                    .unwrap_or(&scene.materials[hit.material_index]);
+                let medium = entering_medium(scene, config, hit, exterior, bsdf, subsurface);
+                eta_scale *= medium.ior.powi(2) / exterior.powi(2);
+                media.push(medium);
+            }
+            let incident = media.current();
+            if let Some(medium) = incident {
+                let end = hit.map(|(hit, _)| hit).or(emitter);
+                let speed = ray.direction.as_dvec3().length();
+                let limit = end.map_or(f64::INFINITY, |hit| hit.t_exact.max(0.0) * speed);
+                let coefficients = medium.coefficients;
+                if coefficients.scattering == Rgb::ZERO {
+                    if coefficients.absorption != Rgb::ZERO {
+                        throughput *= transmittance(coefficients, limit);
+                    }
+                } else {
+                    let flight =
+                        sample_flight(coefficients, limit, throughput, proposal, &mut sampler);
+                    throughput *= flight.weight;
+                    if flight.scattered {
+                        let t = flight.distance / speed;
+                        if RECORD && R::RECORDS {
+                            for (_, event) in
+                                opacity_events.drain(..).take_while(|(time, _)| *time <= t)
+                            {
+                                self.recorder.on_opacity_pass_through(event);
+                            }
+                        }
+                        if peak_channel(throughput) <= 0.0 {
+                            break TerminateReason::NoThroughput;
+                        }
+                        if volume_scatters == config.max_volume_scatters {
+                            break TerminateReason::VolumeDepthLimit;
+                        }
+                        let incoming = (ray.direction.as_dvec3() / speed).as_vec3();
+                        let position = volume_position(ray, t, end);
+                        let guide = PhaseProposal::new(medium);
+                        let (direction, next_proposal) =
+                            guide.sample(incoming, coefficients.anisotropy, sampler.next_2d());
+                        let pdf = guide.pdf(incoming, direction, coefficients.anisotropy);
+                        let continuation = narrow(
+                            wide(throughput)
+                                * (phase(incoming.dot(direction), coefficients.anisotropy) / pdf),
+                        );
+                        if RECORD && R::RECORDS {
+                            self.recorder.on_volume_scatter(VolumeScatter {
+                                position,
+                                direction,
+                                material_index: medium.material,
+                                subsurface: medium.subsurface,
+                                pdf: pdf as f32,
+                                throughput: continuation,
+                            });
+                        }
+                        if let Some(contribution) = (DirectVertex::Volume {
+                            position,
+                            incoming,
+                            guide,
+                            medium,
+                        })
+                        .direct::<RECORD, R>(
+                            scene,
+                            &mut sampler,
+                            config,
+                            config.max_bounces - bounce,
+                            throughput,
+                            &mut self.recorder,
+                        ) {
+                            radiance += contribution;
+                        }
+                        throughput = continuation;
+                        let peak = peak_channel(throughput);
+                        if peak <= 0.0 {
+                            break TerminateReason::NoThroughput;
+                        }
+                        if volume_scatters >= config.volume_rr_start || peak < f32::MIN_POSITIVE {
+                            let survival = (f64::from(peak) * eta_scale)
+                                .clamp(f64::from(f32::from_bits(1)), 1.0)
+                                as f32;
+                            if !sampler.bernoulli(survival) {
+                                break TerminateReason::RussianRoulette;
+                            }
+                            throughput = narrow(wide(throughput) / f64::from(survival));
+                        }
+                        previous = Some(ContinuousVertex {
+                            position,
+                            pdf: pdf as f32,
+                            through_sheet: false,
+                        });
+                        ray = spawn_volume_ray(position, direction);
+                        proposal = next_proposal;
+                        volume_scatters += 1;
+                        continue;
+                    }
+                }
+            }
+            if RECORD && R::RECORDS {
+                for (_, event) in opacity_events.drain(..) {
+                    self.recorder.on_opacity_pass_through(event);
+                }
+            }
+            if peak_channel(throughput) <= 0.0 {
+                break TerminateReason::NoThroughput;
+            }
             if let Some(emitter) = emitter {
                 let light_index = emitter.material_index;
                 let Light::TriangleArea(light) = scene.lights[light_index] else {
@@ -479,11 +613,41 @@ impl<R: PathRecorder> PathTracer<R> {
                     instance_index: hit.instance_index,
                 });
             }
-            let bsdf = &scene.materials[hit.material_index];
-            let emissive = bsdf.emission() != Rgb::ZERO;
+            let material = hit.material_index;
+            let base = &scene.materials[material];
+            let emissive = base.emission() != Rgb::ZERO;
             if bounce == config.max_bounces && !emissive {
                 break TerminateReason::DepthLimit;
             }
+            let boundary_id = BoundaryId::from(hit);
+            let material_media = scene.media[material];
+            let exiting = (!hit.front_face && material_media.solid)
+                .then(|| media.find(boundary_id))
+                .flatten();
+            let outside = if exiting.is_some() {
+                media.after_exit(boundary_id)
+            } else {
+                incident
+            };
+            let exterior_ior = outside.map_or(1.0, |medium| medium.ior);
+            let subsurface = if let Some(medium) = exiting {
+                medium.subsurface
+            } else {
+                hit.front_face && sampler.bernoulli(material_media.probability)
+            };
+            let resolved = exiting.and_then(|medium| {
+                let interior = incident.map_or(medium.ior, |active| active.ior);
+                (exterior_ior != medium.exterior_ior || interior != medium.ior).then_some(interior)
+            });
+            let variant = scene.boundary_bsdf(material, exterior_ior, resolved, subsurface);
+            let bsdf = variant.as_deref().unwrap_or(base);
+            let entered = (hit.front_face && material_media.solid)
+                .then(|| entering_medium(scene, config, hit, exterior_ior, bsdf, subsurface));
+            let transmitted = if hit.front_face {
+                entered.or(incident)
+            } else {
+                outside
+            };
             let surface = Surface::new(hit, tangent, -ray.direction, bsdf);
             if emissive {
                 let le = bsdf.coated_emission(surface.wo);
@@ -508,7 +672,12 @@ impl<R: PathRecorder> PathTracer<R> {
                 break TerminateReason::DepthLimit;
             }
             if surface.bsdf.has_continuous_lobe(surface.wo)
-                && let Some(contribution) = surface.direct::<RECORD, R>(
+                && let Some(contribution) = (DirectVertex::Surface {
+                    surface: &surface,
+                    incident,
+                    transmitted,
+                })
+                .direct::<RECORD, R>(
                     scene,
                     &mut sampler,
                     config,
@@ -591,6 +760,23 @@ impl<R: PathRecorder> PathTracer<R> {
                     through_sheet: false,
                 });
             }
+            if sample.lobe == LobeKind::DielectricTransmission && surface.wo.z * sample.wi.z < 0.0 {
+                if let Some(medium) = entered {
+                    media.push(medium);
+                }
+                if let Some(medium) = exiting {
+                    media.remove(boundary_id);
+                    if RECORD && R::RECORDS && medium.subsurface {
+                        self.recorder.on_subsurface_exit(SubsurfaceExit {
+                            position: hit.position,
+                            material_index: medium.material,
+                            mesh_index: boundary_id.mesh,
+                            instance_index: boundary_id.instance,
+                        });
+                    }
+                }
+            }
+            proposal = FlightProposal::default();
             ray = Ray::new(surface.offset(wi), wi);
             bounce += 1;
         };
@@ -610,6 +796,64 @@ impl<R: PathRecorder> PathTracer<R> {
             });
         }
         Ok(radiance)
+    }
+}
+
+fn entering_medium(
+    scene: &CompiledScene,
+    config: &RenderConfig,
+    hit: SurfaceHit,
+    exterior_ior: f64,
+    bsdf: &OpenPbrBsdf,
+    subsurface: bool,
+) -> Medium {
+    let material = scene.media[hit.material_index];
+    let coefficients = if subsurface {
+        material.subsurface
+    } else {
+        material.transmission
+    };
+    Medium {
+        boundary: hit.into(),
+        material: hit.material_index,
+        ior: exterior_ior * bsdf.substrate_ior(),
+        exterior_ior,
+        coefficients,
+        subsurface,
+        entry_normal: if hit.front_face {
+            hit.geometric_normal
+        } else {
+            -hit.geometric_normal
+        },
+        strength: if config.enable_sss_guiding && subsurface {
+            diffusion_root(coefficients)
+        } else {
+            0.0
+        },
+    }
+}
+
+fn volume_position(ray: Ray, t: f64, end: Option<SurfaceHit>) -> Vec3 {
+    let position = (ray.origin.as_dvec3() + t * ray.direction.as_dvec3()).as_vec3();
+    // A collision can round onto or beyond the bounding triangle. Keep it
+    // on the incident side without advancing the continuation by a fixed epsilon.
+    if let Some(end) = end
+        && (position.as_dvec3() - end.position.as_dvec3()).dot(end.geometric_normal.as_dvec3())
+            <= 0.0
+    {
+        let inside = offset_origin(
+            end.position,
+            end.position_error,
+            end.geometric_normal,
+            end.geometric_normal,
+        );
+        if (inside.as_dvec3() - ray.origin.as_dvec3()).dot(ray.direction.as_dvec3()) >= 0.0 {
+            inside
+        } else {
+            ray.origin
+        }
+    } else {
+        position
     }
 }
 
@@ -709,7 +953,7 @@ fn intersect_present_surface<const RECORD: bool, R: PathRecorder>(
     bounce: u32,
     max_bounces: u32,
     sampler: &mut impl Sampler,
-    recorder: &mut R,
+    opacity_events: &mut Vec<(f64, OpacityPassThrough)>,
 ) -> (Option<MaterialHit>, Option<SurfaceHit>) {
     let needs_tangent = |material: usize| {
         let bsdf = &scene.materials[material];
@@ -742,12 +986,15 @@ fn intersect_present_surface<const RECORD: bool, R: PathRecorder>(
             return (hit, None);
         }
         if RECORD && R::RECORDS {
-            recorder.on_opacity_pass_through(OpacityPassThrough {
-                position: surface.position,
-                material_index: surface.material_index,
-                opacity,
-                bounce,
-            });
+            opacity_events.push((
+                surface.t_exact,
+                OpacityPassThrough {
+                    position: surface.position,
+                    material_index: surface.material_index,
+                    opacity,
+                    bounce,
+                },
+            ));
         }
         hit = scene
             .geometry
@@ -774,6 +1021,7 @@ fn shadow_transmittance(
     direction: Vec3,
     sheet_budget: u32,
     endpoint: Option<ShadowEndpoint>,
+    ambient_ior: f64,
 ) -> ShadowTransmittance {
     if !ray.is_valid() {
         return ShadowTransmittance::default();
@@ -793,7 +1041,8 @@ fn shadow_transmittance(
         return ShadowTransmittance::default();
     }
     if !scene.has_opacity_materials
-        && (!scene.has_straight_transmission || sheet_budget == 0)
+        && (sheet_budget == 0
+            || !(scene.has_straight_transmission || (ambient_ior != 1.0 && scene.has_thin_walled)))
         && !matches!(endpoint, Some(ShadowEndpoint::Explicit(_)))
     {
         return ShadowTransmittance {
@@ -817,10 +1066,14 @@ fn shadow_transmittance(
     // decisions these reduce to a single product. The scatter depth budget
     // also applies to NEE, so discard paths requiring too many sheet impulses.
     let mut sheets = Vec::<Rgb>::new();
+    let can_transmit = |bsdf: &OpenPbrBsdf| {
+        sheet_budget > 0
+            && (bsdf.has_straight_transmission() || (ambient_ior != 1.0 && bsdf.is_thin_walled()))
+    };
     let mut after = None;
     while let Some((hit, tangent)) = scene.geometry.closest_hit_after(&ray, after, |material| {
         let bsdf = &scene.materials[material];
-        sheet_budget > 0 && bsdf.has_straight_transmission() && bsdf.is_anisotropic()
+        can_transmit(bsdf) && bsdf.is_anisotropic()
     }) {
         match endpoint {
             Some(ShadowEndpoint::Mesh(target)) if !hit.precedes(target) => break,
@@ -841,7 +1094,9 @@ fn shadow_transmittance(
         let opacity = bsdf.opacity();
         if opacity > 0.0 {
             let absent = 1.0 - opacity;
-            let through = if sheet_budget > 0 && bsdf.has_straight_transmission() {
+            let through = if can_transmit(bsdf) {
+                let boundary = scene.boundary_bsdf(hit.material_index, ambient_ior, None, false);
+                let bsdf = boundary.as_deref().unwrap_or(bsdf);
                 let surface = Surface::new(hit, tangent, -direction, bsdf);
                 bsdf.straight_transmission(surface.wo) * opacity
             } else {
@@ -913,15 +1168,32 @@ impl<'a> Surface<'a> {
             direction,
         )
     }
+}
 
+enum DirectVertex<'a> {
+    Surface {
+        surface: &'a Surface<'a>,
+        incident: Option<Medium>,
+        transmitted: Option<Medium>,
+    },
+    Volume {
+        position: Vec3,
+        incoming: Vec3,
+        guide: PhaseProposal,
+        medium: Medium,
+    },
+}
+
+impl DirectVertex<'_> {
     fn explicit_shadow_segment(
         &self,
         scene: &CompiledScene,
         triangle: usize,
+        position: Vec3,
         origin: Vec3,
         direction: Vec3,
     ) -> Option<(Ray, Option<ShadowEndpoint>)> {
-        let connection = Ray::new(self.hit.position, direction);
+        let connection = Ray::new(position, direction);
         let (sample, _) = scene.emitters.hit_triangle(triangle, &connection, false)?;
         let shifted = Ray::new(origin, sample.position - origin);
         let (ray, endpoint) =
@@ -930,7 +1202,10 @@ impl<'a> Surface<'a> {
             } else {
                 // The shifted direction can miss a sample on a triangle edge.
                 // Keep the original hit and start outside the source error bound.
-                let normal = self.hit.geometric_normal.as_dvec3();
+                let Self::Surface { surface, .. } = self else {
+                    return None;
+                };
+                let normal = surface.hit.geometric_normal.as_dvec3();
                 let start = (origin.as_dvec3() - connection.origin.as_dvec3()).dot(normal)
                     / direction.as_dvec3().dot(normal);
                 let ray = Ray {
@@ -972,8 +1247,11 @@ impl<'a> Surface<'a> {
             scene.analytic_lights[index]
         };
         let u = sampler.next_2d();
-        let position = self.hit.position;
-        let (light, target, selection, source, mesh_target) =
+        let position = match self {
+            Self::Surface { surface, .. } => surface.hit.position,
+            Self::Volume { position, .. } => *position,
+        };
+        let (mut light, target, selection, source, mesh_target) =
             if let Some(&light) = scene.lights.get(index) {
                 let sample = light.sample(position, u)?;
                 let target = match light {
@@ -1013,7 +1291,7 @@ impl<'a> Surface<'a> {
                     Some(surface.offset(-sample.direction)),
                     mass,
                     LightSource::Mesh(source),
-                    Some((emitter.triangle, hit.position, bsdf.opacity())),
+                    Some((emitter.triangle, hit, tangent)),
                 )
             };
         let (conditional_pdf, is_delta) = match light.pdf {
@@ -1021,28 +1299,80 @@ impl<'a> Surface<'a> {
             LightPdf::SolidAngle(pdf) => (pdf, false),
         };
         let pdf = f64::from(conditional_pdf) * selection / count as f64;
-        if !pdf.is_finite() || pdf <= 0.0 || !light.radiance.is_finite() {
+        if !pdf.is_finite() || pdf <= 0.0 {
             return None;
         }
-        let local = self.frame.to_local(light.direction);
-        let (bsdf, bsdf_pdf) = if self.valid_direction(light.direction, local) {
-            (
-                self.bsdf.eval(self.wo, local),
-                self.bsdf.pdf(self.wo, local),
-            )
-        } else {
-            (Rgb::ZERO, 0.0)
+        let (bsdf, bsdf_pdf, cosine, origin, outgoing) = match self {
+            Self::Surface {
+                surface,
+                incident,
+                transmitted,
+            } => {
+                let local = surface.frame.to_local(light.direction);
+                let (bsdf, pdf) = if surface.valid_direction(light.direction, local) {
+                    (
+                        surface.bsdf.eval(surface.wo, local),
+                        surface.bsdf.pdf(surface.wo, local),
+                    )
+                } else {
+                    (Rgb::ZERO, 0.0)
+                };
+                let medium = if surface.wo.z * local.z > 0.0 {
+                    incident
+                } else {
+                    transmitted
+                };
+                (
+                    bsdf,
+                    f64::from(pdf),
+                    f64::from(local.z.abs()),
+                    surface.offset(light.direction),
+                    *medium,
+                )
+            }
+            Self::Volume {
+                position,
+                incoming,
+                guide,
+                medium,
+            } => {
+                let g = medium.coefficients.anisotropy;
+                let physical = phase(incoming.dot(light.direction), g);
+                (
+                    Rgb::ONE * physical as f32,
+                    guide.pdf(*incoming, light.direction, g),
+                    1.0,
+                    *position,
+                    Some(*medium),
+                )
+            }
         };
         let weight = if config.enable_mis && !is_delta {
-            power_heuristic(pdf, f64::from(bsdf_pdf))
+            power_heuristic(pdf, bsdf_pdf)
         } else {
             1.0
         };
-        let origin = self.offset(light.direction);
+        let emitter_opacity = if let Some((_, hit, tangent)) = mesh_target {
+            let base = &scene.materials[hit.material_index];
+            if let Some(medium) = outgoing {
+                let boundary = (!hit.front_face && medium.boundary == hit.into()).then_some(medium);
+                let exterior = boundary.map_or(medium.ior, |medium| medium.exterior_ior);
+                let variant = scene.boundary_bsdf(hit.material_index, exterior, None, false);
+                let bsdf = variant.as_deref().unwrap_or(base);
+                let surface = Surface::new(hit, tangent, -light.direction, bsdf);
+                light.radiance = bsdf.coated_emission(surface.wo);
+            }
+            f64::from(base.opacity())
+        } else {
+            1.0
+        };
+        if !light.radiance.is_finite() {
+            return None;
+        }
         // Area-light visibility ends at the ordered triangle hit, so blockers
         // in the same f32 distance bin are still visited before the endpoint.
-        let mesh_segment = mesh_target.and_then(|(triangle, position, _)| {
-            let query = Ray::new(origin, position - origin);
+        let mesh_segment = mesh_target.and_then(|(triangle, hit, _)| {
+            let query = Ray::new(origin, hit.position - origin);
             let (endpoint, _) = scene.geometry.hit_triangle(triangle, &query, false)?;
             let ray = Ray {
                 tmax: next_up(endpoint.t),
@@ -1072,7 +1402,7 @@ impl<'a> Surface<'a> {
             _ => None,
         };
         let (shadow, endpoint) = if let Some(triangle) = explicit_triangle {
-            self.explicit_shadow_segment(scene, triangle, origin, light.direction)?
+            self.explicit_shadow_segment(scene, triangle, position, origin, light.direction)?
         } else if let Some(segment) = mesh_segment {
             segment
         } else {
@@ -1082,21 +1412,39 @@ impl<'a> Surface<'a> {
             };
             (ray, None)
         };
-        let visibility =
-            shadow_transmittance(scene, shadow, light.direction, sheet_budget, endpoint);
+        let mut visibility = shadow_transmittance(
+            scene,
+            shadow,
+            light.direction,
+            sheet_budget,
+            endpoint,
+            outgoing.map_or(1.0, |medium| medium.ior),
+        );
+        if let Some(medium) = outgoing {
+            let distance = match endpoint {
+                Some(ShadowEndpoint::Mesh(hit) | ShadowEndpoint::Explicit(hit)) => {
+                    (hit.position.as_dvec3() - position.as_dvec3()).length()
+                }
+                None => target.map_or(f64::INFINITY, |target| {
+                    (target.as_dvec3() - position.as_dvec3()).length()
+                }),
+            };
+            let beer = transmittance(medium.coefficients, distance);
+            visibility.holes *= beer;
+            visibility.sheets *= beer;
+        }
         // Holes preserve the directional PDF and use ordinary emitter MIS.
         // A straight sheet chain is integrated here with unit MIS weight.
         let visible = visibility.holes != Rgb::ZERO || visibility.sheets != Rgb::ZERO;
-        let emitter_opacity = mesh_target.map_or(1.0, |(_, _, opacity)| f64::from(opacity));
         let contribution = if !visible {
             Rgb::ZERO
         } else {
             let transmittance = wide(visibility.holes) * weight + wide(visibility.sheets);
-            let scale = f64::from(local.z.abs()) * emitter_opacity / pdf;
+            let scale = cosine * emitter_opacity / pdf;
             narrow(wide(throughput) * wide(bsdf) * wide(light.radiance) * transmittance * scale)
         };
         if RECORD && R::RECORDS {
-            recorder.on_nee(Nee {
+            let event = Nee {
                 source,
                 direction: light.direction,
                 distance: light.distance.is_finite().then_some(light.distance),
@@ -1104,13 +1452,17 @@ impl<'a> Surface<'a> {
                 visible,
                 bsdf,
                 pdf: pdf as f32,
-                bsdf_pdf,
+                bsdf_pdf: bsdf_pdf as f32,
                 is_delta,
                 mis_weight: weight as f32,
                 opacity_transmittance: visibility.holes,
                 sheet_transmittance: visibility.sheets,
                 contribution: Vec3::from_array(contribution.to_array()),
-            });
+            };
+            match self {
+                Self::Surface { .. } => recorder.on_nee(event),
+                Self::Volume { .. } => recorder.on_volume_nee(event),
+            }
         }
         Some(contribution)
     }

@@ -5,10 +5,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 pub mod diagnostics;
 mod energy;
 mod layers;
+mod medium;
 mod microfacet;
 mod surface;
 mod thin;
 
+pub use medium::OpticalCoefficients;
 pub use surface::{
     BsdfEval, BsdfOptions, BsdfSample, InvalidMaterial, LobeKind, LobeValues, OpenPbrBsdf,
     TransportMode,
@@ -70,8 +72,8 @@ openpbr_params! {
     /// The BSDF evaluates base and specular scattering, transmission weight
     /// and color, coat, fuzz, and thin-film iridescence. Thin-walled mode
     /// provides thin-sheet transmission and two-sided subsurface scattering.
-    /// Volume subsurface transport and other transmission inputs are reserved
-    /// for later use. Geometry supplies the shading normal and tangent.
+    /// The renderer uses the volume inputs for solid subsurface and
+    /// transmission transport. Geometry supplies the shading normal and tangent.
     ///
     /// Missing serialized inputs use the OpenPBR defaults. Legacy scenes with
     /// `specular_ior_level` fold twice that value into `specular_weight`.
@@ -92,15 +94,15 @@ openpbr_params! {
     specular_roughness: f32 = 0.3,
     /// GGX anisotropy, narrowing the distribution along the bitangent.
     specular_roughness_anisotropy: f32 = 0.0,
-    /// Interior index of refraction relative to the exterior.
+    /// Nominal interior index of refraction.
     specular_ior: f32 = 1.5,
     /// Fraction of the dielectric base available for transmission.
     transmission_weight: f32 = 0.0,
-    /// Single-interface transmission tint in linear RGB.
+    /// Transmission color at the reference depth, or interface tint at zero depth.
     transmission_color: [f32; 3] = [1.0; 3],
     /// Reference depth for volume attenuation in scene units.
     transmission_depth: f32 = 0.0,
-    /// Fraction of volume attenuation attributable to scattering, in linear RGB.
+    /// Volume scattering coefficient scaled by the reference depth, in linear RGB.
     transmission_scatter: [f32; 3] = [0.0; 3],
     /// Volume scattering asymmetry.
     transmission_scatter_anisotropy: f32 = 0.0,
