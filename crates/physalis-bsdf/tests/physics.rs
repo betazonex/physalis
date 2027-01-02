@@ -7798,3 +7798,21 @@ fn straight_sheet_visibility_uses_the_sampled_delta_value() {
         assert_eq!(material(params).straight_transmission(Vec3::Z), Rgb::ZERO);
     }
 }
+
+#[test]
+fn emission_preserves_small_luminance_times_large_color() {
+    let emission_luminance = 1e-43;
+    let emission_color = [1e38, 0.5e38, 0.0];
+    let bsdf = material(OpenPbrParams {
+        emission_luminance,
+        emission_color,
+        ..diffuse(0.0)
+    });
+    let actual = bsdf.emission().to_array();
+    assert_eq!(
+        actual,
+        emission_color
+            .map(|channel| { (f64::from(channel) * f64::from(emission_luminance) / 683.0) as f32 })
+    );
+    assert!((actual[0] - 1.46e-8).abs() < 1e-10);
+}

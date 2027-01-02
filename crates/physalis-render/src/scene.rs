@@ -230,9 +230,11 @@ pub(crate) struct MeshLight {
     pub(crate) area: TriangleAreaLight,
     pub(crate) triangle: usize,
     pub(crate) material: usize,
-    cdf: f64,
-    mass: f64,
+    cdf: u64,
 }
+
+// A discrete CDF over all bits of one sampler dimension.
+const LIGHT_BINS: u64 = 1 << 32;
 
 impl MeshLights {
     fn build(bvh: &Bvh, materials: &[Arc<OpenPbrBsdf>]) -> Self {
@@ -243,7 +245,7 @@ impl MeshLights {
         {
             return result;
         }
-        let mut cdf = 0.0;
+        let mut powers = Vec::new();
         for (triangle, info) in bvh.triangles().enumerate() {
             let bsdf = &materials[info.material_index];
             let [r, g, b] = bsdf.emission().to_array().map(f64::from);
@@ -252,8 +254,8 @@ impl MeshLights {
                 continue;
             }
             let [a, b, c] = info.positions.map(|p| p.as_dvec3());
-            let next = cdf + 0.5 * (b - a).cross(c - a).length() * power;
-            if next == cdf {
+            let power = 0.5 * (b - a).cross(c - a).length() * power;
+            if power == 0.0 {
                 continue;
             }
             result.lookup.push((
@@ -268,32 +270,55 @@ impl MeshLights {
                 },
                 triangle,
                 material: info.material_index,
-                cdf: next,
-                mass: next - cdf,
+                cdf: 0,
             });
-            cdf = next;
+            powers.push(power);
+        }
+        let total: f64 = powers.iter().sum();
+        // Keep NEE useful when a dominant emitter is occluded. For extreme
+        // power ratios, mix in a small uniform draw over eligible triangles.
+        let uniform = if powers.iter().any(|&power| power < total / 16_777_216.0) {
+            1.0 / 16.0
+        } else {
+            0.0
+        };
+        let count = powers.len() as f64;
+        let mut power_sum = 0.0;
+        for (index, (entry, power)) in result.entries.iter_mut().zip(powers).enumerate() {
+            power_sum += power;
+            let cdf =
+                (1.0 - uniform) * (power_sum / total) + uniform * ((index + 1) as f64 / count);
+            entry.cdf = (cdf * LIGHT_BINS as f64).round() as u64;
         }
         result.lookup.sort_unstable();
         result
     }
 
-    pub(crate) fn sample(&self, u: f32) -> Option<(&MeshLight, f32)> {
-        let total = self.entries.last()?.cdf;
+    pub(crate) fn sample(&self, draw: u32) -> Option<(&MeshLight, f64)> {
         let index = self
             .entries
-            .partition_point(|entry| entry.cdf <= f64::from(u) * total);
-        let entry = self.entries.get(index)?;
-        Some((entry, (entry.mass / total) as f32))
+            .partition_point(|entry| entry.cdf <= u64::from(draw));
+        self.entry_with_mass(index)
     }
 
-    pub(crate) fn at_hit(&self, hit: Hit) -> Option<(&MeshLight, f32)> {
+    pub(crate) fn at_hit(&self, hit: Hit) -> Option<(&MeshLight, f64)> {
         let key = (hit.instance_index, hit.mesh_index, hit.primitive_index);
         let index = self
             .lookup
             .binary_search_by_key(&key, |&(key, _)| key)
             .ok()?;
-        let entry = &self.entries[self.lookup[index].1];
-        Some((entry, (entry.mass / self.entries.last()?.cdf) as f32))
+        self.entry_with_mass(self.lookup[index].1)
+    }
+
+    fn entry_with_mass(&self, index: usize) -> Option<(&MeshLight, f64)> {
+        let entry = self.entries.get(index)?;
+        let previous = if index == 0 {
+            0
+        } else {
+            self.entries[index - 1].cdf
+        };
+        let bins = entry.cdf - previous;
+        (bins > 0).then_some((entry, bins as f64 / LIGHT_BINS as f64))
     }
 }
 
@@ -317,6 +342,45 @@ mod tests {
     use crate::{RenderConfig, render};
     use physalis_math::Vec3;
     use physalis_scene::presets::{self, Preset};
+
+    #[test]
+    fn emissive_cdf_uses_selectable_bin_counts_in_both_directions() {
+        let make_triangle = |z, material_index| physalis_scene::TriangleMesh {
+            positions: vec![Vec3::Z * z, Vec3::X + Vec3::Z * z, Vec3::Y + Vec3::Z * z],
+            indices: vec![[0, 1, 2]],
+            material_index,
+            ..physalis_scene::TriangleMesh::default()
+        };
+        let scene = CompiledScene::new(Scene {
+            meshes: vec![make_triangle(-1.0, 0), make_triangle(1.0, 1)],
+            materials: [1e20, 1.0]
+                .map(|luminance| OpenPbrParams {
+                    emission_luminance: 683.0 * luminance,
+                    ..OpenPbrParams::default()
+                })
+                .into(),
+            ..Scene::default()
+        })
+        .unwrap();
+        let lights = &scene.mesh_lights;
+        let split = lights.entries[0].cdf as u32;
+        let (first, p_first) = lights.sample(split - 1).unwrap();
+        let (second, p_second) = lights.sample(split).unwrap();
+        assert_eq!(p_first, f64::from(split) / LIGHT_BINS as f64);
+        assert_eq!(p_first + p_second, 1.0);
+        assert_eq!(lights.sample(u32::MAX).unwrap().0.triangle, second.triangle);
+        assert!(p_first.min(p_second) >= 1.0 / 32.0);
+        for (entry, probability) in [(first, p_first), (second, p_second)] {
+            let ray = physalis_math::Ray::new(Vec3::new(0.25, 0.25, 2.0), -Vec3::Z);
+            let (hit, _) = scene
+                .geometry
+                .hit_triangle(entry.triangle, &ray, false)
+                .unwrap();
+            let (for_hit, at_hit) = lights.at_hit(hit).unwrap();
+            assert_eq!(for_hit.triangle, entry.triangle);
+            assert_eq!(at_hit, probability);
+        }
+    }
 
     #[test]
     fn emissive_cdf_uses_world_area_luminance_and_opacity() {
@@ -359,18 +423,18 @@ mod tests {
             ..Scene::default()
         };
         let mut scene = CompiledScene::new(source).unwrap();
-        let (small, small_mass) = scene.mesh_lights.sample(0.0).unwrap();
-        let (large, large_mass) = scene.mesh_lights.sample(0.9).unwrap();
+        let (small, small_mass) = scene.mesh_lights.sample(0).unwrap();
+        let (large, large_mass) = scene.mesh_lights.sample(u32::MAX).unwrap();
         assert_eq!(small.material, 0);
         assert_eq!(large.material, 1);
         assert!((large_mass / small_mass - 8.0).abs() < 1e-6);
         assert_eq!(small_mass + large_mass, 1.0);
         dim.geometry_opacity = 0.0;
         scene.update_material(0, &dim).unwrap();
-        assert_eq!(scene.mesh_lights.sample(0.0).unwrap().0.material, 1);
-        assert_eq!(scene.mesh_lights.sample(0.0).unwrap().1, 1.0);
+        assert_eq!(scene.mesh_lights.sample(0).unwrap().0.material, 1);
+        assert_eq!(scene.mesh_lights.sample(0).unwrap().1, 1.0);
         scene.update_material(1, &OpenPbrParams::default()).unwrap();
-        assert!(scene.mesh_lights.sample(0.0).is_none());
+        assert!(scene.mesh_lights.sample(0).is_none());
     }
 
     #[test]

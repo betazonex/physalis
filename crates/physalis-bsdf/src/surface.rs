@@ -896,11 +896,10 @@ impl OpenPbrBsdf {
             None
         };
         let mut bsdf = Self {
-            emission: Rgb::from_array(
-                params
-                    .emission_color
-                    .map(|channel| (channel * (params.emission_luminance / 683.0)).min(f32::MAX)),
-            ),
+            emission: Rgb::from_array(params.emission_color.map(|channel| {
+                let radiance = f64::from(channel) * (f64::from(params.emission_luminance) / 683.0);
+                radiance.min(f64::from(f32::MAX)) as f32
+            })),
             opacity: params.geometry_opacity,
             base_color,
             diffuse_roughness: base_diffuse_roughness,

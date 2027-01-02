@@ -3,6 +3,36 @@ pub trait Sampler {
     /// Returns the next scalar sample.
     fn next_1d(&mut self) -> f32;
 
+    /// Returns the next discrete sample over all 32-bit integers.
+    ///
+    /// The built-in samplers use all bits of one sample dimension.
+    fn next_u32(&mut self) -> u32 {
+        let high = (self.next_1d() * 16_777_216.0) as u32;
+        let low = (self.next_1d() * 256.0) as u32;
+        (high << 8) | low
+    }
+
+    /// Draws a Bernoulli event with the given probability in `[0, 1]`.
+    fn bernoulli(&mut self, mut probability: f32) -> bool {
+        if probability <= 0.0 || probability >= 1.0 {
+            return probability >= 1.0;
+        }
+        // Compare successive blocks of the binary fraction. Only a draw
+        // equal to the current block can require another sample dimension.
+        loop {
+            let scaled = f64::from(probability) * 4_294_967_296.0;
+            let threshold = scaled as u32;
+            let draw = self.next_u32();
+            if draw != threshold {
+                return draw < threshold;
+            }
+            probability = (scaled - f64::from(threshold)) as f32;
+            if probability == 0.0 {
+                return false;
+            }
+        }
+    }
+
     /// Returns two consecutive scalar samples.
     fn next_2d(&mut self) -> [f32; 2] {
         [self.next_1d(), self.next_1d()]
@@ -27,12 +57,16 @@ impl IndependentSampler {
 
 impl Sampler for IndependentSampler {
     fn next_1d(&mut self) -> f32 {
+        unit_float(self.next_u32())
+    }
+
+    fn next_u32(&mut self) -> u32 {
         let state = self.state;
         self.state = state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         let bits = (((state >> 18) ^ state) >> 27) as u32;
-        unit_float(bits.rotate_right((state >> 59) as u32))
+        bits.rotate_right((state >> 59) as u32)
     }
 }
 
@@ -63,8 +97,12 @@ impl SobolSampler {
 
 impl Sampler for SobolSampler {
     fn next_1d(&mut self) -> f32 {
+        unit_float(self.next_u32())
+    }
+
+    fn next_u32(&mut self) -> u32 {
         let Some(directions) = DIRECTIONS.get(self.dimension) else {
-            return self.fallback.next_1d();
+            return self.fallback.next_u32();
         };
         let seed = mix(self.seed.wrapping_add(self.dimension as u64)) as u32;
         self.dimension += 1;
@@ -74,7 +112,7 @@ impl Sampler for SobolSampler {
             value ^= directions[index.trailing_zeros() as usize];
             index &= index - 1;
         }
-        unit_float(owen_scramble(value, seed))
+        owen_scramble(value, seed)
     }
 }
 
@@ -163,6 +201,35 @@ const fn direction_numbers() -> [[u32; 32]; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bernoulli_resolves_probabilities_below_float_sample_resolution() {
+        struct Draws(std::array::IntoIter<u32, 5>);
+
+        impl Sampler for Draws {
+            fn next_1d(&mut self) -> f32 {
+                unit_float(self.next_u32())
+            }
+
+            fn next_u32(&mut self) -> u32 {
+                self.0.next().unwrap()
+            }
+        }
+
+        for (probability, bits, expected, remaining) in [
+            (0.5, [1 << 31, 0, 0, 0, 0], false, 4),
+            (2.0_f32.powi(-25), [127, 0, 0, 0, 0], true, 4),
+            (2.0_f32.powi(-25), [128, 0, 0, 0, 0], false, 4),
+            (f32::from_bits(1), [0, 0, 0, 0, 2047], true, 0),
+            (f32::from_bits(1), [0, 0, 0, 0, 2048], false, 0),
+            (0.0, [0; 5], false, 5),
+            (1.0, [u32::MAX; 5], true, 5),
+        ] {
+            let mut sampler = Draws(bits.into_iter());
+            assert_eq!(sampler.bernoulli(probability), expected);
+            assert_eq!(sampler.0.len(), remaining);
+        }
+    }
 
     #[test]
     fn streams_are_reproducible_and_half_open() {

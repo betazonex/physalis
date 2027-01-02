@@ -44,14 +44,20 @@ the pixel sampling loop with recorded re-traces.
 OpenPBR emission converts luminance to radiance at 683 lumens per watt. A
 present surface emits on both sides through one coat and fuzz transmission leg.
 The compiled scene samples placed emissive triangles by world-space area times
-their uncoated luminance and opacity. The distribution occupies one light
+their uncoated luminance and opacity. At extreme power ratios the distribution
+mixes in uniform triangle selection so visible low-power emitters remain
+practical to sample. The resulting discrete bin masses are shared by
+next-event estimation and hit-side MIS. The distribution occupies one light
 selection slot alongside explicit emitters and the environment. Direct
 emitter hits and next-event estimation use the same shading frame and
 solid-angle density for MIS.
 
 Camera and scattering rays sample geometry opacity before shading. An absent
-surface leaves throughput and scatter depth unchanged. Direct light sampling
-integrates emitter opacity and shadow transmittance deterministically.
+surface leaves throughput and scatter depth unchanged. Traversal resumes with
+an exclusive double-precision hit parameter and a stable triangle order.
+Direct light sampling integrates emitter opacity and shadow transmittance
+deterministically. At coplanar endpoints, explicit area lights take precedence
+over meshes using the triangle planes to resolve differences in ray parameters.
 All-hole shadow paths use ordinary emitter MIS. Paths with at least one
 straight-through thin-sheet delta use unit weight for direct light sampling
 from the preceding continuous vertex, within the remaining scatter budget.

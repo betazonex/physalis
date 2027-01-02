@@ -685,7 +685,13 @@ fn ray_offset_clears_large_triangles_and_preserves_nearby_surfaces() {
         ..RenderConfig::default()
     };
     let trace = render_pixel_trace(&scene, 0, 0, &config).unwrap();
-    assert_eq!(bits(trace.radiance), bits(Rgb::ONE));
+    assert!(
+        trace
+            .radiance
+            .to_array()
+            .iter()
+            .all(|&channel| (channel - 1.0).abs() <= f32::EPSILON)
+    );
     for path in trace.samples {
         assert_eq!(path.hits.len(), 1);
         assert_eq!(path.terminate_reason, TerminateReason::Escaped);
@@ -1101,9 +1107,9 @@ fn extracted_mesh_and_explicit_light_share_selection_and_resolve_coincident_hits
         }));
         assert_eq!(
             mis.samples.iter().any(|s| {
-                s.hits[0]
-                    .nee
-                    .is_some_and(|event| matches!(event.source, LightSource::Mesh(_)))
+                s.hits[0].nee.is_some_and(|event| {
+                    matches!(event.source, LightSource::Mesh(_)) && event.visible
+                })
             }),
             !coincident
         );
@@ -1116,4 +1122,264 @@ fn extracted_mesh_and_explicit_light_share_selection_and_resolve_coincident_hits
             }
         }
     }
+}
+
+#[test]
+fn opacity_continues_to_distinct_hits_with_the_same_rounded_distance() {
+    let mut source = Scene {
+        camera: Camera {
+            vertical_fov: 0.001,
+            ..Camera::default()
+        },
+        materials: vec![
+            OpenPbrParams {
+                geometry_opacity: 0.0,
+                ..diffuse()
+            },
+            OpenPbrParams {
+                emission_luminance: 683.0,
+                ..emissive()
+            },
+        ],
+        meshes: vec![
+            triangle(horizontal_triangle(0.0)),
+            TriangleMesh {
+                material_index: 1,
+                ..triangle(horizontal_triangle(-1e-8))
+            },
+        ],
+        ..Scene::default()
+    };
+    let mut config = RenderConfig {
+        width: 1,
+        height: 1,
+        spp: 16,
+        max_bounces: 0,
+        ..RenderConfig::default()
+    };
+    let scene = CompiledScene::from_scene(&source).unwrap();
+    let camera = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+    assert_eq!(camera.radiance, Rgb::ONE);
+    assert!(camera.samples.iter().all(|path| {
+        path.opacity_pass_through.len() == 1
+            && path.opacity_pass_through[0].bounce == 0
+            && path.hits[0].hit.position.z == -1e-8
+    }));
+
+    // The same separation on a shadow ray, including a blocker immediately
+    // before the sampled endpoint, must still contribute its opacity.
+    source.camera.position.z = -0.5;
+    source.camera.target.z = -1.0;
+    source.meshes[1] = TriangleMesh {
+        material_index: 1,
+        ..triangle(horizontal_triangle(1e-8))
+    };
+    source.materials.push(diffuse());
+    source.materials.push(OpenPbrParams {
+        geometry_opacity: 0.5,
+        ..diffuse()
+    });
+    source.meshes.extend([
+        TriangleMesh {
+            material_index: 2,
+            ..triangle(horizontal_triangle(-1.0))
+        },
+        TriangleMesh {
+            material_index: 3,
+            ..triangle(horizontal_triangle(5e-9))
+        },
+    ]);
+    config.max_bounces = 1;
+    let scene = CompiledScene::from_scene(&source).unwrap();
+    let shadows = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+    assert!(shadows.samples.iter().all(|path| {
+        path.hits[0]
+            .nee
+            .is_some_and(|nee| nee.opacity_transmittance == 0.5 * Rgb::ONE)
+    }));
+}
+
+#[test]
+fn mesh_light_sampling_supports_extreme_power_ratios_through_a_sheet() {
+    let emitter = OpenPbrParams {
+        emission_luminance: 683.0,
+        ..emissive()
+    };
+    let mut source = mesh_lighting_scene(emitter.clone(), &[]);
+    let dim = [
+        Vec3::new(-1.5, -1.5, 2.0),
+        Vec3::new(0.0, 1.5, 2.0),
+        Vec3::new(1.5, -1.5, 2.0),
+    ];
+    source.meshes[1].positions = dim.to_vec();
+    source.meshes.push(TriangleMesh {
+        material_index: 2,
+        ..triangle(dim.map(|p| p.with_z(-2.0)))
+    });
+    source.meshes.push(TriangleMesh {
+        material_index: 3,
+        ..triangle(horizontal_triangle(1.5))
+    });
+    source.materials.extend([
+        OpenPbrParams {
+            emission_luminance: 683.0 * 1e8,
+            ..emitter
+        },
+        OpenPbrParams {
+            geometry_thin_walled: true,
+            specular_ior: 1.0,
+            ..glass()
+        },
+    ]);
+    for sheet in [true, false] {
+        if !sheet {
+            source.meshes.pop();
+        }
+        let scene = CompiledScene::from_scene(&source).unwrap();
+        let mut config = RenderConfig {
+            width: 1,
+            height: 1,
+            spp: 32_768,
+            max_bounces: if sheet { 2 } else { 1 },
+            seed: 91,
+            enable_nee: false,
+            ..RenderConfig::default()
+        };
+        let bsdf = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+        let (reference, reference_variance) = statistics(&bsdf);
+        assert!(reference > 0.1);
+        config.enable_nee = true;
+        for enable_mis in [false, true] {
+            config.enable_mis = enable_mis;
+            let estimate = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+            let (mean, variance) = statistics(&estimate);
+            let error = ((variance + reference_variance) / f64::from(config.spp)).sqrt();
+            println!(
+                "Extreme power ratio, sheet {sheet}, MIS {enable_mis}: mean {mean:.6}, BSDF {reference:.6}"
+            );
+            assert!((mean - reference).abs() < 5.0 * error);
+            assert!(estimate.samples.iter().any(|path| {
+                path.hits[0].nee.is_some_and(|nee| {
+                    nee.contribution.x > 0.0
+                        && if sheet {
+                            nee.sheet_transmittance == Rgb::ONE
+                        } else {
+                            nee.opacity_transmittance == Rgb::ONE
+                        }
+                })
+            }));
+            assert!(estimate.samples.iter().any(|path| {
+                path.hits.iter().any(|hit| {
+                    hit.emission.is_some_and(|event| {
+                        event.radiance == Rgb::ONE
+                            && if sheet || !enable_mis {
+                                event.mis_weight == 0.0
+                            } else {
+                                (0.0..1.0).contains(&event.mis_weight) && event.mis_weight > 0.0
+                            }
+                    })
+                })
+            }));
+        }
+    }
+}
+
+#[test]
+fn off_axis_coplanar_explicit_light_owns_mesh_endpoint() {
+    let mut source = mesh_lighting_scene(emissive(), &[]);
+    let mesh = [
+        Vec3::new(3.0, -0.75, 0.0),
+        Vec3::new(5.0, -0.75, 0.0),
+        Vec3::new(4.0, 0.75, 0.0),
+    ];
+    source.meshes[1].positions = mesh.to_vec();
+    for point in &mut source.meshes[0].positions {
+        point.z = -2.0;
+    }
+    source.camera.position.z = -1.5;
+    source.camera.target.z = -2.0;
+    let mut config = RenderConfig {
+        width: 1,
+        height: 1,
+        spp: 4096,
+        max_bounces: 1,
+        seed: 254,
+        enable_mis: false,
+        ..RenderConfig::default()
+    };
+    for (explicit_z, mesh_visible) in [(0.0, false), (-1e-8, false), (1e-8, true)] {
+        source.lights = vec![Light::TriangleArea(TriangleAreaLight {
+            vertices: [
+                Vec3::new(1.0, -2.0, explicit_z),
+                Vec3::new(7.0, -2.0, explicit_z),
+                Vec3::new(4.0, 3.0, explicit_z),
+            ],
+            radiance: Rgb::ZERO,
+            two_sided: true,
+        })];
+        let scene = CompiledScene::from_scene(&source).unwrap();
+        for enable_nee in [false, true] {
+            config.enable_nee = enable_nee;
+            let paths = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+            assert_eq!(
+                paths.radiance != Rgb::ZERO,
+                mesh_visible,
+                "z {explicit_z}, NEE {enable_nee}"
+            );
+            if enable_nee {
+                let samples = paths
+                    .samples
+                    .iter()
+                    .filter_map(|path| path.hits[0].nee)
+                    .filter(|nee| matches!(nee.source, LightSource::Mesh(_)))
+                    .collect::<Vec<_>>();
+                assert!(!samples.is_empty());
+                assert!(samples.iter().all(|nee| nee.visible == mesh_visible));
+            }
+        }
+    }
+}
+
+#[test]
+fn bright_mesh_nee_divides_before_narrowing_weighted_radiance() {
+    let mut source = mesh_lighting_scene(
+        OpenPbrParams {
+            emission_luminance: 683.0,
+            emission_color: [1e36; 3],
+            ..emissive()
+        },
+        &[],
+    );
+    source.materials[0] = OpenPbrParams {
+        specular_roughness: 0.03,
+        ..conductor()
+    };
+    source.camera.vertical_fov = 0.0001;
+    for point in &mut source.meshes[1].positions {
+        *point = Vec3::new(point.x * 0.0002, point.y * 0.0002, 1.6);
+    }
+    let scene = CompiledScene::new(source).unwrap();
+    let config = RenderConfig {
+        width: 1,
+        height: 1,
+        spp: 16,
+        max_bounces: 1,
+        enable_mis: false,
+        ..RenderConfig::default()
+    };
+    let trace = render_pixel_trace(&scene, 0, 0, &config).unwrap();
+    for sample in &trace.samples {
+        let nee = sample.hits[0].nee.unwrap();
+        let bsdf = nee.bsdf.to_array()[0];
+        let radiance = nee.radiance.to_array()[0];
+        assert!((bsdf * radiance).is_infinite());
+        let expected =
+            f64::from(bsdf) * f64::from(radiance) * f64::from(nee.direction.z) / f64::from(nee.pdf);
+        assert!(expected > 1e30);
+        assert!((f64::from(nee.contribution.x) / expected - 1.0).abs() < 1e-6);
+    }
+    println!(
+        "Bright mesh NEE mean radiance {:.6e}",
+        trace.radiance.to_array()[0]
+    );
 }

@@ -596,11 +596,27 @@ fn bounce_details(state: &AppState, bounce: &BounceTrace) -> Element<'static, Me
                 "Incident radiance",
                 components(nee.radiance.to_array()),
             ))
-            .push(detail("MIS weight", format!("{:.4}", nee.mis_weight)))
+            .push(detail("Hole MIS weight", format!("{:.4}", nee.mis_weight)))
+            .push(detail(
+                "Hole transmittance",
+                components(nee.opacity_transmittance.to_array()),
+            ))
+            .push(detail(
+                "Sheet transmittance",
+                components(nee.sheet_transmittance.to_array()),
+            ))
             .push(detail(
                 "Contribution",
                 components(nee.contribution.to_array()),
             ));
+        if nee
+            .sheet_transmittance
+            .to_array()
+            .iter()
+            .any(|&channel| channel > 0.0)
+        {
+            details = details.push(detail("Sheet MIS weight", "1.0000"));
+        }
     } else {
         details = details.push(
             text("No light sample at this bounce.")
