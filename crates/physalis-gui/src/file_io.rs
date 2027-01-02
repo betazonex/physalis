@@ -10,6 +10,10 @@ use iced::futures::future::BoxFuture;
 use physalis_bsdf::OpenPbrParams;
 use physalis_gui::render_worker::FrameSnapshot;
 use physalis_math::Rgb;
+use physalis_mtlx::{
+    ExportOptions, MAX_DOCUMENT_BYTES, MtlxError, MtlxMaterial, ParseOptions,
+    export_openpbr_with_options, parse_openpbr_with_options,
+};
 use physalis_render::Framebuffer;
 use physalis_scene::{Camera, Scene};
 use serde::{Deserialize, Serialize};
@@ -21,6 +25,8 @@ use crate::settings::Settings;
 pub(crate) enum FileAction {
     Open,
     Save,
+    ImportMtlx,
+    ExportMtlx,
     Exr,
     Png,
 }
@@ -30,6 +36,8 @@ impl FileAction {
         match self {
             Self::Open => "Open scene",
             Self::Save => "Save scene",
+            Self::ImportMtlx => "Import .mtlx",
+            Self::ExportMtlx => "Export .mtlx",
             Self::Exr => "Export EXR",
             Self::Png => "Export PNG",
         }
@@ -38,6 +46,7 @@ impl FileAction {
     fn extension(self) -> &'static str {
         match self {
             Self::Open | Self::Save => "json",
+            Self::ImportMtlx | Self::ExportMtlx => "mtlx",
             Self::Exr => "exr",
             Self::Png => "png",
         }
@@ -57,9 +66,12 @@ impl FileDialog for NativeDialog {
             .set_title(action.label())
             .add_filter(action.label(), &[action.extension()]);
         match action {
-            FileAction::Open => path_future(dialog.pick_file()),
+            FileAction::Open | FileAction::ImportMtlx => path_future(dialog.pick_file()),
             FileAction::Save => {
                 path_future(dialog.set_file_name("scene.physalis.json").save_file())
+            }
+            FileAction::ExportMtlx => {
+                path_future(dialog.set_file_name("material.mtlx").save_file())
             }
             FileAction::Exr => path_future(dialog.set_file_name("render.exr").save_file()),
             FileAction::Png => path_future(dialog.set_file_name("render.png").save_file()),
@@ -81,6 +93,31 @@ fn path_future(
     Box::pin(async move { selection.await.map(|file| file.path().to_path_buf()) })
 }
 
+fn mtlx_names_from_path(path: &Path, material_index: usize) -> (String, String) {
+    let raw = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default();
+    let mut sanitized = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            sanitized.push(ch);
+        } else if !sanitized.ends_with('_') {
+            sanitized.push('_');
+        }
+    }
+    let trimmed = sanitized.trim_matches('_');
+    let material_name = if trimmed.is_empty() {
+        format!("Material_{}", material_index + 1)
+    } else if trimmed.as_bytes()[0].is_ascii_digit() {
+        format!("M_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    let shader_name = format!("SR_{material_name}");
+    (material_name, shader_name)
+}
+
 pub(crate) enum FileJob {
     Open(Settings),
     Save {
@@ -88,6 +125,13 @@ pub(crate) enum FileJob {
         materials: Vec<OpenPbrParams>,
         camera: Camera,
         settings: Settings,
+    },
+    ImportMtlx {
+        material_index: usize,
+    },
+    ExportMtlx {
+        material: OpenPbrParams,
+        material_index: usize,
     },
     Export {
         frame: Arc<FrameSnapshot>,
@@ -101,6 +145,8 @@ impl FileJob {
         match self {
             Self::Open(_) => FileAction::Open,
             Self::Save { .. } => FileAction::Save,
+            Self::ImportMtlx { .. } => FileAction::ImportMtlx,
+            Self::ExportMtlx { .. } => FileAction::ExportMtlx,
             Self::Export { action, .. } => *action,
         }
     }
@@ -121,7 +167,8 @@ impl FileJob {
         let action = self.action();
         // Keep the dialog's selected destination so its overwrite confirmation applies.
         let extension = action.extension();
-        if action != FileAction::Open
+        let is_pick = matches!(action, FileAction::Open | FileAction::ImportMtlx);
+        if !is_pick
             && !path
                 .extension()
                 .is_some_and(|actual| actual.eq_ignore_ascii_case(extension))
@@ -168,6 +215,55 @@ impl FileJob {
                 replace_file(path, |file| Ok(file.write_all(text.as_bytes())?))
                     .map_err(|error| format!("{filename}: {error}"))?;
                 FileOutcome::Written(format!("Saved {filename}"))
+            }
+            Self::ImportMtlx { material_index } => {
+                let metadata =
+                    fs::metadata(path).map_err(|error| format!("{filename}: {error}"))?;
+                let size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+                if size > MAX_DOCUMENT_BYTES {
+                    return Ok(FileOutcome::MtlxFailed {
+                        filename: filename.into_owned(),
+                        error: MtlxError::DocumentTooLarge {
+                            size,
+                            limit: MAX_DOCUMENT_BYTES,
+                        },
+                    });
+                }
+                let text =
+                    fs::read_to_string(path).map_err(|error| format!("{filename}: {error}"))?;
+                match parse_openpbr_with_options(&text, &ParseOptions::default()) {
+                    Ok(material) => FileOutcome::ImportedMtlx(Arc::new(ImportedMtlx {
+                        filename: filename.into_owned(),
+                        material_index,
+                        material,
+                    })),
+                    Err(error) => FileOutcome::MtlxFailed {
+                        filename: filename.into_owned(),
+                        error,
+                    },
+                }
+            }
+            Self::ExportMtlx {
+                material,
+                material_index,
+            } => {
+                let (material_name, shader_name) = mtlx_names_from_path(path, material_index);
+                let options = ExportOptions {
+                    material_name,
+                    shader_name,
+                    ..ExportOptions::default()
+                };
+                match export_openpbr_with_options(&material, &options) {
+                    Ok(xml) => {
+                        replace_file(path, |file| Ok(file.write_all(xml.as_bytes())?))
+                            .map_err(|error| format!("{filename}: {error}"))?;
+                        FileOutcome::Written(format!("Exported {filename}"))
+                    }
+                    Err(error) => FileOutcome::MtlxFailed {
+                        filename: filename.into_owned(),
+                        error,
+                    },
+                }
             }
             Self::Export {
                 frame,
@@ -270,8 +366,10 @@ fn replace_file(
 pub(crate) enum FileOutcome {
     Cancelled,
     Failed(String),
+    MtlxFailed { filename: String, error: MtlxError },
     Written(String),
     Opened(Arc<Opened>),
+    ImportedMtlx(Arc<ImportedMtlx>),
 }
 
 pub(crate) struct Opened {
@@ -279,6 +377,12 @@ pub(crate) struct Opened {
     pub(crate) scene: Arc<Scene>,
     pub(crate) settings: Settings,
     pub(crate) prepared: Prepared,
+}
+
+pub(crate) struct ImportedMtlx {
+    pub(crate) filename: String,
+    pub(crate) material_index: usize,
+    pub(crate) material: MtlxMaterial,
 }
 
 #[cfg(test)]

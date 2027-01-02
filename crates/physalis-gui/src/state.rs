@@ -2,20 +2,23 @@ use std::fmt;
 use std::sync::Arc;
 
 use iced::{Subscription, Task, widget::canvas};
-use physalis_bsdf::{OpenPbrBsdf, OpenPbrParams};
+use physalis_bsdf::{LobeKind, OpenPbrBsdf, OpenPbrParams};
 use physalis_gui::render_worker::{FrameSnapshot, RenderUpdate, RenderWorker};
 use physalis_gui::trace_worker::{INSPECT_SPP, TraceRequest, TraceUpdate, TraceWorker};
+use physalis_mtlx::{MtlxError, MtlxWarning};
 use physalis_render::{PixelTrace, RenderConfig, SamplerKind};
 use physalis_scene::{Camera, Scene, presets};
 
 use crate::camera_controller::CameraController;
 use crate::comparison::{Comparison, ComparisonMode, SnapshotMetadata};
-use crate::diagnostics_plots::{Curve, PolarOptions};
+use crate::diagnostics_plots::{Curve, FurnaceOptions, PolarOptions};
 use crate::diagnostics_worker::{DiagnosticsUpdate, DiagnosticsWorker, FurnaceData, PolarData};
 use crate::file_io::{FileAction, FileDialog, FileJob, FileOutcome};
 use crate::glass_geometry::{SceneLines, Vertex, path_lines};
 use crate::glass_viewport::GlassView;
-use crate::material::{Compiler, Parameter, Prepared, QuickPreset};
+use crate::material::{
+    Compiler, MaterialSection, MaterialSections, Parameter, Prepared, QuickPreset,
+};
 use crate::render_canvas::{EXPOSURE_RANGE, Gesture, InteractionMode};
 use crate::settings::{Number, NumberInputs, Settings};
 use crate::shortcuts::{self, Shortcut};
@@ -109,21 +112,26 @@ pub(crate) enum Message {
     CosineWeighted(bool),
     LogRadialScale(bool),
     LobeVisible(Curve, bool),
+    FurnaceLobeVisible(LobeKind, bool),
     Exposure(f32),
     SelectPreset(ScenePreset),
     SelectMaterial(usize),
+    ToggleMaterialSection(MaterialSection),
     EditMaterial(Parameter, f32),
+    EditMaterialThinWalled(bool),
     MaterialPreset(QuickPreset),
     ResetMaterial,
     Compiled(u64, Result<Prepared, String>),
     Nee(bool),
     Mis(bool),
+    SssGuiding(bool),
     Multiscatter(bool),
     Sampler(SamplerKind),
     NumberInput(Number, String),
     ApplyNumbers,
     File(FileAction),
     FileCompleted(FileOutcome),
+    DismissMtlxWarnings,
     TogglePause,
     Restart,
     InteractionMode(InteractionMode),
@@ -192,9 +200,14 @@ pub(crate) struct AppState {
     pub(crate) preset: Option<ScenePreset>,
     pub(crate) materials: Vec<OpenPbrParams>,
     pub(crate) active_material: Option<usize>,
+    pub(crate) material_sections: MaterialSections,
     pub(crate) file_status: Option<String>,
+    pub(crate) file_status_is_error: bool,
+    pub(crate) mtlx_warnings: Vec<MtlxWarning>,
+    pub(crate) mtlx_error: Option<MtlxError>,
     pub(crate) settings_error: Option<String>,
     pub(crate) polar_options: PolarOptions,
+    pub(crate) furnace_options: FurnaceOptions,
     pub(crate) polar: Option<Arc<PolarData>>,
     pub(crate) furnace: Option<Arc<FurnaceData>>,
     pub(crate) polar_cache: canvas::Cache,
@@ -252,9 +265,14 @@ impl AppState {
             preset: None,
             materials: Vec::new(),
             active_material: None,
+            material_sections: MaterialSections::default(),
             file_status: None,
+            file_status_is_error: false,
+            mtlx_warnings: Vec::new(),
+            mtlx_error: None,
             settings_error: None,
             polar_options: PolarOptions::default(),
+            furnace_options: FurnaceOptions::default(),
             polar: None,
             furnace: None,
             polar_cache: canvas::Cache::new(),
@@ -423,6 +441,12 @@ impl AppState {
                     self.polar_cache.clear();
                 }
             }
+            Message::FurnaceLobeVisible(lobe, visible) => {
+                if self.furnace_options.visible(lobe) != visible {
+                    self.furnace_options.set_visible(lobe, visible);
+                    self.furnace_cache.clear();
+                }
+            }
             Message::Exposure(exposure) => {
                 if exposure.is_finite() {
                     let exposure = exposure.clamp(*EXPOSURE_RANGE.start(), *EXPOSURE_RANGE.end());
@@ -439,8 +463,12 @@ impl AppState {
                     self.refresh_diagnostics(false);
                 }
             }
+            Message::ToggleMaterialSection(section) => self.material_sections.toggle(section),
             Message::EditMaterial(field, value) => {
                 self.edit_material(|params, _| field.set(params, value));
+            }
+            Message::EditMaterialThinWalled(thin_walled) => {
+                self.edit_material(|params, _| params.geometry_thin_walled = thin_walled);
             }
             Message::MaterialPreset(preset) => {
                 self.edit_material(|params, _| *params = preset.params());
@@ -467,6 +495,10 @@ impl AppState {
                 enable_mis,
                 ..self.settings.config
             }),
+            Message::SssGuiding(enable_sss_guiding) => self.set_config(RenderConfig {
+                enable_sss_guiding,
+                ..self.settings.config
+            }),
             Message::Sampler(sampler_kind) => self.set_config(RenderConfig {
                 sampler_kind,
                 ..self.settings.config
@@ -490,6 +522,7 @@ impl AppState {
             },
             Message::File(action) => return self.begin_file(action),
             Message::FileCompleted(outcome) => self.complete_file(outcome),
+            Message::DismissMtlxWarnings => self.mtlx_warnings.clear(),
             Message::TogglePause => self.set_paused(!self.paused),
             Message::Restart => {
                 if self.compiler.prepared.is_none() && !self.compiler.pending {
@@ -579,6 +612,8 @@ impl AppState {
         self.preset = preset;
         self.materials.clone_from(&source.materials);
         self.active_material = (!self.materials.is_empty()).then_some(0);
+        self.mtlx_warnings.clear();
+        self.mtlx_error = None;
         self.camera = CameraController::new(source.camera);
         self.camera
             .sync_resolution(self.settings.config.width, self.settings.config.height);
@@ -832,9 +867,33 @@ impl AppState {
                 camera: self.camera.camera(),
                 settings: self.settings,
             },
+            FileAction::ImportMtlx => {
+                let Some(material_index) = self.active_material else {
+                    self.file_status = Some("No active material to import into.".into());
+                    self.file_status_is_error = true;
+                    return None;
+                };
+                FileJob::ImportMtlx { material_index }
+            }
+            FileAction::ExportMtlx => {
+                let Some((material_index, material)) = self.active_material.and_then(|index| {
+                    self.materials
+                        .get(index)
+                        .map(|params| (index, params.clone()))
+                }) else {
+                    self.file_status = Some("No active material to export.".into());
+                    self.file_status_is_error = true;
+                    return None;
+                };
+                FileJob::ExportMtlx {
+                    material,
+                    material_index,
+                }
+            }
             FileAction::Exr | FileAction::Png => {
                 let Some(frame) = self.current_frame().cloned() else {
                     self.file_status = Some("No frame is available for the current render.".into());
+                    self.file_status_is_error = true;
                     return None;
                 };
                 FileJob::Export {
@@ -845,6 +904,8 @@ impl AppState {
             }
         };
         self.file_status = Some(format!("{}…", action.label()));
+        self.file_status_is_error = false;
+        self.mtlx_error = None;
         self.file_active = Some((action, self.document_revision));
         Some(job)
     }
@@ -853,10 +914,26 @@ impl AppState {
         let Some((action, revision)) = self.file_active.take() else {
             return;
         };
+        self.file_status_is_error = false;
         self.file_status = Some(match outcome {
             FileOutcome::Cancelled => format!("{} cancelled", action.label()),
-            FileOutcome::Failed(error) => format!("{} failed · {error}", action.label()),
-            FileOutcome::Written(status) => status,
+            FileOutcome::Failed(error) => {
+                self.file_status_is_error = true;
+                format!("{} failed · {error}", action.label())
+            }
+            FileOutcome::MtlxFailed { filename, error } => {
+                self.file_status_is_error = true;
+                let summary = format!("{} failed · {filename}: {error}", action.label());
+                self.mtlx_error = Some(error);
+                summary
+            }
+            FileOutcome::Written(status) => {
+                self.mtlx_error = None;
+                if action == FileAction::ExportMtlx {
+                    self.mtlx_warnings.clear();
+                }
+                status
+            }
             FileOutcome::Opened(_) if revision != self.document_revision => {
                 "Open scene superseded by document edits".into()
             }
@@ -870,6 +947,33 @@ impl AppState {
                     Some(opened.prepared.clone()),
                 );
                 format!("Opened {}", opened.filename)
+            }
+            FileOutcome::ImportedMtlx(imported)
+                if revision != self.document_revision
+                    || imported.material_index >= self.materials.len() =>
+            {
+                "Import .mtlx superseded by document edits".into()
+            }
+            FileOutcome::ImportedMtlx(imported) => {
+                self.materials[imported.material_index] = imported.material.params.clone();
+                self.mtlx_warnings = imported.material.warnings.clone();
+                self.mtlx_error = None;
+                self.invalidate_materials();
+                let warning_count = self.mtlx_warnings.len();
+                if warning_count == 0 {
+                    format!(
+                        "Imported {} from {}",
+                        imported.material.display_name(),
+                        imported.filename
+                    )
+                } else {
+                    format!(
+                        "Imported {} from {} ({warning_count} warning{})",
+                        imported.material.display_name(),
+                        imported.filename,
+                        if warning_count == 1 { "" } else { "s" }
+                    )
+                }
             }
         });
     }

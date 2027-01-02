@@ -1,7 +1,7 @@
 use physalis_bsdf::LobeKind;
 use physalis_gui::gpu_bytes::{ALIGNMENT, pack_vec4};
 use physalis_math::{Mat4, Vec3};
-use physalis_render::{PixelTrace, SampleTrace};
+use physalis_render::{Nee, PixelTrace, SampleTrace, VolumeTrace};
 use physalis_scene::{Light, Scene, TriangleMesh};
 
 const WIRE: [f32; 3] = [0.42, 0.59, 0.73];
@@ -12,6 +12,10 @@ const EMITTER: [f32; 3] = [1.0, 0.90, 0.45];
 const OCCLUDED: [f32; 3] = [1.0, 0.24, 0.22];
 const GEOMETRIC: [f32; 3] = [0.47, 0.83, 0.41];
 const SHADING: [f32; 3] = [0.79, 0.97, 0.56];
+pub(crate) const DWIVEDI_GUIDED: [f32; 3] = [1.0, 0.38, 0.68];
+pub(crate) const EMISSIVE_HIT: [f32; 3] = [1.0, 0.95, 0.35];
+pub(crate) const OPACITY_PASS: [f32; 3] = [0.72, 0.94, 0.98];
+pub(crate) const SSS_EXIT: [f32; 3] = [0.18, 0.95, 0.72];
 
 #[derive(Debug)]
 pub(crate) struct Vertex {
@@ -55,6 +59,31 @@ fn cross(lines: &mut Lines, center: Vec3, radius: f32, rgb: [f32; 3], alpha: f32
             rgb,
             alpha,
         );
+    }
+}
+
+fn diamond(lines: &mut Lines, center: Vec3, radius: f32, rgb: [f32; 3], alpha: f32) {
+    let px = center + Vec3::X * radius;
+    let nx = center - Vec3::X * radius;
+    let py = center + Vec3::Y * radius;
+    let ny = center - Vec3::Y * radius;
+    let pz = center + Vec3::Z * radius;
+    let nz = center - Vec3::Z * radius;
+    for (a, b) in [
+        (px, py),
+        (py, nx),
+        (nx, ny),
+        (ny, px),
+        (pz, px),
+        (pz, nx),
+        (pz, py),
+        (pz, ny),
+        (nz, px),
+        (nz, nx),
+        (nz, py),
+        (nz, ny),
+    ] {
+        line(lines, a, b, rgb, alpha);
     }
 }
 
@@ -171,6 +200,47 @@ pub(crate) fn path_lines(
     lines
 }
 
+fn draw_nee(lines: &mut Lines, origin: Vec3, nee: Nee, alpha: f32, scale: f32) {
+    let end = origin + nee.direction * nee.distance.unwrap_or(scale * 0.65);
+    if nee.visible {
+        line(lines, origin, end, LIGHT, alpha);
+    } else {
+        for dash in 0..8 {
+            let a = origin.lerp(end, dash as f32 / 8.0);
+            let b = origin.lerp(end, (dash as f32 + 0.54) / 8.0);
+            line(lines, a, b, OCCLUDED, alpha);
+        }
+    }
+}
+
+fn draw_volume_vertex(
+    lines: &mut Lines,
+    start: Vec3,
+    vertex: &VolumeTrace,
+    incoming_color: [f32; 3],
+    alpha: f32,
+    scale: f32,
+) -> (Vec3, [f32; 3], Vec3) {
+    let scatter = vertex.scatter;
+    line(lines, start, scatter.position, incoming_color, alpha);
+    let next_color = volume_color(scatter.subsurface, scatter.dwivedi_guided);
+    if scatter.subsurface && scatter.dwivedi_guided {
+        diamond(
+            lines,
+            scatter.position,
+            scale * 0.014,
+            DWIVEDI_GUIDED,
+            alpha,
+        );
+    } else {
+        cross(lines, scatter.position, scale * 0.010, next_color, alpha);
+    }
+    if let Some(nee) = vertex.nee {
+        draw_nee(lines, scatter.position, nee, alpha, scale);
+    }
+    (scatter.position, next_color, scatter.direction)
+}
+
 fn sample_lines(
     lines: &mut Lines,
     sample: &SampleTrace,
@@ -192,10 +262,12 @@ fn sample_lines(
     let mut volume = sample.volume.iter().peekable();
     let mut origin = primary.origin;
     let mut color = PRIMARY;
+    let mut last_volume_dir = None;
     while let Some(vertex) = volume.next_if(|vertex| vertex.surface_hits == 0) {
-        line(lines, origin, vertex.scatter.position, color, alpha);
-        origin = vertex.scatter.position;
-        color = volume_color(vertex.scatter.subsurface);
+        let (pos, next_color, dir) = draw_volume_vertex(lines, origin, vertex, color, alpha, scale);
+        origin = pos;
+        color = next_color;
+        last_volume_dir = Some(dir);
     }
     if let Some(first) = sample.hits.first() {
         line(lines, origin, first.hit.position, color, alpha);
@@ -207,6 +279,14 @@ fn sample_lines(
             joint,
             end,
             if emission.is_some() { EMITTER } else { ESCAPED },
+            alpha,
+        );
+    } else if let Some(direction) = last_volume_dir {
+        line(
+            lines,
+            origin,
+            origin + direction * scale * 0.09,
+            color,
             alpha,
         );
     }
@@ -233,27 +313,23 @@ fn sample_lines(
         if emphasized {
             cross(lines, hit.position, tick * 0.18, PRIMARY, 1.0);
         }
+        if event.emission.is_some() {
+            diamond(lines, hit.position, tick * 0.55, EMISSIVE_HIT, alpha);
+            cross(lines, hit.position, tick * 0.35, EMISSIVE_HIT, alpha);
+        }
         if let Some(nee) = event.nee {
-            let end = hit.position + nee.direction * nee.distance.unwrap_or(scale * 0.65);
-            if nee.visible {
-                line(lines, hit.position, end, LIGHT, alpha);
-            } else {
-                for dash in 0..8 {
-                    let a = hit.position.lerp(end, dash as f32 / 8.0);
-                    let b = hit.position.lerp(end, (dash as f32 + 0.54) / 8.0);
-                    line(lines, a, b, OCCLUDED, alpha);
-                }
-            }
+            draw_nee(lines, hit.position, nee, alpha, scale);
         }
         if let Some(scatter) = event.scatter {
             let mut start = hit.position;
             let mut color = lobe_color(scatter.lobe);
             let mut direction = scatter.direction;
             while let Some(vertex) = volume.next_if(|vertex| vertex.surface_hits == index + 1) {
-                line(lines, start, vertex.scatter.position, color, alpha);
-                start = vertex.scatter.position;
-                color = volume_color(vertex.scatter.subsurface);
-                direction = vertex.scatter.direction;
+                let (pos, next_color, dir) =
+                    draw_volume_vertex(lines, start, vertex, color, alpha, scale);
+                start = pos;
+                color = next_color;
+                direction = dir;
             }
             if let Some(next) = sample.hits.get(index + 1) {
                 line(lines, start, next.hit.position, color, alpha);
@@ -272,14 +348,27 @@ fn sample_lines(
             }
         }
     }
+
+    for exit in &sample.subsurface_exits {
+        diamond(lines, exit.position, scale * 0.016, SSS_EXIT, alpha);
+    }
+
+    for pass in &sample.opacity_pass_through {
+        let pass_emphasized = selected && bounce == Some(pass.bounce as usize);
+        let pass_alpha = if pass_emphasized { 1.0 } else { alpha };
+        let pass_radius = scale * if pass_emphasized { 0.022 } else { 0.014 };
+        diamond(lines, pass.position, pass_radius, OPACITY_PASS, pass_alpha);
+    }
 }
 
-fn volume_color(subsurface: bool) -> [f32; 3] {
-    lobe_color(if subsurface {
-        LobeKind::Subsurface
+fn volume_color(subsurface: bool, dwivedi_guided: bool) -> [f32; 3] {
+    if subsurface && dwivedi_guided {
+        DWIVEDI_GUIDED
+    } else if subsurface {
+        lobe_color(LobeKind::Subsurface)
     } else {
-        LobeKind::DielectricTransmission
-    })
+        lobe_color(LobeKind::DielectricTransmission)
+    }
 }
 
 #[cfg(test)]
@@ -450,10 +539,124 @@ mod tests {
             LobeKind::SpecularReflection,
             LobeKind::Metallic,
             LobeKind::DielectricTransmission,
+            LobeKind::Coat,
+            LobeKind::Fuzz,
+            LobeKind::Subsurface,
         ]
         .map(lobe_color);
         for (index, color) in colors.iter().enumerate() {
             assert!(!colors[..index].contains(color));
         }
+        for special in [DWIVEDI_GUIDED, EMISSIVE_HIT, OPACITY_PASS, SSS_EXIT] {
+            assert!(!colors.contains(&special));
+        }
+    }
+
+    #[test]
+    fn path_geometry_renders_sss_walk_dwivedi_steps_emissive_hits_and_opacity_passes() {
+        use physalis_render::{
+            Emission, EmissionSource, MeshEmitter, OpacityPassThrough, SubsurfaceExit,
+            VolumeScatter,
+        };
+
+        let mut trace_sample = sample(0, true);
+        trace_sample.hits[0].emission = Some(Emission {
+            source: EmissionSource::Mesh(MeshEmitter {
+                mesh_index: 0,
+                primitive_index: 0,
+                instance_index: Some(1),
+            }),
+            position: Vec3::ZERO,
+            radiance: Rgb::new(4.0, 2.0, 1.0),
+            mis_weight: 0.5,
+            contribution: Rgb::new(2.0, 1.0, 0.5),
+        });
+        trace_sample.hits[0].scatter.as_mut().unwrap().lobe = LobeKind::Coat;
+        trace_sample.volume = vec![
+            VolumeTrace {
+                surface_hits: 1,
+                scatter: VolumeScatter {
+                    position: Vec3::new(0.0, 0.2, -0.3),
+                    direction: Vec3::new(0.0, 0.3, -0.2).normalize(),
+                    material_index: 0,
+                    subsurface: true,
+                    dwivedi_guided: false,
+                    pdf: 0.25,
+                    throughput: Rgb::ONE,
+                },
+                nee: None,
+                mis_weight: 1.0,
+            },
+            VolumeTrace {
+                surface_hits: 1,
+                scatter: VolumeScatter {
+                    position: Vec3::new(0.0, 0.5, -0.5),
+                    direction: Vec3::Z,
+                    material_index: 0,
+                    subsurface: true,
+                    dwivedi_guided: true,
+                    pdf: 0.4,
+                    throughput: Rgb::ONE,
+                },
+                nee: Some(Nee {
+                    source: LightSource::Light(0),
+                    direction: Vec3::Y,
+                    distance: Some(1.5),
+                    radiance: Rgb::ONE,
+                    visible: false,
+                    bsdf: Rgb::ONE,
+                    pdf: 1.0,
+                    bsdf_pdf: 1.0,
+                    is_delta: false,
+                    mis_weight: 1.0,
+                    opacity_transmittance: Rgb::ONE,
+                    sheet_transmittance: Rgb::ZERO,
+                    contribution: Vec3::ZERO,
+                }),
+                mis_weight: 1.0,
+            },
+        ];
+        trace_sample.subsurface_exits = vec![SubsurfaceExit {
+            position: Vec3::new(0.0, 0.6, 0.0),
+            material_index: 0,
+            mesh_index: 0,
+            instance_index: Some(1),
+        }];
+        trace_sample.opacity_pass_through = vec![OpacityPassThrough {
+            position: Vec3::new(0.0, 0.0, 0.5),
+            material_index: 0,
+            opacity: 0.4,
+            bounce: 0,
+        }];
+        trace_sample.miss = None;
+
+        let trace = PixelTrace {
+            x: 0,
+            y: 0,
+            radiance: Rgb::ONE,
+            samples: vec![trace_sample],
+        };
+        let lines = path_lines(&trace, 0, Some(0), false, 2.0);
+        let count_rgb = |rgb: [f32; 3]| lines.iter().filter(|v| v.color[..3] == rgb).count();
+
+        // Coat lobe outgoing segment into first volume vertex.
+        assert_eq!(count_rgb(lobe_color(LobeKind::Coat)), 2);
+        // Unguided SSS vertex cross (6 verts) + segment to second volume vertex (2 verts).
+        assert_eq!(count_rgb(lobe_color(LobeKind::Subsurface)), 8);
+        // Dwivedi-guided SSS diamond (24 verts) + outgoing stub segment (2 verts).
+        assert_eq!(count_rgb(DWIVEDI_GUIDED), 26);
+        // Volume occluded NEE produces 8 dashed segments = 16 verts.
+        assert_eq!(count_rgb(OCCLUDED), 16);
+        // Emissive mesh hit diamond (24 verts) + cross (6 verts).
+        assert_eq!(count_rgb(EMISSIVE_HIT), 30);
+        // Subsurface exit diamond (24 verts).
+        assert_eq!(count_rgb(SSS_EXIT), 24);
+        // Opacity pass-through diamond (24 verts), emphasized for bounce 0.
+        let opacity_verts: Vec<_> = lines
+            .iter()
+            .filter(|v| v.color[..3] == OPACITY_PASS)
+            .collect();
+        assert_eq!(opacity_verts.len(), 24);
+        assert!(opacity_verts.iter().all(|v| v.color[3] == 1.0));
     }
 }

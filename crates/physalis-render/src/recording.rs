@@ -139,6 +139,8 @@ pub struct VolumeScatter {
     pub material_index: usize,
     /// Whether the active medium is the solid subsurface slab.
     pub subsurface: bool,
+    /// Whether the continuation direction was sampled via Dwivedi subsurface guiding.
+    pub dwivedi_guided: bool,
     /// Phase proposal density per steradian.
     pub pdf: f32,
     /// Updated path throughput before Russian roulette.

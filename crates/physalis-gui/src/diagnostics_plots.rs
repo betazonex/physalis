@@ -345,6 +345,54 @@ pub(crate) const FURNACE_LEGEND: [(&str, Color); 4] = [
     ("Luminance", Color::from_rgb8(245, 235, 196)),
 ];
 
+pub(crate) const FURNACE_LOBE_CURVES: [LobeKind; 3] =
+    [LobeKind::Coat, LobeKind::Fuzz, LobeKind::Subsurface];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FurnaceOptions {
+    visible_lobes: [bool; 3],
+}
+
+impl Default for FurnaceOptions {
+    fn default() -> Self {
+        Self {
+            visible_lobes: [true; 3],
+        }
+    }
+}
+
+impl FurnaceOptions {
+    fn slot(lobe: LobeKind) -> Option<usize> {
+        FURNACE_LOBE_CURVES
+            .iter()
+            .position(|&candidate| candidate == lobe)
+    }
+
+    pub(crate) fn visible(self, lobe: LobeKind) -> bool {
+        Self::slot(lobe).is_some_and(|index| self.visible_lobes[index])
+    }
+
+    pub(crate) fn set_visible(&mut self, lobe: LobeKind, visible: bool) {
+        if let Some(index) = Self::slot(lobe) {
+            self.visible_lobes[index] = visible;
+        }
+    }
+}
+
+pub(crate) fn furnace_lobe_series(data: &FurnaceData, lobe: LobeKind) -> Vec<(f32, f32)> {
+    FURNACE_ANGLES_DEGREES
+        .into_iter()
+        .zip(&data.sweep.report.samples)
+        .take_while(|(angle, _)| *angle <= 90.0)
+        .map(|(angle, sample)| {
+            (
+                angle,
+                positive(sample.directional_albedo_lobes.get(lobe).luminance()),
+            )
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 struct Estimate {
     mean: f32,
@@ -426,6 +474,7 @@ impl FurnaceTransform {
 
 pub(crate) struct FurnacePlot<'a> {
     pub(crate) cache: &'a canvas::Cache,
+    pub(crate) options: FurnaceOptions,
     pub(crate) data: Option<&'a FurnaceData>,
 }
 
@@ -453,10 +502,26 @@ impl<Message> canvas::Program<Message> for FurnacePlot<'_> {
 impl FurnacePlot<'_> {
     fn draw_plot(&self, frame: &mut Frame) {
         let values: Vec<_> = self.data.into_iter().flat_map(exterior).collect();
+        let lobe_series: Vec<_> = self
+            .data
+            .map(|data| {
+                FURNACE_LOBE_CURVES
+                    .into_iter()
+                    .filter(|&lobe| self.options.visible(lobe))
+                    .map(|lobe| (lobe, furnace_lobe_series(data, lobe)))
+                    .filter(|(_, series)| series.iter().any(|&(_, value)| value > 0.0))
+                    .collect()
+            })
+            .unwrap_or_default();
         let peak = values
             .iter()
             .flat_map(|(_, channels)| channels.iter())
             .map(|e| e.upper())
+            .chain(
+                lobe_series
+                    .iter()
+                    .flat_map(|(_, series)| series.iter().map(|&(_, value)| f64::from(value))),
+            )
             .fold(1.0, f64::max);
         let Some(map) = FurnaceTransform::new(frame.size(), peak * 1.1) else {
             return;
@@ -521,6 +586,42 @@ impl FurnacePlot<'_> {
                     );
                 }
                 previous = current;
+            }
+        }
+        for (lobe, series) in &lobe_series {
+            let color = Curve::Lobe(*lobe).color();
+            let path = Path::new(|path| {
+                let mut started = false;
+                for &(angle, value) in series {
+                    if let Some(point) = map.at(angle, f64::from(value)) {
+                        if started {
+                            path.line_to(point);
+                        } else {
+                            path.move_to(point);
+                            started = true;
+                        }
+                    } else {
+                        started = false;
+                    }
+                }
+            });
+            frame.stroke(
+                &path,
+                Stroke {
+                    line_dash: canvas::LineDash {
+                        segments: &[4.0, 2.5],
+                        offset: 0,
+                    },
+                    ..Stroke::default().with_color(color).with_width(1.6)
+                },
+            );
+            for &(angle, value) in series {
+                if let Some(point) = map.at(angle, f64::from(value)) {
+                    frame.stroke(
+                        &Path::circle(point, 2.5),
+                        Stroke::default().with_color(color),
+                    );
+                }
             }
         }
     }

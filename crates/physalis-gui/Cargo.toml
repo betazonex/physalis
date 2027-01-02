@@ -20,6 +20,7 @@ iced = { version = "0.14", default-features = false, features = [
 ] }
 physalis-bsdf.workspace = true
 physalis-math.workspace = true
+physalis-mtlx.workspace = true
 physalis-render.workspace = true
 physalis-scene.workspace = true
 serde.workspace = true

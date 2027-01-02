@@ -18,7 +18,7 @@ always point to an earlier row, so the graph is acyclic.
 | `physalis-scene` | `physalis-math`, `physalis-bsdf`, `physalis-mtlx` |
 | `physalis-render` | `physalis-math`, `physalis-bsdf`, `physalis-scene` |
 | `physalis-cli` | `physalis-bsdf`, `physalis-math`, `physalis-mtlx`, `physalis-scene`, `physalis-render` |
-| `physalis-gui` | `physalis-render`, `physalis-bsdf`, `physalis-scene`, `physalis-math` |
+| `physalis-gui` | `physalis-render`, `physalis-bsdf`, `physalis-mtlx`, `physalis-scene`, `physalis-math` |
 
 `physalis-math` shares `glam` vectors, transforms, samplers, and ray types.
 `physalis-bsdf` owns serializable OpenPBR parameters that both the renderer and
