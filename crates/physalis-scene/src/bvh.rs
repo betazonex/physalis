@@ -1,4 +1,6 @@
-use physalis_math::{Aabb, DVec3, Normal3, Point3, Ray, RaySlabs, Transform, Vec2, Vec3};
+use physalis_math::{
+    Aabb, DVec3, Normal3, Point3, Ray, RaySlabs, Transform, Vec2, Vec3, next_down,
+};
 
 use crate::{MeshError, TriangleMesh};
 
@@ -37,7 +39,53 @@ pub struct Hit {
     pub instance_index: Option<usize>,
     /// Whether the winding normal faces the ray.
     pub front_face: bool,
+    triangle_positions: [Point3; 3],
 }
+
+impl Hit {
+    /// Returns whether this hit sorts before another hit from the same hierarchy and ray.
+    #[must_use]
+    pub fn precedes(self, other: Self) -> bool {
+        self.order_key() < other.order_key()
+    }
+
+    fn order_key(self) -> (f64, TriangleKey) {
+        (
+            self.t_exact,
+            (self.instance_index, self.mesh_index, self.primitive_index),
+        )
+    }
+
+    /// Tests whether the hit triangles lie in the same plane.
+    ///
+    /// The tolerance bounds arithmetic error in the scalar triple product
+    /// using the input vertices. It does not use ray distance or a world-space epsilon.
+    #[must_use]
+    pub fn is_coplanar_with(self, other: Self) -> bool {
+        fn contains(plane: [Point3; 3], points: [Point3; 3]) -> bool {
+            let [a, b, c] = plane.map(|p| p.as_dvec3());
+            let u = b - a;
+            let v = c - a;
+            let normal = u.cross(v);
+            let u = u.abs();
+            let v = v.abs();
+            let magnitude = DVec3::new(
+                u.y * v.z + u.z * v.y,
+                u.z * v.x + u.x * v.z,
+                u.x * v.y + u.y * v.x,
+            );
+            points.into_iter().all(|p| {
+                let offset = p.as_dvec3() - a;
+                normal.dot(offset).abs() <= (16.0 * f64::EPSILON) * magnitude.dot(offset.abs())
+            })
+        }
+
+        contains(self.triangle_positions, other.triangle_positions)
+            && contains(other.triangle_positions, self.triangle_positions)
+    }
+}
+
+type TriangleKey = (Option<usize>, usize, usize);
 
 /// A flat, binned surface area heuristic hierarchy over triangles.
 #[derive(Debug, Default)]
@@ -45,6 +93,21 @@ pub struct Bvh {
     nodes: Vec<Node>,
     triangles: Vec<Triangle>,
     tangents: Vec<[DVec3; 3]>,
+}
+
+/// World-space geometry and source indices of one nondegenerate BVH triangle.
+#[derive(Debug, Clone, Copy)]
+pub struct BvhTriangle {
+    /// World-space positions in winding order.
+    pub positions: [Point3; 3],
+    /// Index of the assigned material.
+    pub material_index: usize,
+    /// Index of the source mesh.
+    pub mesh_index: usize,
+    /// Index of the triangle within the source mesh.
+    pub primitive_index: usize,
+    /// Index of the instance, if explicitly placed.
+    pub instance_index: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -79,6 +142,36 @@ struct BuildPrimitive {
 }
 
 impl Bvh {
+    /// Iterates over triangles in the hierarchy's internal order.
+    pub fn triangles(&self) -> impl ExactSizeIterator<Item = BvhTriangle> + '_ {
+        self.triangles.iter().map(|triangle| BvhTriangle {
+            positions: triangle.positions,
+            material_index: triangle.material_index,
+            mesh_index: triangle.mesh_index,
+            primitive_index: triangle.primitive_index,
+            instance_index: triangle.instance_index,
+        })
+    }
+
+    /// Resolves a ray on the triangle at the given index in [Self::triangles].
+    /// This ignores other triangles and can resolve the tangent for shading a sampled emitter.
+    #[must_use]
+    pub fn hit_triangle(
+        &self,
+        index: usize,
+        ray: &Ray,
+        tangent: bool,
+    ) -> Option<(Hit, Option<Vec3>)> {
+        let triangle = self.triangles.get(index)?;
+        if !ray.is_valid() {
+            return None;
+        }
+        let intersection =
+            TriangleRay::new(ray).intersect(triangle.positions, f64::from(ray.tmax))?;
+        let tangent = tangent.then(|| self.tangent(index, intersection));
+        Some((triangle.hit(ray, intersection), tangent))
+    }
+
     /// Builds the hierarchy from meshes already positioned in world space.
     ///
     /// # Errors
@@ -164,7 +257,7 @@ impl Bvh {
     /// Returns the nearest hit on the ray's inclusive interval.
     #[must_use]
     pub fn closest_hit(&self, ray: &Ray) -> Option<Hit> {
-        let (triangle, intersection) = self.trace::<false>(ray, ray.tmax)?;
+        let (triangle, intersection) = self.trace::<false>(ray, ray.tmax, None)?;
         Some(triangle.hit(ray, intersection))
     }
 
@@ -179,33 +272,64 @@ impl Bvh {
         ray: &Ray,
         needs_tangent: impl FnOnce(usize) -> bool,
     ) -> Option<(Hit, Option<Vec3>)> {
-        let (triangle, intersection) = self.trace::<false>(ray, ray.tmax)?;
+        self.closest_hit_after(ray, None, needs_tangent)
+    }
+
+    /// Returns the first hit strictly after the cursor on the same ray.
+    ///
+    /// Use a hit from this hierarchy as the cursor. Full-precision ray parameters
+    /// and source triangle indices order distinct and exactly coincident hits.
+    #[must_use]
+    pub fn closest_hit_after(
+        &self,
+        ray: &Ray,
+        after: Option<Hit>,
+        needs_tangent: impl FnOnce(usize) -> bool,
+    ) -> Option<(Hit, Option<Vec3>)> {
+        let (triangle, intersection) =
+            self.trace::<false>(ray, ray.tmax, after.map(Hit::order_key))?;
         let tangent = needs_tangent(triangle.material_index).then(|| {
             // Trace borrows this triangle from the same array that indexes the
             // tangent buffer. Compute the index only when that buffer is needed.
             let index = (std::ptr::from_ref(triangle).addr() - self.triangles.as_ptr().addr())
                 / size_of::<Triangle>();
-            let [a, b, c] = intersection.barycentric;
-            let [p, q, r] = self.tangents[index];
-            let tangent = a * p + b * q + c * r;
-            let scale = tangent.abs().max_element();
-            if scale > 0.0 {
-                (tangent / scale).as_vec3()
-            } else {
-                Vec3::ZERO
-            }
+            self.tangent(index, intersection)
         });
         Some((triangle.hit(ray, intersection), tangent))
+    }
+
+    #[inline]
+    fn tangent(&self, index: usize, intersection: Intersection) -> Vec3 {
+        let [a, b, c] = intersection.barycentric;
+        let [p, q, r] = self.tangents[index];
+        let tangent = a * p + b * q + c * r;
+        let scale = tangent.abs().max_element();
+        if scale > 0.0 {
+            (tangent / scale).as_vec3()
+        } else {
+            Vec3::ZERO
+        }
     }
 
     /// Checks visibility up to the smaller of `max_t` and the ray's upper bound.
     #[must_use]
     pub fn any_hit(&self, ray: &Ray, max_t: f32) -> bool {
-        self.trace::<true>(ray, max_t).is_some()
+        self.trace::<true>(ray, max_t, None).is_some()
     }
 
-    fn trace<const ANY: bool>(&self, ray: &Ray, max_t: f32) -> Option<(&Triangle, Intersection)> {
-        let slabs = RaySlabs::new(ray)?;
+    fn trace<const ANY: bool>(
+        &self,
+        ray: &Ray,
+        max_t: f32,
+        after: Option<(f64, TriangleKey)>,
+    ) -> Option<(&Triangle, Intersection)> {
+        // Use a conservative bound for box pruning. Triangle ordering still
+        // uses the original interval and the exclusive double-precision cursor.
+        let slab_ray = Ray {
+            tmin: after.map_or(ray.tmin, |(t, _)| ray.tmin.max(next_down(t as f32))),
+            ..*ray
+        };
+        let slabs = RaySlabs::new(&slab_ray)?;
         let (enter, _) = slabs.intersect(self.nodes.first()?.bounds, max_t)?;
         let tmax = ray.tmax.min(max_t);
         let triangle_ray = TriangleRay::new(&Ray { tmax, ..*ray });
@@ -234,9 +358,11 @@ impl Bvh {
                         if ANY {
                             return Some((triangle, hit));
                         }
-                        if hit.t < limit
-                            || best.is_none_or(|(other, _)| triangle.key() < other.key())
-                        {
+                        let key = (hit.t_exact, triangle.key());
+                        if after.is_some_and(|cursor| key <= cursor) {
+                            continue;
+                        }
+                        if best.is_none_or(|(other, best)| key < (best.t_exact, other.key())) {
                             limit = hit.t;
                             best = Some((triangle, hit));
                         }
@@ -529,7 +655,7 @@ impl TriangleRay {
 }
 
 impl Triangle {
-    fn key(&self) -> (Option<usize>, usize, usize) {
+    fn key(&self) -> TriangleKey {
         (self.instance_index, self.mesh_index, self.primitive_index)
     }
 
@@ -578,6 +704,7 @@ impl Triangle {
             material_index: self.material_index,
             instance_index: self.instance_index,
             front_face,
+            triangle_positions: self.positions,
         }
     }
 }
@@ -593,6 +720,32 @@ mod tests {
         let frame =
             physalis_math::Onb::from_normal_and_tangent(hit.shading_normal, tangent.unwrap());
         (hit, frame)
+    }
+
+    #[test]
+    fn sampled_triangle_hit_uses_the_same_shading_frame_and_instance_as_traversal() {
+        let mesh = TriangleMesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            indices: vec![[0, 1, 2]],
+            normals: Some(vec![Vec3::Z, Vec3::new(0.25, 0.0, 1.0), Vec3::Z]),
+            tangents: Some(vec![Vec3::X, Vec3::Y, Vec3::X]),
+            ..TriangleMesh::default()
+        };
+        let transform = Transform::from_scale(Vec3::new(-2.0, 3.0, 1.0)).unwrap();
+        let bvh = Bvh::build_placed([(4, &mesh, Some(7), transform)]).unwrap();
+        let info = bvh.triangles().next().unwrap();
+        assert_eq!(info.positions, [Vec3::ZERO, -2.0 * Vec3::X, 3.0 * Vec3::Y]);
+        assert_eq!(info.mesh_index, 4);
+        assert_eq!(info.instance_index, Some(7));
+        for side in [-1.0, 1.0] {
+            let ray = Ray::new(Vec3::new(-0.8, 0.4, side), -side * Vec3::Z);
+            assert_eq!(
+                bvh.hit_triangle(0, &ray, true),
+                bvh.closest_hit_with_tangent(&ray, |_| true)
+            );
+            assert!(bvh.hit_triangle(0, &ray, true).unwrap().1.is_some());
+            assert!(bvh.hit_triangle(1, &ray, true).is_none());
+        }
     }
 
     #[test]
@@ -822,6 +975,39 @@ mod tests {
         assert_eq!(bvh.closest_hit(&extended).unwrap().t, next);
         assert!(!bvh.any_hit(&extended, 1.0));
         assert!(bvh.any_hit(&extended, next));
+    }
+
+    #[test]
+    fn cursor_orders_exact_ties_and_separate_surfaces_in_one_float_bin() {
+        let triangle = |z| TriangleMesh {
+            positions: vec![
+                Vec3::new(-1.0, -1.0, z),
+                Vec3::new(1.0, -1.0, z),
+                Vec3::new(0.0, 1.0, z),
+            ],
+            indices: vec![[0, 1, 2]],
+            ..TriangleMesh::default()
+        };
+        let bvh = Bvh::build(&[triangle(-1e-8), triangle(0.0), triangle(0.0)]).unwrap();
+        let ray = Ray::new(Vec3::Z, -Vec3::Z);
+        let first = bvh.closest_hit(&ray).unwrap();
+        let (second, _) = bvh.closest_hit_after(&ray, Some(first), |_| false).unwrap();
+        let (third, _) = bvh
+            .closest_hit_after(&ray, Some(second), |_| false)
+            .unwrap();
+        assert_eq!(
+            [first.mesh_index, second.mesh_index, third.mesh_index],
+            [1, 2, 0]
+        );
+        assert_eq!([first.t, second.t, third.t], [1.0; 3]);
+        assert_eq!(first.t_exact, second.t_exact);
+        assert!(second.t_exact < third.t_exact);
+        assert!(first.is_coplanar_with(second));
+        assert!(!first.is_coplanar_with(third));
+        assert!(
+            bvh.closest_hit_after(&ray, Some(third), |_| false)
+                .is_none()
+        );
     }
 
     #[test]

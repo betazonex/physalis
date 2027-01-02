@@ -350,6 +350,7 @@ mod tests {
                 ray: Ray::new(Vec3::Z, Vec3::NEG_Z),
             },
             hits: vec![BounceTrace {
+                emission: None,
                 hit: Hit {
                     position: Vec3::ZERO,
                     geometric_normal: Vec3::Z,
@@ -382,6 +383,8 @@ mod tests {
                     bsdf_pdf: 1.0,
                     is_delta: false,
                     mis_weight: 1.0,
+                    opacity_transmittance: Rgb::ONE,
+                    sheet_transmittance: Rgb::ZERO,
                     contribution: Vec3::ONE,
                 }),
                 subsurface: Vec::new(),
@@ -393,6 +396,7 @@ mod tests {
                 contribution: Rgb::ONE,
             }),
             emission: None,
+            opacity_pass_through: Vec::new(),
             terminate_reason: TerminateReason::Escaped,
             radiance: Rgb::ONE,
         }

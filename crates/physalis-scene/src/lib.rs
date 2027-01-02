@@ -7,7 +7,7 @@ mod light;
 mod mesh;
 pub mod presets;
 
-pub use bvh::{Bvh, Hit};
+pub use bvh::{Bvh, BvhTriangle, Hit};
 pub use camera::Camera;
 use physalis_bsdf::OpenPbrParams;
 use physalis_math::{Mat4, Point3, Transform, Vec3};

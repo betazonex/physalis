@@ -228,6 +228,8 @@ struct BareMix {
 /// The conditional sampling density integrates to one.
 #[derive(Debug, Clone)]
 pub struct OpenPbrBsdf {
+    emission: Rgb,
+    opacity: f32,
     base_color: Rgb,
     diffuse_roughness: f32,
     diffuse_weight: f32,
@@ -894,6 +896,11 @@ impl OpenPbrBsdf {
             None
         };
         let mut bsdf = Self {
+            emission: Rgb::from_array(params.emission_color.map(|channel| {
+                let radiance = f64::from(channel) * (f64::from(params.emission_luminance) / 683.0);
+                radiance.min(f64::from(f32::MAX)) as f32
+            })),
+            opacity: params.geometry_opacity,
             base_color,
             diffuse_roughness: base_diffuse_roughness,
             diffuse_weight,
@@ -1170,6 +1177,77 @@ impl OpenPbrBsdf {
         } else {
             optics.opaque_dielectric.as_ref()
         }
+    }
+
+    /// Returns uncoated linear RGB emission after converting nits to radiance.
+    #[must_use]
+    pub fn emission(&self) -> Rgb {
+        self.emission
+    }
+
+    /// Returns the probability that the entire surface is present at an intersection.
+    #[must_use]
+    pub fn opacity(&self) -> f32 {
+        self.opacity
+    }
+
+    /// Evaluates emission in a local outgoing direction, through one coat and fuzz leg.
+    /// Emission is two-sided and conditional on surface presence.
+    #[must_use]
+    pub fn coated_emission(&self, wo: Vec3) -> Rgb {
+        if self.emission == Rgb::ZERO || (self.coat.is_none() && self.fuzz.is_none()) {
+            return self.emission;
+        }
+        let Some(wo) = direction(wo) else {
+            // Evaluate the limiting grazing direction as well.
+            return wo
+                .try_normalize()
+                .map_or(Rgb::ZERO, |w| self.emission_along(w));
+        };
+        self.emission_along(wo)
+    }
+
+    fn emission_along(&self, wo: Vec3) -> Rgb {
+        let wo = wo.with_z(wo.z.abs());
+        let coat = self.coat.as_ref().map_or(Rgb::ONE, |coat| {
+            Rgb::ONE * (1.0 - coat.weight) + coat.leg_transmission(wo) * coat.weight
+        });
+        self.emission * coat * self.fuzz_survival(Side(false), wo)
+    }
+
+    /// Returns whether a thin sheet has a straight-through delta transmission lobe.
+    #[must_use]
+    pub fn has_straight_transmission(&self) -> bool {
+        self.thin.as_ref().is_some_and(|optics| {
+            optics.thin_walled && optics.transmission_continuous < 1.0 && self.transmits()
+        })
+    }
+
+    /// Evaluates the integrated straight-through delta of a present thin sheet.
+    /// This includes Fresnel, film, coat and fuzz from the same model used to scatter paths.
+    #[must_use]
+    pub fn straight_transmission(&self, wo: Vec3) -> Rgb {
+        if !self.has_straight_transmission() {
+            return Rgb::ZERO;
+        }
+        let Some(wo) = direction(wo) else {
+            return Rgb::ZERO;
+        };
+        let side = Side::new(wo);
+        let wo = side.orient(wo);
+        let evaluate = |bsdf: &Self| {
+            if !bsdf.has_straight_transmission() {
+                return Rgb::ZERO;
+            }
+            let optics = bsdf.thin.as_ref().expect("thin-walled optics");
+            let fresnel =
+                Interface::new(precise_abs_z(wo), bsdf.thin_eta(optics, side)).reflectance;
+            bsdf.delta_values(side, wo, -wo, fresnel, 1.0).transmission
+        };
+        let covered = evaluate(self);
+        self.bare_mix.as_ref().map_or(covered, |mix| {
+            evaluate(&mix.bare) * (1.0 - mix.weight) + covered * mix.weight
+        })
     }
 
     /// Returns whether the rough specular distribution uses the local tangent axes.

@@ -159,6 +159,16 @@ impl TriangleAreaLight {
             .unwrap_or(0.0)
     }
 
+    /// Returns the solid-angle density at a known intersection on this triangle.
+    #[must_use]
+    pub fn pdf_at(self, reference: Point3, point: Point3) -> f32 {
+        let delta = point.as_dvec3() - reference.as_dvec3();
+        delta.try_normalize().map_or(0.0, |direction| {
+            self.projected_pdf(direction.as_vec3(), delta.length_squared())
+                .unwrap_or(0.0)
+        })
+    }
+
     fn projected_pdf(self, direction: Vec3, distance_squared: f64) -> Option<f32> {
         let [a, b, c] = self.vertices.map(|v| v.as_dvec3());
         let cross = (b - a).cross(c - a);

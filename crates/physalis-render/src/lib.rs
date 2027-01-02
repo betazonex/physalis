@@ -17,8 +17,9 @@ pub use integrator::{
     render_tile_samples_cancellable, render_tile_samples_with_cancel_check,
 };
 pub use recording::{
-    BounceTrace, Emission, Hit, LightSource, Miss, Nee, NoOpRecorder, PathRecorder, PixelTrace,
-    PrimaryRay, SampleTrace, Scatter, Subsurface, Terminate, TerminateReason, TraceRecorder,
+    BounceTrace, Emission, EmissionSource, Hit, LightSource, MeshEmitter, Miss, Nee, NoOpRecorder,
+    OpacityPassThrough, PathRecorder, PixelTrace, PrimaryRay, SampleTrace, Scatter, Subsurface,
+    Terminate, TerminateReason, TraceRecorder,
 };
 pub use scene::CompiledScene;
 

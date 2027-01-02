@@ -146,7 +146,7 @@ openpbr_params! {
     emission_luminance: f32 = 0.0,
     /// Surface emission color in linear RGB.
     emission_color: [f32; 3] = [1.0; 3],
-    /// Fraction of the surface that is opaque.
+    /// Probability that the surface is present, independent of BSDF transmission.
     geometry_opacity: f32 = 1.0,
     /// Whether the surface represents a thin sheet.
     geometry_thin_walled: bool = false,
