@@ -467,7 +467,8 @@ fn parse_open_pbr_surface<'a>(
                                     position: Some(child_pos),
                                 });
                             }
-                            let converted = to_lin_rec709(raw_rgb, effective_cs);
+                            let converted =
+                                convert_color(raw_rgb, effective_cs, input_name, child_pos)?;
                             let (clamped, did_clamp) = clamp_reflectance(converted);
                             if did_clamp {
                                 warnings.push(MtlxWarning::new(
@@ -493,7 +494,8 @@ fn parse_open_pbr_surface<'a>(
                                     position: Some(child_pos),
                                 });
                             }
-                            let converted = to_lin_rec709(raw_rgb, effective_cs);
+                            let converted =
+                                convert_color(raw_rgb, effective_cs, input_name, child_pos)?;
                             let (clamped, did_clamp) = clamp_nonnegative(converted);
                             if did_clamp {
                                 warnings.push(MtlxWarning::new(
@@ -638,7 +640,9 @@ fn resolve_surfacematerial<'a>(
                         position: child_pos,
                     });
                 }
-                if let Some(output) = child.attribute("output") {
+                if let Some(output) = child.attribute("output")
+                    && output != "out"
+                {
                     return Err(MtlxError::UnresolvedReference {
                         target: output.to_owned(),
                         position: child_pos,
@@ -917,6 +921,26 @@ fn convert_float_unit(
     }
 }
 
+fn convert_color(
+    rgb: [f32; 3],
+    space: ColorSpace,
+    input_name: &str,
+    pos: SourcePos,
+) -> Result<[f32; 3], MtlxError> {
+    let converted = to_lin_rec709(rgb, space);
+    if converted
+        .into_iter()
+        .any(|component| !component.is_finite())
+    {
+        return Err(MtlxError::OutOfRange {
+            field: input_name.to_owned(),
+            reason: format!("{space} color conversion overflowed finite f32 range"),
+            position: Some(pos),
+        });
+    }
+    Ok(converted)
+}
+
 fn parse_colorspace(raw: &str, pos: SourcePos) -> Result<ColorSpace, MtlxError> {
     ColorSpace::from_mtlx_name(raw).ok_or_else(|| MtlxError::UnsupportedColorspace {
         colorspace: raw.to_owned(),
@@ -1071,4 +1095,56 @@ fn require_nonempty_attr<'a>(
 
 fn pos_of(doc: &Document<'_>, node: Node<'_, '_>) -> SourcePos {
     doc.text_pos_at(node.range().start).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{parse_openpbr, parse_openpbr_with_options};
+
+    #[test]
+    fn surface_material_accepts_only_the_default_shader_output() {
+        let source = r#"<materialx version="1.39">
+  <open_pbr_surface name="S" type="surfaceshader" />
+  <surfacematerial name="M" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="S" output="out" />
+  </surfacematerial>
+</materialx>"#;
+        let material = parse_openpbr_with_options(source, &ParseOptions::default()).unwrap();
+        assert_eq!(material.material_name.as_deref(), Some("M"));
+        assert_eq!(material.shader_name, "S");
+        assert!(material.warnings.is_empty());
+
+        for output in ["missing", ""] {
+            let invalid = source.replace("output=\"out\"", &format!("output=\"{output}\""));
+            assert!(matches!(
+                parse_openpbr(&invalid),
+                Err(MtlxError::UnresolvedReference {
+                    target,
+                    position: SourcePos { line: 4, column: 5 },
+                }) if target == output
+            ));
+        }
+    }
+
+    #[test]
+    fn emission_conversion_overflow_reports_input_position() {
+        for space in ["srgb_texture", "acescg"] {
+            let source = format!(
+                r#"<materialx version="1.39">
+  <open_pbr_surface name="S" type="surfaceshader">
+    <input name="emission_color" type="color3" value="3e38, 0, 0" colorspace="{space}" />
+  </open_pbr_surface>
+</materialx>"#
+            );
+            assert!(matches!(
+                parse_openpbr(&source),
+                Err(MtlxError::OutOfRange {
+                    field,
+                    reason,
+                    position: Some(SourcePos { line: 3, column: 5 }),
+                }) if field == "emission_color" && reason.contains(space)
+            ));
+        }
+    }
 }

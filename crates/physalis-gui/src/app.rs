@@ -330,6 +330,12 @@ fn glass_viewport(state: &AppState) -> Element<'_, Message> {
                 .color(rgb_color(rgb)),
         );
     }
+    legend = legend.push(
+        text("◇ SSS exit")
+            .font(fonts::MONO)
+            .size(11)
+            .color(rgb_color(SSS_EXIT)),
+    );
     let controls = container(
         column![
             selection("Match Render Camera", false, Message::MatchRenderCamera),

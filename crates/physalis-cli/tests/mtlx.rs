@@ -68,6 +68,59 @@ fn success(args: &[&str]) -> Vec<u8> {
 }
 
 #[test]
+fn material_selection_guidance_uses_the_subcommands_flag() {
+    let scratch = Scratch::new();
+    let json = scratch.path("material.json");
+    let mtlx = scratch.path("multi.mtlx");
+    let preview = scratch.path("preview.exr");
+    fs::write(
+        &json,
+        serde_json::to_vec(&OpenPbrParams::default()).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &mtlx,
+        r#"<materialx version="1.39">
+  <open_pbr_surface name="First" type="surfaceshader" />
+  <open_pbr_surface name="Second" type="surfaceshader" />
+</materialx>"#,
+    )
+    .unwrap();
+
+    let invalid_convert = cli(&["mtlx", "convert", &json, "-o", &mtlx, "--material", "First"]);
+    assert!(!invalid_convert.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid_convert.stderr)
+            .contains("--material can only be used with .mtlx files")
+    );
+
+    let invalid_furnace = cli(&["furnace", "--material", &json, "--mtlx-material", "First"]);
+    assert!(!invalid_furnace.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid_furnace.stderr)
+            .contains("--mtlx-material can only be used with .mtlx files")
+    );
+
+    for (args, flag) in [
+        (vec!["mtlx", "convert", &mtlx, "-o", &json], "--material"),
+        (vec!["render", &mtlx, "-o", &preview], "--mtlx-material"),
+        (vec!["furnace", "--material", &mtlx], "--mtlx-material"),
+        (
+            vec!["inspect-pixel", &mtlx, "--x", "0", "--y", "0"],
+            "--mtlx-material",
+        ),
+    ] {
+        let ambiguous = cli(&args);
+        assert!(!ambiguous.status.success());
+        let stderr = String::from_utf8_lossy(&ambiguous.stderr);
+        assert!(
+            stderr.contains(&format!("Use {flag} to select a material")),
+            "command {args:?} reported {stderr}"
+        );
+    }
+}
+
+#[test]
 fn mtlx_validate_and_inspect_report_metadata_warnings_and_errors() {
     let scratch = Scratch::new();
     let multi_path = scratch.path("multi.mtlx");
@@ -467,6 +520,7 @@ fn m3_gallery_native_and_materialx_renders_match() {
 
     let scratch = Scratch::new();
     let scene_path = scratch.path("m3.physalis.json");
+    let unlit_scene_path = scratch.path("m3-unlit.physalis.json");
     let mtlx = scratch.path("coated-emitter.mtlx");
     let primary = scratch.path("native.exr");
     let round_trip = scratch.path("materialx.exr");
@@ -486,6 +540,8 @@ fn m3_gallery_native_and_materialx_renders_match() {
         &scene_path,
         "--material-index",
         &slot,
+        "--material-name",
+        "CoatedEmitter",
         "-o",
         &mtlx,
     ]);
@@ -510,10 +566,19 @@ fn m3_gallery_native_and_materialx_renders_match() {
         success(&args);
     };
     render(&scene_path, &primary, &[]);
+    scene.materials[emitter].emission_luminance = 0.0;
+    fs::write(&unlit_scene_path, scene.to_json().unwrap()).unwrap();
     render(
-        &scene_path,
+        &unlit_scene_path,
         &round_trip,
-        &["--material", &mtlx, "--material-index", &slot],
+        &[
+            "--material",
+            &mtlx,
+            "--mtlx-material",
+            "CoatedEmitter",
+            "--material-index",
+            &slot,
+        ],
     );
 
     let compare = |other: &str| {
@@ -534,18 +599,13 @@ fn m3_gallery_native_and_materialx_renders_match() {
     assert_eq!(report["rmse"].as_f64(), Some(0.0));
     assert_eq!(report["mae"].as_f64(), Some(0.0));
 
-    let luminance = scene.materials[emitter].emission_luminance;
-    scene.materials[emitter].emission_luminance = 0.0;
-    fs::write(&scene_path, scene.to_json().unwrap()).unwrap();
-    render(&scene_path, &control, &[]);
+    render(&unlit_scene_path, &control, &[]);
     let diff = compare(&control);
     assert!(!diff.status.success());
     let report: Value = serde_json::from_slice(&diff.stdout).unwrap();
     assert!(report["rmse"].as_f64().unwrap() > 0.0);
     assert!(report["mae"].as_f64().unwrap() > 0.0);
 
-    scene.materials[emitter].emission_luminance = luminance;
-    fs::write(&scene_path, scene.to_json().unwrap()).unwrap();
     let furnace = |file, extra: &[&str]| {
         let mut args = vec![
             "furnace",

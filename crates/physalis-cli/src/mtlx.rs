@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File},
-    io::BufWriter,
+    io::{BufWriter, Read},
     path::{Path, PathBuf},
 };
 
@@ -107,9 +107,18 @@ pub(crate) fn is_physalis_scene_json(path: &Path) -> bool {
 }
 
 pub(crate) fn read_mtlx_file(path: &Path) -> CliResult<String> {
-    let metadata = fs::metadata(path)
-        .map_err(|error| format!("cannot read MaterialX file {}: {error}", path.display()))?;
-    let size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+    File::open(path)
+        .map_err(Into::into)
+        .and_then(read_mtlx)
+        .map_err(|error| format!("cannot read MaterialX file {}: {error}", path.display()).into())
+}
+
+fn read_mtlx(reader: impl Read) -> CliResult<String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_DOCUMENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let size = bytes.len();
     if size > MAX_DOCUMENT_BYTES {
         return Err(MtlxError::DocumentTooLarge {
             size,
@@ -117,14 +126,14 @@ pub(crate) fn read_mtlx_file(path: &Path) -> CliResult<String> {
         }
         .into());
     }
-    fs::read_to_string(path)
-        .map_err(|error| format!("cannot read MaterialX file {}: {error}", path.display()).into())
+    Ok(String::from_utf8(bytes)?)
 }
 
 pub(crate) fn load_mtlx_material(
     path: &Path,
     material_name: Option<&str>,
     meters_per_scene_unit: f64,
+    selection_flag: &str,
 ) -> CliResult<MtlxMaterial> {
     let source = read_mtlx_file(path)?;
     let options = ParseOptions {
@@ -135,8 +144,14 @@ pub(crate) fn load_mtlx_material(
         },
         ..ParseOptions::default()
     };
-    let material = parse_openpbr_with_options(&source, &options)
-        .map_err(|error| format!("invalid MaterialX {}: {error}", path.display()))?;
+    let material = parse_openpbr_with_options(&source, &options).map_err(|error| {
+        let message = format!("invalid MaterialX {}: {error}", path.display());
+        if matches!(error, MtlxError::AmbiguousMaterial { .. }) {
+            format!("{message}. Use {selection_flag} to select a material")
+        } else {
+            message
+        }
+    })?;
     for warning in &material.warnings {
         eprintln!("warning ({}): {warning}", path.display());
     }
@@ -149,12 +164,15 @@ pub(crate) fn load_material_file(
     mtlx_material: Option<&str>,
     material_index: usize,
     meters_per_scene_unit: f64,
+    selection_flag: &str,
 ) -> CliResult<OpenPbrParams> {
     if is_mtlx_path(path) {
-        return Ok(load_mtlx_material(path, mtlx_material, meters_per_scene_unit)?.params);
+        return Ok(
+            load_mtlx_material(path, mtlx_material, meters_per_scene_unit, selection_flag)?.params,
+        );
     }
     if mtlx_material.is_some() {
-        return Err("--mtlx-material can only be used with .mtlx files".into());
+        return Err(format!("{selection_flag} can only be used with .mtlx files").into());
     }
     let source = fs::read_to_string(path)
         .map_err(|error| format!("cannot read material {}: {error}", path.display()))?;
@@ -387,14 +405,20 @@ fn run_convert(
     }
 
     let (params, inferred_mat_name, inferred_shader_name) = if input_is_mtlx {
-        let loaded = load_mtlx_material(input, material, meters_per_scene_unit)?;
+        let loaded = load_mtlx_material(input, material, meters_per_scene_unit, "--material")?;
         (
             loaded.params,
             loaded.material_name,
             Some(loaded.shader_name),
         )
     } else {
-        let params = load_material_file(input, material, material_index, meters_per_scene_unit)?;
+        let params = load_material_file(
+            input,
+            material,
+            material_index,
+            meters_per_scene_unit,
+            "--material",
+        )?;
         (params, None, None)
     };
 
@@ -481,4 +505,29 @@ fn print_openpbr_params(p: &OpenPbrParams) {
     println!("  emission_color: {:?}", p.emission_color);
     println!("  geometry_opacity: {}", p.geometry_opacity);
     println!("  geometry_thin_walled: {}", p.geometry_thin_walled);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn materialx_stream_accepts_the_exact_limit_and_stops_at_the_next_byte() {
+        let exact = std::io::repeat(b' ').take(MAX_DOCUMENT_BYTES as u64);
+        assert_eq!(read_mtlx(exact).unwrap().len(), MAX_DOCUMENT_BYTES);
+
+        let oversized = std::io::repeat(0xff).take(MAX_DOCUMENT_BYTES as u64 + 2);
+        let error = read_mtlx(oversized).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<MtlxError>(),
+            Some(MtlxError::DocumentTooLarge { size, limit: MAX_DOCUMENT_BYTES })
+                if *size == MAX_DOCUMENT_BYTES + 1
+        ));
+    }
+
+    #[test]
+    fn materialx_stream_rejects_invalid_utf8() {
+        let error = read_mtlx(&[0xff][..]).unwrap_err();
+        assert!(error.downcast_ref::<std::string::FromUtf8Error>().is_some());
+    }
 }

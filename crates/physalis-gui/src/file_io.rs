@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -217,9 +217,14 @@ impl FileJob {
                 FileOutcome::Written(format!("Saved {filename}"))
             }
             Self::ImportMtlx { material_index } => {
-                let metadata =
-                    fs::metadata(path).map_err(|error| format!("{filename}: {error}"))?;
-                let size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+                let mut bytes = Vec::new();
+                File::open(path)
+                    .and_then(|file| {
+                        file.take(MAX_DOCUMENT_BYTES as u64 + 1)
+                            .read_to_end(&mut bytes)
+                    })
+                    .map_err(|error| format!("{filename}: {error}"))?;
+                let size = bytes.len();
                 if size > MAX_DOCUMENT_BYTES {
                     return Ok(FileOutcome::MtlxFailed {
                         filename: filename.into_owned(),
@@ -230,7 +235,7 @@ impl FileJob {
                     });
                 }
                 let text =
-                    fs::read_to_string(path).map_err(|error| format!("{filename}: {error}"))?;
+                    String::from_utf8(bytes).map_err(|error| format!("{filename}: {error}"))?;
                 match parse_openpbr_with_options(&text, &ParseOptions::default()) {
                     Ok(material) => FileOutcome::ImportedMtlx(Arc::new(ImportedMtlx {
                         filename: filename.into_owned(),
@@ -415,6 +420,25 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn materialx_import_rejects_oversized_files() {
+        let dir = TestDir::new();
+        let path = dir.path("oversized.mtlx");
+        File::create(&path)
+            .unwrap()
+            .set_len(MAX_DOCUMENT_BYTES as u64 + 1)
+            .unwrap();
+
+        let outcome = FileJob::ImportMtlx { material_index: 0 }.run_at(&path);
+        assert!(matches!(
+            outcome,
+            Ok(FileOutcome::MtlxFailed {
+                error: MtlxError::DocumentTooLarge { size, limit: MAX_DOCUMENT_BYTES },
+                ..
+            }) if size == MAX_DOCUMENT_BYTES + 1
+        ));
     }
 
     #[cfg(unix)]
