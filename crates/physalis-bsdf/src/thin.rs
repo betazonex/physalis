@@ -414,7 +414,7 @@ impl DirectionalTable {
             grazing *= 1.65;
         }
         let has_critical = !brackets.is_empty();
-        let growth = if ggx.is_anisotropic() { 1.6 } else { 1.35 };
+        let growth = if ggx.is_anisotropic() { 2.0 } else { 1.35 };
         for &(_, lo, hi) in &brackets {
             let width = ggx.narrow_alpha() * (1.0 - lo * lo).max(0.0).sqrt();
             // Bracket both sides of the critical cosine with adjacent f32
@@ -1327,7 +1327,7 @@ impl ThinOptics {
                     .into_iter()
                     .filter_map(|ior| Interface::critical_cosine(ior / incident)),
             );
-            if inside && self.coat_weight > 0.0 {
+            if self.coat_weight > 0.0 {
                 critical.extend(Interface::critical_cosine(self.ambient / incident));
             }
         }

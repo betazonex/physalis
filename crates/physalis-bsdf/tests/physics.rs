@@ -5262,3 +5262,78 @@ fn coated_thin_sheet_film_critical_angle_with_fuzz_caps_return() {
     assert!(max_recip < 1e-5, "reciprocity error {max_recip}");
     assert!(max_pdf_err < 1e-5, "PDF mismatch {max_pdf_err}");
 }
+
+#[test]
+fn partial_coat_exterior_critical_cosine_brackets_thin_film_reflection() {
+    let spp = 262_144_u32;
+    let cases = [
+        (0.5_f32, 30.0_f32, 150.0_f32, 0.0_f32),
+        (0.5_f32, 30.0_f32, 150.0_f32, 1.0_f32),
+        (0.86605_f32, 60.0_f32, 120.0_f32, 0.0_f32),
+        (0.86605_f32, 60.0_f32, 120.0_f32, 1.0_f32),
+    ];
+    for (idx, (coat_ior, front_deg, back_deg, fuzz_weight)) in cases.into_iter().enumerate() {
+        let angles = [front_deg.to_radians(), back_deg.to_radians()];
+        let bsdf = material(OpenPbrParams {
+            geometry_thin_walled: true,
+            specular_roughness: 0.01,
+            coat_weight: 0.5,
+            coat_ior,
+            coat_darkening: 0.0,
+            thin_film_weight: 1.0,
+            thin_film_ior: 1.35,
+            subsurface_weight: 1.0,
+            subsurface_color: [1.0; 3],
+            fuzz_weight,
+            fuzz_roughness: 0.5,
+            ..OpenPbrParams::default()
+        });
+        let report = white_furnace(&bsdf, &angles, spp, 0).unwrap();
+        let front = report.samples[0].directional_albedo.to_array();
+        let front_se = report.samples[0].standard_error.to_array();
+        let back = report.samples[1].directional_albedo.to_array();
+        let back_se = report.samples[1].standard_error.to_array();
+        let mut max_recip = 0.0_f32;
+        let mut max_pdf_err = 0.0_f32;
+        let px = 27 + idx as u32 * 2;
+        for i in 0..2048_u32 {
+            let mut rng = SobolSampler::new([px, px + 1], i, 0);
+            let wo = sphere(rng.next_2d());
+            let wi = sphere(rng.next_2d());
+            let fwd = bsdf.eval(wo, wi).to_array();
+            let rev = bsdf.eval(wi, wo).to_array();
+            for c in 0..3 {
+                max_recip = max_recip.max((fwd[c] - rev[c]).abs() / fwd[c].max(rev[c]).max(1.0));
+            }
+            if let Some(sample) = bsdf.sample(wo, rng.next_1d(), rng.next_2d())
+                && !sample.is_delta
+            {
+                let pdf = bsdf.pdf(wo, sample.wi);
+                max_pdf_err =
+                    max_pdf_err.max((sample.pdf - pdf).abs() / sample.pdf.max(pdf).max(1.0));
+            }
+        }
+        println!(
+            "Partial coat exterior critical cosine (coat_ior={coat_ior}, fuzz={fuzz_weight}, spp={spp}): {front_deg}deg={front:?} (SE {front_se:?}), {back_deg}deg={back:?} (SE {back_se:?}), excess={:.6}, recip={max_recip:.8}, pdf_err={max_pdf_err:.8}",
+            report.max_excess
+        );
+        assert!(
+            report.conserves_energy(0.01),
+            "coat_ior={coat_ior}, fuzz={fuzz_weight}: {report:?}"
+        );
+        for ch in front.into_iter().chain(back) {
+            assert!(
+                (0.99..=1.01).contains(&ch),
+                "coat_ior={coat_ior}, fuzz={fuzz_weight} out of [0.99, 1.01]: {front_deg}deg={front:?}, {back_deg}deg={back:?}"
+            );
+        }
+        assert!(
+            max_recip < 1e-5,
+            "coat_ior={coat_ior}, fuzz={fuzz_weight} reciprocity error {max_recip}"
+        );
+        assert!(
+            max_pdf_err < 1e-5,
+            "coat_ior={coat_ior}, fuzz={fuzz_weight} PDF mismatch {max_pdf_err}"
+        );
+    }
+}

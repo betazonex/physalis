@@ -15,8 +15,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/betazonex/physalis"
-homepage = "https://github.com/betazonex/physalis"
+repository = "https://github.com/zebrix-dev/physalis"
+homepage = "https://github.com/zebrix-dev/physalis"
 authors = ["Physalis Contributors"]
 readme = "README.md"
 
